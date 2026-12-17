@@ -33,11 +33,19 @@ func writeTextSegment(builder *strings.Builder, text string) {
 
 // decodeMessageContent decodes message content into prompt text and attachments; toolNames maps historical call IDs to tool names for rendering tool results
 func decodeMessageContent(ctx context.Context, raw json.RawMessage, client *gemini.Client, toolNames map[string]string) (string, []gemini.FileData, error) {
+	return decodeMessageContentWithMedia(ctx, raw, client, toolNames, true)
+}
+
+// decodeMessageContentWithMedia decodes message content; when includeMedia is false, skips downloading/uploading historical media attachments and leaves text placeholders so stale screenshots do not hijack attention on full history replay.
+func decodeMessageContentWithMedia(ctx context.Context, raw json.RawMessage, client *gemini.Client, toolNames map[string]string, includeMedia bool) (string, []gemini.FileData, error) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return "", nil, nil
 	}
 	var text string
 	if err := json.Unmarshal(raw, &text); err == nil {
+		if !includeMedia {
+			return markdownImagePattern.ReplaceAllString(text, "[Historical image omitted]"), nil, nil
+		}
 		return decodeMarkdownImages(ctx, text, client)
 	}
 
@@ -61,6 +69,10 @@ func decodeMessageContent(ctx context.Context, raw json.RawMessage, client *gemi
 			_ = json.Unmarshal(part["refusal"], &value)
 			writeTextSegment(&builder, value)
 		case "image_url", "input_image", "image":
+			if !includeMedia {
+				builder.WriteString("[Historical image omitted]")
+				continue
+			}
 			label, file, err := decodeImagePart(ctx, part, client)
 			if err != nil {
 				return "", nil, err
@@ -82,7 +94,7 @@ func decodeMessageContent(ctx context.Context, raw json.RawMessage, client *gemi
 					continue
 				}
 				if source.Type == "content" {
-					text, attachments, err := decodeMessageContent(ctx, source.Content, client, toolNames)
+					text, attachments, err := decodeMessageContentWithMedia(ctx, source.Content, client, toolNames, includeMedia)
 					if err != nil {
 						return "", nil, err
 					}
@@ -90,6 +102,10 @@ func decodeMessageContent(ctx context.Context, raw json.RawMessage, client *gemi
 					files = append(files, attachments...)
 					continue
 				}
+			}
+			if !includeMedia {
+				builder.WriteString("[Historical file omitted]")
+				continue
 			}
 			if partType == "file" && len(part["file"]) > 0 {
 				var nested map[string]json.RawMessage
@@ -120,7 +136,7 @@ func decodeMessageContent(ctx context.Context, raw json.RawMessage, client *gemi
 		case "tool_result":
 			var id string
 			_ = json.Unmarshal(part["tool_use_id"], &id)
-			content, attachments, err := toolResultContent(ctx, part["content"], client)
+			content, attachments, err := toolResultContentWithMedia(ctx, part["content"], client, includeMedia)
 			if err != nil {
 				return "", nil, err
 			}
@@ -141,18 +157,22 @@ func decodeMessageContent(ctx context.Context, raw json.RawMessage, client *gemi
 
 // toolResultContent returns raw text and attachments for a tool result: strings verbatim, part arrays decoded, and other JSON values verbatim
 func toolResultContent(ctx context.Context, raw json.RawMessage, client *gemini.Client) (string, []gemini.FileData, error) {
+	return toolResultContentWithMedia(ctx, raw, client, true)
+}
+
+func toolResultContentWithMedia(ctx context.Context, raw json.RawMessage, client *gemini.Client, includeMedia bool) (string, []gemini.FileData, error) {
 	var text string
 	if json.Unmarshal(raw, &text) == nil {
 		return text, nil, nil
 	}
 	var parts []map[string]json.RawMessage
 	if json.Unmarshal(raw, &parts) == nil {
-		return decodeMessageContent(ctx, raw, client, nil)
+		return decodeMessageContentWithMedia(ctx, raw, client, nil, includeMedia)
 	}
 	return string(raw), nil, nil
 }
 
-var markdownImagePattern = regexp.MustCompile(`!\[[^\r\n]*\]\((data:image/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/_=-]+)\)`)
+var markdownImagePattern = regexp.MustCompile(`!\[[^\r\n]*\]\((data:image/[A-Za-z0-9.+-]+(?:;[A-Za-z0-9=._-]+)*;base64,[A-Za-z0-9+/_=-]+)\)`)
 
 func decodeMarkdownImages(ctx context.Context, text string, client *gemini.Client) (string, []gemini.FileData, error) {
 	matches := markdownImagePattern.FindAllStringSubmatchIndex(text, -1)
@@ -221,7 +241,7 @@ func decodeImagePart(ctx context.Context, part map[string]json.RawMessage, clien
 		if !ok {
 			return "", nil, fmt.Errorf("image data URL is missing data")
 		}
-		source.MediaType = strings.TrimSuffix(mime, ";base64")
+		source.MediaType, _, _ = strings.Cut(mime, ";")
 		source.Data = data
 	}
 	if mimeType, data, ok := splitDataURL(source.Data); ok {
@@ -235,7 +255,7 @@ func decodeImagePart(ctx context.Context, part map[string]json.RawMessage, clien
 	if err != nil {
 		return "", nil, fmt.Errorf("failed to decode image base64: %w", err)
 	}
-	filename := fmt.Sprintf("image_%d%s", time.Now().UnixNano(), mimeTypeToExt(source.MediaType))
+	filename := fmt.Sprintf("image_%d%s", time.Now().UnixNano(), mimeTypeToExt(cmp.Or(source.MediaType, http.DetectContentType(data))))
 	return "[Image]", &gemini.FileData{Data: data, FileName: filename, MimeType: source.MediaType}, nil
 }
 
@@ -295,7 +315,7 @@ func decodeFilePart(ctx context.Context, part map[string]json.RawMessage, client
 			return "", nil, fmt.Errorf("failed to download remote file: %w", err)
 		}
 		if filename == "" {
-			filename = fmt.Sprintf("file_%d%s", time.Now().UnixNano(), mimeTypeToExt(source.MediaType))
+			filename = fmt.Sprintf("file_%d%s", time.Now().UnixNano(), mimeTypeToExt(cmp.Or(source.MediaType, http.DetectContentType(data))))
 		}
 		return "[File]", &gemini.FileData{Data: data, FileName: filename, MimeType: source.MediaType}, nil
 	}
@@ -313,7 +333,7 @@ func decodeFilePart(ctx context.Context, part map[string]json.RawMessage, client
 		if !ok {
 			return "", nil, fmt.Errorf("file data URL is missing data")
 		}
-		source.MediaType = strings.TrimSuffix(metadata, ";base64")
+		source.MediaType, _, _ = strings.Cut(metadata, ";")
 		source.Data = data
 	}
 	data, err := decodeBase64(source.Data)
@@ -321,7 +341,7 @@ func decodeFilePart(ctx context.Context, part map[string]json.RawMessage, client
 		return "", nil, fmt.Errorf("failed to decode file base64: %w", err)
 	}
 	if filename == "" {
-		filename = fmt.Sprintf("file_%d%s", time.Now().UnixNano(), mimeTypeToExt(source.MediaType))
+		filename = fmt.Sprintf("file_%d%s", time.Now().UnixNano(), mimeTypeToExt(cmp.Or(source.MediaType, http.DetectContentType(data))))
 	}
 	return "[File]", &gemini.FileData{Data: data, FileName: filename, MimeType: source.MediaType}, nil
 }
@@ -394,7 +414,10 @@ func renderTranscript(turns []transcriptTurn, suffix string) string {
 	return builder.String()
 }
 
-// transcriptPrompt builds the prompt from transcript and protocol instructions; if it exceeds the upstream input limit, the transcript is attached as message.txt while tool/output protocol instructions stay in the prompt body
+// replayInlineLimit caps inline prompt runes during full history replay; older history beyond this is archived into message.txt so oversized single-turn prompts do not lose the trailing active task and tool protocol in Gemini Web Task mode.
+const replayInlineLimit = 250_000
+
+// transcriptPrompt formats the transcript and protocol suffix into a prompt; when exceeding the web input limit, moves the transcript body into a message.txt attachment while keeping tool and output-format instructions inline.
 func transcriptPrompt(turns []transcriptTurn, suffix string, files []gemini.FileData) (string, []gemini.FileData) {
 	prompt := renderTranscript(turns, suffix)
 	if strings.TrimSpace(suffix) == "" || utf8.RuneCountInString(prompt) <= gemini.MaxPromptLength {

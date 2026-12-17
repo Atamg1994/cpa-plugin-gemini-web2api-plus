@@ -28,6 +28,14 @@ type rpcQuotaResetRequest struct {
 	HostCallbackID string `json:"host_callback_id,omitempty"`
 }
 
+type eligibleCandidate struct {
+	idx    int
+	acc    balancer.AccountStatus
+	authID string
+}
+
+const schedulerLeastUsedBand = 0.05
+
 func (p *Plugin) handleSchedulerPick(raw []byte) (any, error) {
 	var req pluginapi.SchedulerPickRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
@@ -95,18 +103,12 @@ func (p *Plugin) handleSchedulerPick(raw []byte) (any, error) {
 	p.mu.RUnlock()
 
 	// Prefer ready, allowed, non-cooling accounts supporting cleanModel with highest context window and idle slots.
-	var bestAuthID string
-	bestContextWindow := -1
-	bestIdle := false
-
 	accounts := poolStatus.Accounts
-	start := 0
-	if len(accounts) > 1 && routingStrategy != "fill-first" {
-		start = int((p.rrCursor.Add(1) - 1) % uint64(len(accounts)))
-	}
+	eligible := make([]eligibleCandidate, 0, len(accounts))
+	maxContextWindow := -1
+	hasIdleAtMaxWindow := false
 
-	for offset := 0; offset < len(accounts); offset++ {
-		acc := accounts[(start+offset)%len(accounts)]
+	for idx, acc := range accounts {
 		if !acc.Enabled || acc.State != balancer.StateReady {
 			continue
 		}
@@ -137,13 +139,45 @@ func (p *Plugin) handleSchedulerPick(raw []byte) (any, error) {
 		if !ok || authID == "" {
 			continue
 		}
-		idle := acc.Pending == 0
-		if bestAuthID == "" ||
-			acc.ContextWindow > bestContextWindow ||
-			(acc.ContextWindow == bestContextWindow && idle && !bestIdle) {
-			bestAuthID = authID
-			bestContextWindow = acc.ContextWindow
-			bestIdle = idle
+		eligible = append(eligible, eligibleCandidate{idx: idx, acc: acc, authID: authID})
+		if acc.ContextWindow > maxContextWindow {
+			maxContextWindow = acc.ContextWindow
+			hasIdleAtMaxWindow = acc.Pending == 0
+		} else if acc.ContextWindow == maxContextWindow && acc.Pending == 0 {
+			hasIdleAtMaxWindow = true
+		}
+	}
+
+	var bestAuthID string
+	start := 0
+	if len(accounts) > 1 && routingStrategy != balancer.FillFirst {
+		start = int((p.rrCursor.Add(1) - 1) % uint64(len(accounts)))
+	}
+
+	if len(eligible) > 0 {
+		filtered := make([]eligibleCandidate, 0, len(eligible))
+		for _, cand := range eligible {
+			if cand.acc.ContextWindow != maxContextWindow {
+				continue
+			}
+			if hasIdleAtMaxWindow && cand.acc.Pending > 0 {
+				continue
+			}
+			filtered = append(filtered, cand)
+		}
+		if routingStrategy == balancer.LeastUsed && len(filtered) > 1 {
+			bestAuthID = pickLeastUsedAuthID(filtered, len(accounts), start, now)
+		} else {
+			byIdx := make(map[int]string, len(filtered))
+			for _, cand := range filtered {
+				byIdx[cand.idx] = cand.authID
+			}
+			for offset := 0; offset < len(accounts); offset++ {
+				if authID, ok := byIdx[(start+offset)%len(accounts)]; ok {
+					bestAuthID = authID
+					break
+				}
+			}
 		}
 	}
 
@@ -175,6 +209,92 @@ func (p *Plugin) handleSchedulerPick(raw []byte) (any, error) {
 		Handled:         true,
 		DelegateBuiltin: pluginapi.SchedulerBuiltinRoundRobin,
 	}, nil
+}
+
+func pickLeastUsedAuthID(candidates []eligibleCandidate, total int, start int, now time.Time) string {
+	type scored struct {
+		cand     eligibleCandidate
+		cur      float64
+		hasCur   bool
+		week     float64
+		hasWeek  bool
+		effCur   float64
+		baseWeek float64
+	}
+	items := make([]scored, len(candidates))
+	var curSum, weekSum float64
+	var curCount, weekCount int
+	for i, cand := range candidates {
+		item := scored{cand: cand}
+		if cand.acc.Usage != nil {
+			item.cur, item.hasCur = schedulerWindowRatio(cand.acc.Usage.Current, now)
+			item.week, item.hasWeek = schedulerWindowRatio(cand.acc.Usage.Weekly, now)
+			if item.hasCur {
+				curSum += item.cur
+				curCount++
+			}
+			if item.hasWeek {
+				weekSum += item.week
+				weekCount++
+			}
+		}
+		items[i] = item
+	}
+	avgCur, avgWeek := 0.0, 0.0
+	if curCount > 0 {
+		avgCur = curSum / float64(curCount)
+	}
+	if weekCount > 0 {
+		avgWeek = weekSum / float64(weekCount)
+	}
+	minEffCur := 0.0
+	for i := range items {
+		items[i].effCur = avgCur
+		if items[i].hasCur {
+			items[i].effCur = items[i].cur
+		}
+		items[i].baseWeek = avgWeek
+		if items[i].hasWeek {
+			items[i].baseWeek = items[i].week
+		}
+		if i == 0 || items[i].effCur < minEffCur {
+			minEffCur = items[i].effCur
+		}
+	}
+	inCurBand := make([]bool, len(items))
+	minWeek := 0.0
+	firstWeek := true
+	for i := range items {
+		if items[i].effCur <= minEffCur+schedulerLeastUsedBand {
+			inCurBand[i] = true
+			if firstWeek || items[i].baseWeek < minWeek {
+				minWeek = items[i].baseWeek
+				firstWeek = false
+			}
+		}
+	}
+	finalists := make(map[int]string, len(items))
+	for i := range items {
+		if inCurBand[i] && items[i].baseWeek <= minWeek+schedulerLeastUsedBand {
+			finalists[items[i].cand.idx] = items[i].cand.authID
+		}
+	}
+	for offset := 0; offset < total; offset++ {
+		if authID, ok := finalists[(start+offset)%total]; ok {
+			return authID
+		}
+	}
+	return candidates[0].authID
+}
+
+func schedulerWindowRatio(window *gemini.UsageWindow, now time.Time) (float64, bool) {
+	if window == nil {
+		return 0, false
+	}
+	if !window.ResetAt.IsZero() && !window.ResetAt.After(now) {
+		return 0, true
+	}
+	return max(window.UsedRatio, 0), true
 }
 
 func isGeminiWebCandidate(cand pluginapi.SchedulerAuthCandidate) bool {

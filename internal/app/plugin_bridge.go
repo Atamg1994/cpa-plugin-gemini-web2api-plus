@@ -134,6 +134,10 @@ func NewPluginRuntime(ctx context.Context, cfg config.Config, runtimeDataDir str
 	pool.SetAccountOrder(cfg.AccountOrder)
 	pool.SetModelAccounts(cfg.ModelAccounts)
 	adapter.SetFirstEventHedge(parseFirstEventHedge(cfg))
+	adapter.SetFirstEventTimeout(config.ParseOptionalSeconds(cfg.FirstEventTimeout))
+	adapter.SetAccountSwitches(cfg.MaxAccountSwitches)
+	adapter.SetQuotaSwitches(config.ParseQuotaSwitches(cfg.MaxQuotaSwitches))
+	adapter.SetAccountSwitchInterval(config.ParseOptionalSeconds(cfg.AccountSwitchInterval))
 	adapter.SetResponseModes(cfg.NonstreamKeepalive, cfg.FakeStream)
 	adapter.SetContinueSession(cfg.ContinueSession)
 	manager := accounts.New(runtimeCtx, pool, accounts.Settings{
@@ -223,6 +227,10 @@ func (rt *PluginRuntime) ApplyConfig(next config.Config, guestEnabled bool) {
 	rt.Pool.SetAccountOrder(next.AccountOrder)
 	rt.Pool.SetModelAccounts(next.ModelAccounts)
 	adapter.SetFirstEventHedge(parseFirstEventHedge(next))
+	adapter.SetFirstEventTimeout(config.ParseOptionalSeconds(next.FirstEventTimeout))
+	adapter.SetAccountSwitches(next.MaxAccountSwitches)
+	adapter.SetQuotaSwitches(config.ParseQuotaSwitches(next.MaxQuotaSwitches))
+	adapter.SetAccountSwitchInterval(config.ParseOptionalSeconds(next.AccountSwitchInterval))
 	adapter.SetResponseModes(next.NonstreamKeepalive, next.FakeStream)
 	adapter.SetContinueSession(next.ContinueSession)
 	rt.Accounts.SetSettings(accounts.Settings{

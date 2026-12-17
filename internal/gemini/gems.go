@@ -4,12 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"sync"
 )
 
-// GemModelPrefix is the public model ID prefix for Gems in the catalog.
+// GemModelPrefix is the public model ID prefix for Gems in the model catalog.
 const GemModelPrefix = "gem-"
 
-// listGemsRPC is the batchexecute RPC used by the web frontend to list Gems.
+// listGemsRPC is the batchexecute RPC used by Gemini Web to list Gems.
 const listGemsRPC = "CNgdBe"
 
 // Gem represents a Gemini Web Gem, either system-predefined or user-created.
@@ -20,30 +21,51 @@ type Gem struct {
 	Predefined  bool
 }
 
-// fetchGems loads Gems in the same order as the web page: list type 2 for user-created Gems, 1 for other Gems available to the account, and 3 for Google-predefined Gems on the Gems manager page.
+// fetchGems concurrently fetches all three Gem lists matching web page load and merges them in order: 2 (user-created), 1 (other available Gems), 3 (Google predefined Gems).
 func (c *Client) fetchGems(ctx context.Context, bootstrap Bootstrap) ([]Gem, error) {
-	var gems []Gem
-	for _, kind := range []struct {
+	kinds := []struct {
 		value      int
 		predefined bool
-	}{{2, false}, {1, false}, {3, true}} {
-		request, err := json.Marshal([]any{kind.value, []any{bootstrap.Language}, 0})
-		if err != nil {
-			return nil, err
+	}{{2, false}, {1, false}, {3, true}}
+	batches := make([][]Gem, len(kinds))
+	errs := make([]error, len(kinds))
+	var wg sync.WaitGroup
+	wg.Add(len(kinds))
+	for index, kind := range kinds {
+		go func() {
+			defer wg.Done()
+			request, err := json.Marshal([]any{kind.value, []any{bootstrap.Language}, 0})
+			if err != nil {
+				errs[index] = err
+				return
+			}
+			payload, err := c.batchExecute(ctx, bootstrap, batchRequest{
+				rpcID: listGemsRPC, payload: string(request), sourcePath: "/app", language: bootstrap.Language, extension: "[0]",
+			})
+			if err != nil {
+				errs[index] = err
+				return
+			}
+			batches[index] = parseGems(payload, kind.predefined)
+		}()
+	}
+	wg.Wait()
+	var gems []Gem
+	for index := range kinds {
+		if errs[index] != nil {
+			return nil, errs[index]
 		}
-		payload, err := c.batchExecute(ctx, bootstrap, batchRequest{
-			rpcID: listGemsRPC, payload: string(request), sourcePath: "/app", language: bootstrap.Language, extension: "[0]",
-		})
-		if err != nil {
-			return nil, err
-		}
-		gems = append(gems, parseGems(payload, kind.predefined)...)
+		gems = append(gems, batches[index]...)
 	}
 	return gems, nil
 }
 
-// parseGems parses Gem rows from item 3 of the CNgdBe payload: [ID, [name, description], [instructions]].
+// parseGems parses Gem rows from CNgdBe payload slot 2: [ID, [name, description, ...], [instructions]].
+// List migration states (payload[4][0]: 4=MIGRATED, 5=RETIRED) or item states (meta[16][0]: 3=MIGRATED, 4=RETIRED, plus 2=READ_ONLY for user-created Gems) indicate unavailable Gems and are excluded.
 func parseGems(payload []any, predefined bool) []Gem {
+	if state, ok := intAt(payload, 4, 0); ok && state >= 4 {
+		return nil
+	}
 	rows, _ := arrayAt(payload, 2)
 	gems := make([]Gem, 0, len(rows))
 	for _, raw := range rows {
@@ -54,13 +76,16 @@ func parseGems(payload []any, predefined bool) []Gem {
 		if strings.TrimSpace(id) == "" || strings.TrimSpace(name) == "" {
 			continue
 		}
+		if state, ok := intAt(meta, 16, 0); ok && (state >= 3 || (!predefined && state == 2)) {
+			continue
+		}
 		description, _ := stringAt(meta, 1)
 		gems = append(gems, Gem{ID: id, Name: name, Description: description, Predefined: predefined})
 	}
 	return gems
 }
 
-// gems returns all Gems in the catalog.
+// gems returns the Gem entries currently in the catalog.
 func (c ModelCatalog) gems() []Gem {
 	var gems []Gem
 	for _, model := range c.models {
@@ -71,7 +96,7 @@ func (c ModelCatalog) gems() []Gem {
 	return gems
 }
 
-// addGems adds Gems to the catalog based on the account's default model with public ID gem-<Gem ID>; if the same Gem appears in multiple lists, only the first occurrence is added.
+// addGems adds Gems to the catalog using the account's default model as a base with public ID gem-<Gem ID>, keeping only the first occurrence across lists.
 func (c *ModelCatalog) addGems(gems []Gem) {
 	if c.defaultIndex < 0 || c.defaultIndex >= len(c.models) {
 		return

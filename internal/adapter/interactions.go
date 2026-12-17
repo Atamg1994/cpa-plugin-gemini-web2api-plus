@@ -89,6 +89,9 @@ type interactionContent struct {
 	IsError    bool                 `json:"is_error"`
 	Resolution json.RawMessage      `json:"resolution"`
 	Processing json.RawMessage      `json:"processing"`
+	// AddedTools and RemovedTools update the active toolset for subsequent turns via a system_input step.
+	AddedTools   []interactionTool `json:"added_tools"`
+	RemovedTools []interactionTool `json:"removed_tools"`
 }
 
 // interactionContentTypes lists content block types that can be passed directly as input
@@ -152,7 +155,9 @@ func InteractionsHandler(pool *balancer.AccountPool, store *requestdb.Store) gin
 			writeGeminiError(c, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
 			return
 		}
-		generate, fields, err := request.geminiRequest(contents)
+		toolRequest := request
+		toolRequest.Tools = interactionTools(request.Tools, history)
+		generate, fields, err := toolRequest.geminiRequest(contents)
 		if err != nil {
 			writeGeminiError(c, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
 			return
@@ -190,7 +195,7 @@ func InteractionsHandler(pool *balancer.AccountPool, store *requestdb.Store) gin
 		} else {
 			run.system = geminiSystemText(generate.SystemInstruction)
 			run.turns = geminiHistoryTurns(generate.Contents)
-			run.sessionKey = continuedHistoryKey(run.system, bridge, run.turns)
+			run.sessionKey = continuedHistoryKey(c.Request.Context(), run.system, bridge, run.turns)
 		}
 		switch {
 		case request.Background && !request.Stream:
@@ -262,7 +267,7 @@ func (run interactionRun) execute(c *gin.Context, ctx context.Context, pool *bal
 		return nil, nil, err
 	}
 	if run.policy == sessionCreate {
-		rememberHistory(pool, result, run.system, run.bridge, run.turns, projection)
+		rememberHistory(ctx, pool, result, run.system, run.bridge, run.turns, projection)
 	}
 	object := run.object(interactionStatus(response), result.Accumulator.Usage)
 	object["steps"] = interactionSteps(geminiResponseParts(response), result.Accumulator.Primary().Citations, run.id)
@@ -387,7 +392,31 @@ func interactionChain(ctx context.Context, store *requestdb.Store, id string) ([
 	return steps, nil
 }
 
-// interactionContents converts steps into Gemini contents, merging adjacent same-role parts and returning fields unused by Gemini Web
+// interactionTools returns the top-level toolset after applying removed_tools and added_tools from each system_input step in order.
+func interactionTools(tools []interactionTool, steps []json.RawMessage) []interactionTool {
+	current := slices.Clone(tools)
+	for _, raw := range steps {
+		var step interactionContent
+		if json.Unmarshal(raw, &step) != nil || step.Type != "system_input" {
+			continue
+		}
+		for _, removed := range append(slices.Clone(step.RemovedTools), step.AddedTools...) {
+			current = slices.DeleteFunc(current, func(tool interactionTool) bool { return sameInteractionTool(tool, removed) })
+		}
+		current = append(current, step.AddedTools...)
+	}
+	return current
+}
+
+// sameInteractionTool reports whether two tools represent the same tool (matched by name for functions, or by type for built-ins).
+func sameInteractionTool(a, b interactionTool) bool {
+	if a.Type == "function" || b.Type == "function" {
+		return a.Type == b.Type && a.Name == b.Name
+	}
+	return a.Type == b.Type
+}
+
+// interactionContents converts steps into Gemini contents, merging adjacent same-role entries and returning fields unused by Gemini Web.
 func interactionContents(steps []json.RawMessage) ([]GeminiContent, []string, error) {
 	var contents []GeminiContent
 	var unsupported []string
@@ -419,6 +448,15 @@ func interactionContents(steps []json.RawMessage) ([]GeminiContent, []string, er
 				}
 				unsupported = append(unsupported, fields...)
 				add(role, part)
+			}
+		case "system_input":
+			for _, content := range step.Content {
+				part, fields, err := content.part()
+				if err != nil {
+					return nil, nil, err
+				}
+				unsupported = append(unsupported, fields...)
+				add("system", part)
 			}
 		case "thought":
 		case "function_call":

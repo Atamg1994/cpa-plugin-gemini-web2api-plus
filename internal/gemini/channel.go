@@ -23,10 +23,10 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/logging"
 )
 
-// channelURL is the processSession WebChannel endpoint used by Gemini Web for generation.
+// channelURL is the processSession WebChannel URL used by Gemini Web for generation.
 const channelURL = "https://geminiweb-pa.clients6.google.com/v1/processSession"
 
-// channelHeaderOrder is the header order used by Chrome stable for processSession page requests.
+// channelHeaderOrder is the request header order used by Chrome stable for processSession requests.
 var channelHeaderOrder = []string{
 	"content-length", "sec-ch-ua-full-version-list", "sec-ch-ua-platform", "sec-ch-ua",
 	"sec-ch-ua-bitness", "sec-ch-ua-model", "sec-ch-ua-mobile", "sec-ch-ua-form-factors",
@@ -37,28 +37,28 @@ var channelHeaderOrder = []string{
 	"accept-encoding", "accept-language", "cookie", "priority",
 }
 
-// channelSessionPattern matches the session SID in the handshake response.
+// channelSessionPattern matches the session SID in a handshake response.
 var channelSessionPattern = regexp.MustCompile(`\["c","([^"]+)"`)
 
-// channelEndMessage is the end-of-turn message sent by the web frontend when a response finishes or stops.
+// channelEndMessage is the end message sent by Gemini Web when a reply finishes or is stopped.
 var channelEndMessage = []any{nil, nil, nil, []any{1}}
 
-// channelCommitted is the status value in payload[25] indicating the response is committed; Task and similar turns emit completed candidates and the closing frame only after this.
+// channelCommitted is the status value in payload[25] indicating the reply is committed; Task and similar replies emit finished candidates and terminal frames after it.
 const channelCommitted = "response_committed"
 
-// channel represents a processSession session for a single generation.
+// channel represents a single processSession session used for generation.
 type channel struct {
 	client     *Client
 	gsessionid string
 	sid        string
 
 	mu sync.Mutex
-	// rid is the next uplink request sequence number, ofs is the count of sent messages, and aid is the last received downlink array ID.
+	// rid is the next uplink request ID, ofs is the number of sent messages, and aid is the last received downlink array ID.
 	rid   int
 	ofs   int
 	aid   int
 	ended bool
-	// responded indicates that the response headers for the first long-poll have been received.
+	// responded indicates the response headers of the first long-poll have been received.
 	responded bool
 }
 
@@ -70,7 +70,7 @@ type streamRecord struct {
 	end      bool
 }
 
-// channelHeaders returns the session-bound $httpHeaders for the handshake: signed-in sessions include SAPISIDHASH authorization and authuser index, extension headers are base64-encoded protobuf, and messages are JSPB-encoded.
+// channelHeaders returns the $httpHeaders bound to the session at handshake: signed-in sessions include SAPISIDHASH authorization and account index, extension headers are encoded as base64 protobuf, and messages are JSPB-encoded.
 func (c *Client) channelHeaders(bootstrap Bootstrap, modelHeader []byte, requestID string) string {
 	var lines []string
 	if !c.guest {
@@ -89,7 +89,7 @@ func (c *Client) channelHeaders(bootstrap Bootstrap, modelHeader []byte, request
 	return strings.Join(lines, "\r\n") + "\r\n"
 }
 
-// sapisidHash computes the Authorization header from SAPISID, __Secure-1PAPISID, and __Secure-3PAPISID just like the Gemini Web page.
+// sapisidHash computes the Authorization header value from SAPISID, __Secure-1PAPISID, and __Secure-3PAPISID matching Gemini Web.
 func (c *Client) sapisidHash(now time.Time) string {
 	stamp := strconv.FormatInt(now.Unix(), 10)
 	hash := func(name string) string {
@@ -102,7 +102,7 @@ func (c *Client) sapisidHash(now time.Time) string {
 	return "SAPISIDHASH " + hash("SAPISID") + " SAPISID1PHASH " + hash("__Secure-1PAPISID") + " SAPISID3PHASH " + hash("__Secure-3PAPISID")
 }
 
-// encodeJSPB encodes a JSPB array into protobuf where index n maps to field n+1: nulls are omitted, integers are varints, strings are length-delimited, int slices are packed, and nested slices are nested messages.
+// encodeJSPB encodes a JSPB array into protobuf where index n maps to field n+1: nil is omitted, integers use varint, strings use length-delimited fields, integer slices use packed fields, and other slices use nested messages.
 func encodeJSPB(values []any) []byte {
 	var out []byte
 	for index, value := range values {
@@ -136,7 +136,7 @@ func encodeJSPB(values []any) []byte {
 	return out
 }
 
-// channelZX generates the zx parameter like goog.string.getRandomString: two base-36 numbers from integers < 2^31 concatenated, with the second 32-bit XORed with the current millisecond timestamp and made non-negative.
+// channelZX generates the zx parameter matching goog.string.getRandomString: two random integers below 2^31 concatenated in base-36, with the second XORed in 32 bits against the current millisecond timestamp and made non-negative.
 func channelZX() string {
 	const limit = 1 << 31
 	mixed := int64(int32(rand.Int64N(limit)) ^ int32(time.Now().UnixMilli()))
@@ -146,12 +146,12 @@ func channelZX() string {
 	return strconv.FormatInt(rand.Int64N(limit), 36) + strconv.FormatInt(mixed, 36)
 }
 
-// channelEscape encodes query parameters and form values using encodeURIComponent semantics.
+// channelEscape encodes query parameters and form values matching encodeURIComponent.
 func channelEscape(value string) string {
 	return formEscaper.Replace(url.QueryEscape(value))
 }
 
-// channelRequest sends a processSession request with Chrome headers and absorbs response cookies; beacon=true sends a terminate request via sendBeacon semantics.
+// channelRequest sends a processSession request with Chrome headers and absorbs response cookies; beacon is true for terminate requests sent via sendBeacon.
 func (c *Client) channelRequest(ctx context.Context, method, query, body string, beacon bool) (*http.Response, error) {
 	var reader io.Reader
 	if method == http.MethodPost {
@@ -184,7 +184,7 @@ func (c *Client) channelRequest(ctx context.Context, method, query, body string,
 	req.Header[http.PHeaderOrderKey] = pseudoHeaderOrder
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, transportProtocolError("connecting to generate session", err)
+		return nil, transportProtocolError("connecting to generation session", err)
 	}
 	if err := c.absorbResponseCookies(req.URL, resp); err != nil {
 		resp.Body.Close()
@@ -193,7 +193,7 @@ func (c *Client) channelRequest(ctx context.Context, method, query, body string,
 	return resp, nil
 }
 
-// openChannel establishes a processSession session via handshake, with session-bound $httpHeaders.
+// openChannel establishes a processSession session via handshake; headers is the session-bound $httpHeaders string.
 func (c *Client) openChannel(ctx context.Context, headers string) (*channel, error) {
 	rid := rand.IntN(100000)
 	query := "VER=8&RID=" + strconv.Itoa(rid) + "&CVER=22&X-HTTP-Session-Id=gsessionid&%24httpHeaders=" + channelEscape(headers) + "&zx=" + channelZX() + "&t=1"
@@ -203,21 +203,21 @@ func (c *Client) openChannel(ctx context.Context, headers string) (*channel, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, responseStatusError(resp, "opening generate session")
+		return nil, responseStatusError(resp, "opening generation session")
 	}
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, transportProtocolError("opening generate session", err)
+		return nil, transportProtocolError("opening generation session", err)
 	}
 	match := channelSessionPattern.FindSubmatch(body)
 	gsessionid := resp.Header.Get("X-HTTP-Session-Id")
 	if match == nil || gsessionid == "" {
-		return nil, retryableProtocolError(fmt.Sprintf("Gemini Web did not return a session when opening generate session: %s", body), nil)
+		return nil, retryableProtocolError(fmt.Sprintf("Gemini Web returned no session ID while opening generation session: %s", body), nil)
 	}
 	return &channel{client: c, gsessionid: gsessionid, sid: string(match[1]), rid: rid + 1}, nil
 }
 
-// send transmits JSPB-encoded messages sequentially in a single uplink request.
+// send sends JSPB-encoded messages sequentially in a single uplink request.
 func (ch *channel) send(ctx context.Context, messages ...any) error {
 	ch.mu.Lock()
 	var body strings.Builder
@@ -240,13 +240,13 @@ func (ch *channel) send(ctx context.Context, messages ...any) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return responseStatusError(resp, "sending generate request")
+		return responseStatusError(resp, "sending generation request")
 	}
 	_, err = io.Copy(io.Discard, resp.Body)
 	return err
 }
 
-// end sends a single end-of-turn message so the server flushes remaining frames and the closing frame.
+// end sends the end message once; the server then flushes any remaining frames and the terminal frame.
 func (ch *channel) end(ctx context.Context) error {
 	ch.mu.Lock()
 	ended := ch.ended
@@ -258,17 +258,17 @@ func (ch *channel) end(ctx context.Context) error {
 	return ch.send(ctx, channelEndMessage)
 }
 
-// close sends the end-of-turn message and terminates the session in the same order as the web frontend.
+// close sends the end message and terminates the session in the same order as the web UI after the turn finishes.
 func (ch *channel) close() {
 	ctx, cancel := context.WithTimeout(context.Background(), stopTimeout)
 	defer cancel()
 	if err := ch.end(ctx); err != nil {
-		logging.Warn(ch.client.accountID, "failed to close generate session", "reason", err)
+		logging.Warn(ch.client.accountID, "failed to close generation session", "reason", err)
 	}
 	ch.terminate()
 }
 
-// terminate closes the session using page sendBeacon semantics.
+// terminate closes the session in the manner of a page sendBeacon call.
 func (ch *channel) terminate() {
 	ctx, cancel := context.WithTimeout(context.Background(), stopTimeout)
 	defer cancel()
@@ -278,13 +278,13 @@ func (ch *channel) terminate() {
 	ch.mu.Unlock()
 	resp, err := ch.client.channelRequest(ctx, http.MethodPost, query, "", true)
 	if err != nil {
-		logging.Warn(ch.client.accountID, "failed to close generate session", "reason", err)
+		logging.Warn(ch.client.accountID, "failed to close generation session", "reason", err)
 		return
 	}
 	resp.Body.Close()
 }
 
-// records long-polls downlink frames and passes generation payloads, errors, and completion markers to yield; the turn ends on a continuation token frame, a closing frame, or server-side close.
+// records long-polls downlink frames and passes generation payloads, errors, and terminal markers to yield; the turn ends on a continuation token frame, terminal frame, or server session close.
 func (ch *channel) records(ctx context.Context, trace *logging.Request, yield func(streamRecord) error) error {
 	for {
 		ch.mu.Lock()
@@ -310,7 +310,7 @@ func (ch *channel) records(ctx context.Context, trace *logging.Request, yield fu
 	}
 }
 
-// readFrames reads all frames from a single long-poll response ("length\nJSON" concatenated, where length counts UTF-16 code units, so frames are split by JSON value boundaries); done indicates the turn ended or the session closed.
+// readFrames reads all frames from a single long-poll where frames are concatenated "<length>\n<JSON>" pairs with UTF-16 code-unit lengths, so splitting uses JSON value boundaries; done reports whether the turn finished or the session closed.
 func (ch *channel) readFrames(ctx context.Context, reader io.Reader, trace *logging.Request, yield func(streamRecord) error) (bool, error) {
 	decoder := json.NewDecoder(reader)
 	for {
@@ -338,11 +338,11 @@ func (ch *channel) readFrames(ctx context.Context, reader io.Reader, trace *logg
 	}
 }
 
-// frame processes one downlink entry: noop is keep-alive, close ends the session, __sm__ is upstream status, [null,null,null,[]] is the closing frame, and others are generation messages; when payload[25] is a continuation token the turn ends, and when it is response_committed an end message is sent before reading until the closing frame.
+// frame processes a single downlink item: noop is keepalive, close closes the session, __sm__ carries upstream status, [null,null,null,[]] is the terminal frame, and others are generation messages; when payload[25] is a continuation token the turn ends, and when it is response_committed it sends end and keeps reading until the terminal frame.
 func (ch *channel) frame(ctx context.Context, raw json.RawMessage, trace *logging.Request, yield func(streamRecord) error) (bool, error) {
 	var content any
 	if err := json.Unmarshal(raw, &content); err != nil {
-		return false, fmt.Errorf("failed to parse upstream response: %w", err)
+		return false, fmt.Errorf("failed to parse Gemini Web response: %w", err)
 	}
 	if envelope, ok := content.(map[string]any); ok {
 		status, _ := envelope["__sm__"].(map[string]any)
@@ -384,19 +384,25 @@ func (ch *channel) frame(ctx context.Context, raw json.RawMessage, trace *loggin
 	return false, nil
 }
 
-// channelStatus converts google.rpc.Status inside a __sm__ frame to a streamRecord: uses BardErrorInfo code if present; status 16 indicates session authentication failure.
+// channelStatus converts a google.rpc.Status from a downlink __sm__ frame into a streamRecord, extracting BardErrorInfo codes when present and treating status 16 as unauthenticated.
 func channelStatus(status any) streamRecord {
 	if code, ok := intAt(status, 0, 0, 2, 0, 1, 0); ok {
 		return streamRecord{bardCode: code}
 	}
 	code, _ := intAt(status, 0, 0, 0)
 	message, _ := stringAt(status, 0, 0, 1)
+	if code == 3 {
+		return streamRecord{err: &ProtocolError{
+			HTTPStatus: http.StatusBadRequest, Code: http.StatusBadRequest, Retryable: false,
+			Message: fmt.Sprintf("request parameters rejected by Gemini Web (status 3): %s", message),
+		}}
+	}
 	if code == 16 {
 		return streamRecord{err: &ProtocolError{
 			HTTPStatus: http.StatusUnauthorized, Code: http.StatusUnauthorized, Retryable: true, Cause: ErrSignedOut,
-			Message: fmt.Sprintf("generate session indicates signed out (status 16): %s", message),
+			Message: fmt.Sprintf("generation session reported signed out (status 16): %s", message),
 		}}
 	}
 	encoded, _ := json.Marshal(status)
-	return streamRecord{err: retryableProtocolError(fmt.Sprintf("generate session returned error status %s", encoded), nil)}
+	return streamRecord{err: retryableProtocolError(fmt.Sprintf("generation session returned error status %s", encoded), nil)}
 }

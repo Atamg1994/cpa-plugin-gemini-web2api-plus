@@ -1,16 +1,14 @@
 package gemini
 
 import (
-	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"hash/fnv"
 	"math/bits"
-	"math/rand/v2"
 	"net/netip"
-	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	http "github.com/bogdanfinn/fhttp"
@@ -23,67 +21,69 @@ import (
 
 const defaultLanguage = "en-US,en;q=0.9"
 
-// chromeBuild describes the request identity of a Windows x64 Chrome stable build in the version pool, captured from live Gemini Web traffic.
+// chromeBuild holds the request identity of a Windows x64 Chrome stable build in the pool, captured from live Gemini Web traffic.
 type chromeBuild struct {
 	major int
 	// version is the full Chrome version string.
 	version string
+	// released is the stable release date for this milestone (YYYY-MM-DD, from ChromiumDash).
+	released string
 	// brands is the sec-ch-ua header value.
 	brands string
 	// fullBrands is the sec-ch-ua-full-version-list header value.
 	fullBrands string
-	// accept is the Accept header for page and iframe navigation.
+	// accept is the accept header for page and iframe navigations.
 	accept     string
 	validation string
 	// year is the x-browser-year header value.
 	year string
 	// copyright is the x-browser-copyright header value.
 	copyright string
-	// lowEntropy indicates whether new profiles report the low-entropy source variation ID via x-client-data.
-	lowEntropy bool
 	// seed is the seed for x-sec-ch-ua-not-a-border; omitted when empty.
 	seed string
-	// anchors is the hex-encoded trust_anchors TLS extension payload; omitted when empty.
+	// anchors is the hex-encoded TLS trust_anchors extension payload.
 	anchors string
-	// grease indicates whether signature algorithms start with a GREASE value.
-	grease bool
-	// mldsa indicates whether signature algorithms include ML-DSA (0x0904–0x0906).
-	mldsa bool
-	// share is the market share weight of this version among Chrome users.
-	share float64
 }
 
-// chromeLowEntropyBase is Chromium's kLowEntropySourceVariationIdRangeMin base for reporting low-entropy sources (0–7999) as variation IDs.
-const chromeLowEntropyBase = 3320978
+// chromeUpdateLagDays is the maximum delay in days for an account to adopt a new Chrome version, simulating staged rollouts.
+const chromeUpdateLagDays = 28
 
 // chromeAPIKey is the built-in Google API key in Chrome stable used in computing x-sec-ch-ua-not-a-border.
 const chromeAPIKey = "AIzaSyA2KlwBX3mkFo30om9LUFYQhpqLoa_BNhE"
 
-// chromeLatest is the newest build in the version pool, used for requests not bound to any account.
+// chromeLatest is the newest build in the pool, used for requests not tied to a specific account.
 var chromeLatest = &chromeBuilds[len(chromeBuilds)-1]
 
-// IsChromeVersion reports whether major is a Chrome major version present in the version pool.
+// IsChromeVersion reports whether major is a supported Chrome major version in the pool.
 func IsChromeVersion(major int) bool {
 	_, err := chromeBuildFor(major)
 	return major != 0 && err == nil
 }
 
-// PickChromeVersion randomly selects a Chrome major version weighted by user share in the version pool.
-func PickChromeVersion() int {
-	total := 0.0
-	for _, build := range chromeBuilds {
-		total += build.share
-	}
-	point := rand.Float64() * total
-	for _, build := range chromeBuilds {
-		if point -= build.share; point < 0 {
-			return build.major
-		}
-	}
-	return chromeLatest.major
+// ChromeVersion returns the Chrome major version used by accountID at the current date, or the latest version in the pool when accountID is empty.
+func ChromeVersion(accountID string) int {
+	return ChromeVersionAt(accountID, time.Now())
 }
 
-// chromeBuildFor returns the build for major version major, or the latest build in the pool when major is 0.
+// ChromeVersionAt returns the Chrome major version for accountID at time at: deterministically assigns a 0-28 day rollout lag from accountID, picks the latest build released on or before (at - lag) or the earliest build if all are newer, or the latest version when accountID is empty.
+func ChromeVersionAt(accountID string, at time.Time) int {
+	if accountID == "" {
+		return chromeLatest.major
+	}
+	hash := fnv.New32a()
+	hash.Write([]byte(accountID))
+	lag := int(hash.Sum32() % (chromeUpdateLagDays + 1))
+	cutoff := at.UTC().AddDate(0, 0, -lag).Format(time.DateOnly)
+	chosen := chromeBuilds[0].major
+	for _, build := range chromeBuilds {
+		if build.released <= cutoff {
+			chosen = build.major
+		}
+	}
+	return chosen
+}
+
+// chromeBuildFor returns the build for Chrome major version, or the latest build when major is 0.
 func chromeBuildFor(major int) (*chromeBuild, error) {
 	if major == 0 {
 		return chromeLatest, nil
@@ -93,10 +93,10 @@ func chromeBuildFor(major int) (*chromeBuild, error) {
 			return &chromeBuilds[index], nil
 		}
 	}
-	return nil, fmt.Errorf("Chrome %d is not in the version pool", major)
+	return nil, fmt.Errorf("Chrome %d is not in the supported build pool", major)
 }
 
-// ChromeUserAgent returns the Chrome User-Agent for major version major (or the latest pool version when major is 0).
+// ChromeUserAgent returns the Chrome User-Agent string for major, or the latest version in the pool when major is 0.
 func ChromeUserAgent(major int) string {
 	if major == 0 {
 		major = chromeLatest.major
@@ -104,38 +104,49 @@ func ChromeUserAgent(major int) string {
 	return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + strconv.Itoa(major) + ".0.0.0 Safari/537.36"
 }
 
-// NewHTTPClient creates an HTTP client using proxyURL whose TLS and HTTP/2 match Chrome stable for major version major, canceling requests after continuous idle with no I/O; empty proxyURL connects directly, and major 0 selects the latest version in the pool.
+// NewHTTPClient creates an HTTP client configured with proxyURL and Chrome stable TLS/HTTP2 fingerprints for major (0 for latest), canceling requests after idle duration without I/O.
 func NewHTTPClient(idle time.Duration, proxyURL string, major int) (tls_client.HttpClient, error) {
 	build, err := chromeBuildFor(major)
 	if err != nil {
 		return nil, err
 	}
-	return build.httpClient(idle, tls_client.WithProxyUrl(proxyURL))
+	return build.httpClient(idle, proxyURL)
 }
 
-// httpClient creates an HTTP client for this build that cancels requests after continuous idle with no I/O, using connect to configure the proxy or TCP dialer: HTTPS requests use Chrome HTTP/2 with randomized TLS extension order per connection, HEADERS frame weights derived from the priority header, and stream dependencies matching Chromium's network stack over open streams.
-func (b *chromeBuild) httpClient(idle time.Duration, connect tls_client.HttpClientOption) (tls_client.HttpClient, error) {
+// httpClient creates an HTTP client for this build that cancels requests after idle without I/O: HTTPS requests use Chrome HTTP/2 transport with randomized TLS extension order per connection, PRIORITY weights from the priority header, and stream dependencies matching Chrome's network stack.
+func (b *chromeBuild) httpClient(idle time.Duration, proxyURL string) (tls_client.HttpClient, error) {
 	profile := b.clientProfile()
-	jar := newCookieJar()
+	jar := newAtomicCookieJar(newCookieJar())
 	base, err := tls_client.NewHttpClient(tls_client.NewNoopLogger(),
 		tls_client.WithTimeoutSeconds(chromeConnectTimeoutSeconds),
 		tls_client.WithClientProfile(profile),
 		tls_client.WithRandomTLSExtensionOrder(),
 		tls_client.WithNotFollowRedirects(),
 		tls_client.WithCookieJar(jar),
-		connect,
+		tls_client.WithProxyUrl(proxyURL),
 	)
 	if err != nil {
 		return nil, err
 	}
-	return &chromeClient{HttpClient: base, idle: idle, client: http.Client{
-		Transport:     newChromeTransport(base.GetDialer(), profile),
-		Jar:           jar,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}}, nil
+	transport := newChromeTransport(base.GetDialer(), profile, strings.TrimSpace(proxyURL) == "")
+	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &chromeClient{
+		HttpClient: base,
+		jar:        jar,
+		idle:       idle,
+		client: http.Client{
+			Transport:     transport,
+			Jar:           jar,
+			CheckRedirect: noRedirect,
+		},
+		noCookieClient: http.Client{
+			Transport:     transport,
+			CheckRedirect: noRedirect,
+		},
+	}, nil
 }
 
-// clientProfile returns a profile based on tls-client's Chrome 152 profile with signature algorithms and trust_anchors adjusted to match this build; the base profile orders signature algorithms as GREASE, ML-DSA, then the remaining algorithms.
+// clientProfile returns a tls-client profile based on Chrome_152 with trust_anchors overridden for this build.
 func (b *chromeBuild) clientProfile() profiles.ClientProfile {
 	base := profiles.Chrome_152
 	anchors, _ := hex.DecodeString(b.anchors)
@@ -146,24 +157,11 @@ func (b *chromeBuild) clientProfile() profiles.ClientProfile {
 		if err != nil {
 			return tls.ClientHelloSpec{}, err
 		}
-		extensions := spec.Extensions[:0]
 		for _, extension := range spec.Extensions {
-			switch typed := extension.(type) {
-			case *tls.SignatureAlgorithmsExtension:
-				typed.SupportedSignatureAlgorithms = slices.DeleteFunc(typed.SupportedSignatureAlgorithms, func(scheme tls.SignatureScheme) bool {
-					return !b.grease && scheme&0x0f0f == 0x0a0a || !b.mldsa && scheme >= 0x0904 && scheme <= 0x0906
-				})
-			case *tls.GenericExtension:
-				if typed.Id == 0xca34 {
-					if len(anchors) == 0 {
-						continue
-					}
-					typed.Data = anchors
-				}
+			if typed, ok := extension.(*tls.GenericExtension); ok && typed.Id == 0xca34 {
+				typed.Data = anchors
 			}
-			extensions = append(extensions, extension)
 		}
-		spec.Extensions = extensions
 		return spec, nil
 	}
 	return profiles.NewClientProfile(hello, base.GetSettings(), base.GetSettingsOrder(), base.GetPseudoHeaderOrder(), base.GetConnectionFlow(),
@@ -173,7 +171,7 @@ func (b *chromeBuild) clientProfile() profiles.ClientProfile {
 
 var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
 
-// IsDisallowedRemoteIP reports whether a remote media destination IP is loopback, private, CGNAT, link-local, multicast, or unspecified.
+// IsDisallowedRemoteIP reports whether ip is loopback, private, CGNAT, link-local, multicast, or unspecified.
 func IsDisallowedRemoteIP(ip netip.Addr) bool {
 	ip = ip.Unmap()
 	return !ip.IsValid() ||
@@ -192,7 +190,7 @@ func newCookieJar() http.CookieJar {
 	return jar
 }
 
-// chromeBuild returns the build bound to the client's account, or the latest build in the pool if unbound.
+// chromeBuild returns the build pinned to this client's account, or the latest build for unassociated clients.
 func (c *Client) chromeBuild() *chromeBuild {
 	if c.chrome == nil {
 		return chromeLatest
@@ -200,7 +198,7 @@ func (c *Client) chromeBuild() *chromeBuild {
 	return c.chrome
 }
 
-// applyChromeHeaders sets the User-Agent, low-entropy client hints, and language for the account's Chrome version; when google is true, Google-domain-specific headers are also set.
+// applyChromeHeaders sets User-Agent, low-entropy client hints, and accept-language for the pinned Chrome build; when google is true, it also sets Google-specific client hints and browser headers.
 func (c *Client) applyChromeHeaders(req *http.Request, google bool) {
 	b := c.chromeBuild()
 	req.Header.Set("user-agent", ChromeUserAgent(b.major))
@@ -223,22 +221,12 @@ func (c *Client) applyChromeHeaders(req *http.Request, google bool) {
 	req.Header.Set("x-browser-year", b.year)
 	req.Header.Set("x-browser-validation", b.validation)
 	req.Header.Set("x-browser-copyright", b.copyright)
-	if b.lowEntropy {
-		req.Header.Set("x-client-data", lowEntropyClientData(c.accountID))
-	}
 	if b.seed != "" {
 		req.Header.Set("x-sec-ch-ua-not-a-border", b.notABorder(time.Now()))
 	}
 }
 
-// lowEntropyClientData returns an x-client-data header containing only the low-entropy variation ID (protobuf field 1 varint, base64-encoded); Chromium picks a random low-entropy source per install, and here it is derived from the account ID's FNV-1a hash modulo 8000.
-func lowEntropyClientData(accountID string) string {
-	hash := fnv.New32a()
-	hash.Write([]byte(accountID))
-	return base64.StdEncoding.EncodeToString(binary.AppendUvarint([]byte{0x08}, uint64(chromeLowEntropyBase+hash.Sum32()%8000)))
-}
-
-// notABorder computes x-sec-ch-ua-not-a-border per Chrome's GetCompaneroValue: initialized from four big-endian seed words, it absorbs the API key, User-Agent, and decimal floor(UnixMillis/300000) byte by byte, then encodes the four little-endian words (low nibble first) using the alphabet qazwsxedcrfvtgby.
+// notABorder computes x-sec-ch-ua-not-a-border matching Chrome's GetCompaneroValue: seeds four big-endian words from seed, absorbs the API key, User-Agent, and decimal UnixMillis/300000 byte by byte, and encodes each word little-endian low-nibble-first using alphabet qazwsxedcrfvtgby.
 func (b *chromeBuild) notABorder(now time.Time) string {
 	state := [4]uint32{}
 	for index := range state {

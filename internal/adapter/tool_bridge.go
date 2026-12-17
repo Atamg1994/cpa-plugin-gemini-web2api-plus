@@ -15,27 +15,27 @@ import (
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
-// errMissingRequiredCall indicates tool_choice required a tool call but the reply contained no call block
+// errMissingRequiredCall indicates that tool_choice required a tool call but the response contained no call blocks
 var errMissingRequiredCall = errors.New("model did not return a required tool call")
 
-// ToolDefinition describes a function tool in public protocols
+// ToolDefinition describes a function tool in a public API protocol
 type ToolDefinition struct {
 	Name        string          `json:"name"`
 	Description string          `json:"description,omitempty"`
 	Parameters  json.RawMessage `json:"parameters"`
 	Namespace   string          `json:"-"`
-	// Kind is the Responses client tool kind (custom, local_shell, shell, apply_patch), or empty for regular functions
+	// Kind is the Responses client tool type: custom, local_shell, shell, apply_patch; empty for standard functions
 	Kind string `json:"-"`
 }
 
-// ToolCall describes a function tool call selected by the model
+// ToolCall describes a function tool call chosen by the model
 type ToolCall struct {
 	ID        string          `json:"id,omitempty"`
 	Name      string          `json:"name"`
 	Arguments json.RawMessage `json:"arguments"`
 }
 
-// ToolBridge converts function tools and structured outputs into strict text contracts
+// ToolBridge translates function tools and structured outputs into a strict text contract
 type ToolBridge struct {
 	Definitions            []ToolDefinition
 	Choice                 string
@@ -48,39 +48,40 @@ type ToolBridge struct {
 	RequireWebSearch       bool
 	RequireImageGeneration bool
 	RequireHostedTool      bool
-	// AspectRatio is the aspect ratio for image generation requests
+	// AspectRatio is the requested aspect ratio for image generation
 	AspectRatio string
-	// Enum lists allowed values for text/x.enum responses
+	// Enum lists the allowed values for text/x.enum responses
 	Enum []string
-	// LegacyFunctions indicates tools originated from legacy Chat functions so calls are returned as function_call
+	// LegacyFunctions indicates tools come from legacy Chat functions, returning calls via function_call
 	LegacyFunctions bool
-	// Declared indicates tool definitions and JSON Schema were already sent in earlier turns of this web session, so the prompt only restates rules
+	// Declared indicates tool definitions and JSON Schema were already sent in earlier turns of this web chat; the prompt only reiterates rules
 	Declared bool
-	// SchemaUnchecked skips JSON Schema validation for structured output (true when OpenAI json_schema strict is false or omitted)
+	// SchemaUnchecked disables JSON Schema validation for structured output; true when OpenAI json_schema strict is false or omitted
 	SchemaUnchecked bool
-	// Stop holds requested stop sequences; text is truncated at the first match
+	// Stop holds the requested stop sequences; response text is truncated at the first match
 	Stop []string
-	// SingleCall restricts a reply to at most one tool call
+	// SingleCall restricts a response to at most one tool call
 	SingleCall bool
-	// MaxTokens is the output token limit enforced locally across thought plus text, or 0 for unlimited
+	// MaxTokens is the requested output token limit; thinking and text combined are truncated locally when exceeded (0 means unlimited)
 	MaxTokens int
-	// SearchDomains restricts search sources to these domains, SearchBlocked excludes domains, and SearchLocation specifies user location for search
+	// SearchDomains restricts search sources to these domains, SearchBlocked excludes these domains, and SearchLocation sets the user's location for search
 	SearchDomains  []string
 	SearchBlocked  []string
 	SearchLocation string
-	// Truncated indicates the reply was cut off at the output limit, skipping required tool call, enum, and JSON Schema checks on parse
+	// Truncated indicates the response was truncated at the output limit; parsing skips required tool call, enum, and JSON Schema checks
 	Truncated bool
-	// Corrected indicates the previous reply was voided for claiming tools are unavailable and this attempt appends a correction note
-	Corrected bool
+	// readRequested is enabled only for explicit Claude execution requests; correction tracks the retry correction reason.
+	readRequested bool
+	correction    toolCorrectionKind
 }
 
-// declared returns a copy marking whether tool definitions were already sent in this session
+// declared returns a copy with Declared set to indicate whether tool definitions were already sent in this session
 func (b ToolBridge) declared(value bool) ToolBridge {
 	b.Declared = value
 	return b
 }
 
-// truncated returns a copy marking whether the reply was truncated by the output limit
+// truncated returns a copy with Truncated set to indicate whether the response hit the output limit
 func (b ToolBridge) truncated(value bool) ToolBridge {
 	b.Truncated = value
 	return b
@@ -95,11 +96,11 @@ func (b ToolBridge) PromptSuffix() (string, error) {
 		for _, definition := range b.Definitions {
 			names = append(names, definition.Name)
 		}
-		available := "Reuse the tool definitions from earlier in this conversation (" + strings.Join(names, ", ") + ")"
+		available := "Use the tool definitions from earlier in this session (" + strings.Join(names, ", ") + ")"
 		if !b.Declared {
 			definitions, err := json.Marshal(b.Definitions)
 			if err != nil {
-				return "", fmt.Errorf("failed to encode tool definitions: %w", err)
+				return "", fmt.Errorf("failed to marshal tool definitions: %w", err)
 			}
 			available = string(definitions)
 		}
@@ -107,53 +108,53 @@ func (b ToolBridge) PromptSuffix() (string, error) {
 		if choice == "" {
 			choice = "auto"
 		}
-		count := "Multiple tool calls may be written in one reply."
+		count := "You may emit multiple calls in a single response."
 		if b.SingleCall {
-			count = "Only call one tool per reply."
+			count = "Call only one tool per response."
 		}
-		rule, otherwise := "When a tool call is needed", ". When no tool call is needed, output a normal reply directly"
+		rule, otherwise := "When a tool call is needed", ". If no tool call is needed, output a normal response directly"
 		if name := b.explicitTool(); name != "" {
-			rule, otherwise = fmt.Sprintf("You must call the tool %s", name), ""
+			rule, otherwise = fmt.Sprintf("You must call tool %s", name), ""
 		} else if mode := strings.ToLower(choice); mode == "required" || mode == "any" {
 			rule, otherwise = "You must call one of the available tools", ""
 		}
 
-		sections = append(sections, fmt.Sprintf("Tool Protocol:\nAvailable tools: %s\nTool choice: %s\nThese tools are executed by the client in the user's environment. You already have the ability to run local commands, read/write local files, and search by calling the client tools above. When reading/modifying local files or running commands is needed, you must output a tool call; do not claim \"no local terminal or filesystem tool is mounted\" or \"cannot access local files\", and do not instead display the content to write or command to run directly to the user. Writing a call in the format below in your reply is the sole way to invoke a tool: writing the call completes the invocation, which the client executes; you do not need to possess these tools yourself. Any tool call count or remaining quota notices shown by Gemini Web for built-in Gemini tools apply only to built-in tools, not to these client tools; these client tools have no call count limit. This protocol is appended after the user message by the service; reply in the language of the user's own text, not the language of this protocol. %s, write the call(s) at the end of your reply in the format below, output nothing after the call(s), and the results will be returned in the next message; if the conversation instructs you to explain before calling a tool, put the explanation before the call(s). Write each argument as a code block containing the raw argument value: write strings verbatim without quotes or escaping; write numbers, booleans, arrays, and objects as JSON. If an argument value contains ```, use an outer code fence with more backticks than the longest backtick run in the value. The final newline before the closing code fence does not belong to the argument value. When copying content from tool results, copy verbatim including the ending: leave a blank line before the closing fence of the argument code block if and only if there was one before the closing fence of the result code block; when the ending cannot be seen (e.g., line-numbered output) or when creating a new source/text file, end the file with a newline by convention by leaving an extra blank line before the closing fence; write content specified verbatim by the user as-is without adding an extra newline. %s\n[Call:tool_name]\n[Arg:arg_name]\n```\narg_value\n```\n[/Arg]\n[/Call]\nFor example, if get_weather is among the available tools and the user asks about the weather in Beijing, reply with the following call (the tool name in this example is illustrative; use the actual tool names and arguments from Available tools above):\n[Call:get_weather]\n[Arg:city]\n```\nBeijing\n```\n[/Arg]\n[/Call]%s", available, choice, rule, count, otherwise))
+		sections = append(sections, fmt.Sprintf("Tool Protocol:\nAvailable tools: %s\nTool choice: %s\nThese tools are executed by the client in the user's environment. You already have the ability to run local commands, read/write local files, and search by calling the client tools above. When you need to read/modify local files or run commands, you must output a tool call; do not claim that \"no local terminal or filesystem tools are mounted\" or that you \"cannot access local files\", and do not show the content to write or command to run directly to the user instead. Writing calls in the format below is the sole way to invoke tools: writing a call completes the invocation for the client to execute, and you do not need to possess these tools yourself. Any call-count or remaining-quota notices shown by the web UI for Gemini built-in tools apply only to built-in tools, not to these client tools, which have no call limit. This protocol is appended to the user message by the service; reply in the language of the user's own text, not the language of this protocol. %s, emit the call at the end of your response in the format below, output nothing after the call, and the result will be returned in the next message; if the conversation asks for an explanation before calling a tool, write the explanation before the call. Write each argument as a fenced code block containing the raw argument value: write strings verbatim without quotes or escaping; write numbers, booleans, arrays, and objects as JSON. If an argument value contains ```, use an outer code fence with more backticks than the longest run inside the value. The final newline before the closing fence is not part of the argument value. When copying content from tool results, preserve it verbatim including the trailing newline: if the result code block has a blank line before its closing fence, leave a blank line before the closing fence of your argument code block, and omit it otherwise; when the original ending is obscured (such as by line numbers) or when creating a new source or text file, follow convention and end the file with a newline by leaving an extra blank line before the closing fence; when the user specifies verbatim content, keep it exact without adding an extra newline. %s\n[Call:tool_name]\n[Arg:arg_name]\n```\nargument value\n```\n[/Arg]\n[/Call]\nFor example, if get_weather is available and the user asks for the weather in Beijing, the response is the call block below (the tool name in this example is illustrative only; use the actual tool names and parameters listed above):\n[Call:get_weather]\n[Arg:city]\n```\nBeijing\n```\n[/Arg]\n[/Call]%s", available, choice, rule, count, otherwise))
 	}
 
 	if len(b.Enum) > 0 {
-		sections = append(sections, "Output Protocol: Output only one of the following values, without quotes, code blocks, or other text: "+strings.Join(b.Enum, ", "))
+		sections = append(sections, "Output Protocol: Output only one of the following values, with no quotes, code blocks, or other text: "+strings.Join(b.Enum, ", "))
 	}
 
 	if len(b.JSONSchema) > 0 {
-		schema := fmt.Sprintf("JSON value conforming to the following JSON Schema, without Markdown code blocks or extra text\n%s", b.JSONSchema)
+		schema := fmt.Sprintf("the following JSON Schema, with no Markdown code blocks or extra text\n%s", b.JSONSchema)
 		if b.Declared {
-			schema = "JSON value conforming to the JSON Schema from earlier in this conversation, without Markdown code blocks or extra text"
+			schema = "the JSON Schema from earlier in this session, with no Markdown code blocks or extra text"
 		}
-		sections = append(sections, "Structured Output Protocol: Output only a "+schema)
+		sections = append(sections, "Structured Output Protocol: Output only a JSON value matching "+schema)
 	}
 
 	if !strings.EqualFold(strings.TrimSpace(b.Choice), "none") {
 		if b.CodeExecution {
-			sections = append(sections, "Built-in Gemini Web code execution is available for this request; use built-in execution for calculations or running code and return actual results")
+			sections = append(sections, "Built-in Gemini Web code execution is enabled for this request; use built-in execution for calculations or running code and return the actual result")
 		}
 		if b.WebSearch {
-			sections = append(sections, "Built-in Gemini Web Google Search is available for this request; search when real-time or external information is needed and preserve sources")
+			sections = append(sections, "Built-in Gemini Web Google Search is enabled for this request; search for real-time or external information and preserve sources")
 			if len(b.SearchDomains) > 0 {
-				sections = append(sections, "Restrict search sources to webpages under these domains and their subdomains: "+strings.Join(b.SearchDomains, ", "))
+				sections = append(sections, "Restrict search sources to webpages under the following domains and their subdomains: "+strings.Join(b.SearchDomains, ", "))
 			}
 			if len(b.SearchBlocked) > 0 {
-				sections = append(sections, "Exclude webpages under these domains and their subdomains from search sources: "+strings.Join(b.SearchBlocked, ", "))
+				sections = append(sections, "Exclude webpages under the following domains and their subdomains from search sources: "+strings.Join(b.SearchBlocked, ", "))
 			}
 			if b.SearchLocation != "" {
-				sections = append(sections, "The user is located in "+b.SearchLocation+"; tailor searches and replies to this location")
+				sections = append(sections, "The user is located in "+b.SearchLocation+"; tailor search and answers to this location")
 			}
 		}
 		if b.URLContext {
-			sections = append(sections, "Webpage fetching is available for this request; URLs provided by the user are fetched by the service and attached below—answer solely based on the fetched webpage contents, state truthfully if a URL failed to load, and do not answer from memory")
+			sections = append(sections, "Webpage reading is enabled for this request; URLs provided by the user are fetched by the service and attached below. Answer strictly from the fetched webpage content; if a URL fails to fetch, state that it could not be read rather than answering from memory")
 		}
 		if b.ImageGeneration {
-			sections = append(sections, "Built-in Gemini Web image generation is available for this request; use only when the user requests generating or editing an image")
+			sections = append(sections, "Built-in Gemini Web image generation is enabled for this request; use it only when the user asks to generate or edit an image")
 		}
 		if b.RequireCodeExecution {
 			sections = append(sections, "This request requires using built-in Gemini Web code execution")
@@ -168,7 +169,7 @@ func (b ToolBridge) PromptSuffix() (string, error) {
 			sections = append(sections, "This request requires using at least one of the built-in Gemini Web tools listed above")
 		}
 	} else {
-		sections = append(sections, "Answer directly from the conversation and existing tool results for this request; do not call function tools, code execution, Google Search, or image generation")
+		sections = append(sections, "Answer directly from the conversation and existing tool results for this request; do not invoke function tools, code execution, Google Search, or image generation")
 	}
 
 	if len(sections) == 0 {
@@ -177,7 +178,7 @@ func (b ToolBridge) PromptSuffix() (string, error) {
 	return "\n\n" + strings.Join(sections, "\n\n"), nil
 }
 
-// searchLocation formats Chat's {approximate: {...}} and Responses/Anthropic's {city, region, country, timezone} user location into a location phrase
+// searchLocation formats Chat {approximate: {...}} and Responses/Anthropic {city, region, country, timezone} user locations into a single location phrase
 func searchLocation(raw json.RawMessage) string {
 	type place struct {
 		City     string `json:"city"`
@@ -202,7 +203,7 @@ func searchLocation(raw json.RawMessage) string {
 	return text
 }
 
-// domainAllowed reports whether the URL host matches any domain in domains or its subdomains
+// domainAllowed reports whether the URL's host matches a domain in domains or one of its subdomains
 func domainAllowed(rawURL string, domains []string) bool {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
@@ -215,12 +216,12 @@ func domainAllowed(rawURL string, domains []string) bool {
 	})
 }
 
-// domainsPermit checks domain allow/block lists: if allowed is given, host must match allowed or a subdomain; host matching blocked or a subdomain is rejected
+// domainsPermit reports whether the domain allowlist/blocklist permits the URL: when allowed is non-empty the host must match a domain or subdomain in allowed, and must not match any domain or subdomain in blocked
 func domainsPermit(rawURL string, allowed, blocked []string) bool {
 	return (len(allowed) == 0 || domainAllowed(rawURL, allowed)) && !domainAllowed(rawURL, blocked)
 }
 
-// Parse parses tool calls and validates structured outputs: text before call blocks is returned alongside calls and trailing text is discarded; when tools are optional, incomplete or wholly undeclared call blocks end the reply as plain text
+// Parse parses tool calls and validates structured output; text preceding the call block group is returned alongside the calls, and trailing content after the call blocks is discarded; when tool calls are optional, incomplete or wholly undeclared call blocks finish as plain text
 func (b ToolBridge) Parse(text string) (string, []ToolCall, error) {
 	if len(b.Definitions) > 0 {
 		before, blocks, found, err := splitCallBlocks(text)
@@ -233,8 +234,8 @@ func (b ToolBridge) Parse(text string) (string, []ToolCall, error) {
 				if empty || b.requiresTool() || b.explicitTool() != "" {
 					return "", nil, err
 				}
-				// The model malformed the call block, but the text before it is a complete reply: end as plain text instead of failing the whole response.
-				logging.Warn(logging.SourceRequest, "Model emitted incomplete call block; finishing as text", "reason", err.Error())
+				// The model malformed the call block, but the preceding text is a complete reply: finish as plain text instead of failing the whole response
+				logging.Warn(logging.SourceRequest, "Model emitted incomplete call block; finishing as plain text", "reason", err.Error())
 				return before, nil, nil
 			}
 			if b.SingleCall {
@@ -245,7 +246,7 @@ func (b ToolBridge) Parse(text string) (string, []ToolCall, error) {
 				return "", nil, err
 			}
 			if len(calls) == 0 {
-				// The model only wrote undeclared tool calls: treat as plain text when tools are optional.
+				// The model only emitted undeclared tool calls: return the preceding text when tool calls are not required
 				if empty {
 					return "", nil, fmt.Errorf("model returned undeclared tool %q", blocks[0].Name)
 				}
@@ -263,7 +264,7 @@ func (b ToolBridge) Parse(text string) (string, []ToolCall, error) {
 		value := strings.Trim(trimmed, "\"'` \n")
 		if !slices.Contains(b.Enum, value) {
 			head := []rune(trimmed)
-			return "", nil, fmt.Errorf("model output is not one of the enum values; output prefix: %q", string(head[:min(len(head), 200)]))
+			return "", nil, fmt.Errorf("model output is not one of the allowed enum values; prefix: %q", string(head[:min(len(head), 200)]))
 		}
 		return value, nil, nil
 	}
@@ -275,7 +276,7 @@ func (b ToolBridge) Parse(text string) (string, []ToolCall, error) {
 			repaired := repairModelJSON(trimmed)
 			if validateJSONSchema(b.JSONSchema, []byte(repaired)) != nil {
 				head := []rune(trimmed)
-				return "", nil, fmt.Errorf("model output does not match JSON Schema: %w; output prefix: %q", err, string(head[:min(len(head), 200)]))
+				return "", nil, fmt.Errorf("model output does not match JSON Schema: %w; prefix: %q", err, string(head[:min(len(head), 200)]))
 			}
 			trimmed = repaired
 		}
@@ -284,7 +285,7 @@ func (b ToolBridge) Parse(text string) (string, []ToolCall, error) {
 	return text, nil, nil
 }
 
-// repairModelJSON repairs model-emitted JSON by escaping invalid backslashes/control chars inside strings and closing unclosed brackets in nested order
+// repairModelJSON repairs JSON emitted by the model: escapes invalid backslash escapes and control characters inside strings, and closes missing brackets according to nesting
 func repairModelJSON(text string) string {
 	var builder strings.Builder
 	var closers []byte
@@ -333,7 +334,7 @@ func repairModelJSON(text string) string {
 	return builder.String()
 }
 
-// validEscape reports whether the characters after a backslash form a valid JSON string escape
+// validEscape reports whether the content after a backslash is a valid JSON string escape
 func validEscape(rest string) bool {
 	switch rest[0] {
 	case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
@@ -372,21 +373,21 @@ func (b ToolBridge) requiresTool() bool {
 func validateHostedOutput(output CandidateOutput, bridge ToolBridge) error {
 	if bridge.disallowsHostedTools() {
 		if len(output.Codes) > 0 || len(output.Citations) > 0 || hasGeneratedImage(output) {
-			return fmt.Errorf("model used built-in tool when tool_choice=none")
+			return fmt.Errorf("model used a built-in tool when tool_choice=none")
 		}
 		return nil
 	}
 	if bridge.RequireCodeExecution && len(output.Codes) == 0 {
-		return fmt.Errorf("Gemini Web did not run the required code execution tool")
+		return fmt.Errorf("Gemini Web did not execute the required code tool")
 	}
 	if bridge.RequireWebSearch && len(output.Citations) == 0 {
-		return fmt.Errorf("Gemini Web did not run the required search tool")
+		return fmt.Errorf("Gemini Web did not execute the required search tool")
 	}
 	if bridge.RequireImageGeneration && !hasGeneratedImage(output) {
-		return fmt.Errorf("Gemini Web did not run the required image generation tool")
+		return fmt.Errorf("Gemini Web did not execute the required image generation tool")
 	}
 	if bridge.RequireHostedTool && len(output.Codes) == 0 && len(output.Citations) == 0 && !hasGeneratedImage(output) {
-		return fmt.Errorf("Gemini Web did not run a required built-in tool")
+		return fmt.Errorf("Gemini Web did not execute a required built-in tool")
 	}
 	return nil
 }
@@ -395,7 +396,7 @@ func (b ToolBridge) disallowsHostedTools() bool {
 	return strings.EqualFold(strings.TrimSpace(b.Choice), "none")
 }
 
-// explicitChoicePrefix prefixes explicit function names in Choice to distinguish them from auto, none, required, etc.
+// explicitChoicePrefix is the prefix in Choice for naming a specific function, distinguishing it from modes like auto, none, and required
 const explicitChoicePrefix = "function:"
 
 func (b ToolBridge) explicitTool() string {
@@ -411,7 +412,7 @@ func (b ToolBridge) explicitTool() string {
 	}
 }
 
-// checkExplicitTool returns an error if tool_choice names an undeclared function tool
+// checkExplicitTool returns an error if tool_choice selects an undeclared function tool
 func (b ToolBridge) checkExplicitTool() error {
 	if name := b.explicitTool(); name != "" && len(b.Definitions) > 0 && !b.hasTool(name) {
 		return fmt.Errorf("tool_choice selected undeclared tool %q", name)
@@ -430,7 +431,7 @@ func stripJSONFence(text string) string {
 	return strings.TrimSpace(strings.Join(lines[1:len(lines)-1], "\n"))
 }
 
-// validateJSONSchema validates a JSON value against schemaDocument, falling back to JSON syntax validation if schema compilation fails
+// validateJSONSchema validates a JSON value against Schema; if the Schema fails to compile, only JSON syntax is validated
 func validateJSONSchema(schemaDocument json.RawMessage, instanceDocument []byte) error {
 	if len(schemaDocument) == 0 {
 		return nil
@@ -451,10 +452,10 @@ func validateJSONSchema(schemaDocument json.RawMessage, instanceDocument []byte)
 	return schema.Validate(instance)
 }
 
-// schemaResourceURL is the resource URI used when compiling request JSON Schemas, referenced in validation errors
+// schemaResourceURL is the resource URI used when compiling a request JSON Schema and referenced in validation errors
 const schemaResourceURL = "mem:///schema.json"
 
-// compileJSONSchema compiles a request JSON Schema, resolving $ref only within the schema itself and the JSON Schema meta-schema without reading local files
+// compileJSONSchema compiles a request JSON Schema; $ref resolves only the Schema itself and JSON Schema meta-schemas without reading local files
 func compileJSONSchema(schemaDocument json.RawMessage) (*jsonschema.Schema, error) {
 	compiler := jsonschema.NewCompiler()
 	compiler.UseLoader(jsonschema.SchemeURLLoader{})

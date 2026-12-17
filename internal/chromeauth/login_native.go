@@ -146,7 +146,7 @@ func FindLocalChromeBinary() string {
 // verifies the session with gemini.NewClient, and closes the browser window.
 func RunIncognitoLogin(ctx context.Context, req IsolatedLoginRequest) (IsolatedLoginResult, error) {
 	if runtime.GOOS == "linux" && os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
-		return IsolatedLoginResult{}, errors.New("no graphical desktop environment (missing DISPLAY / WAYLAND_DISPLAY); cannot launch local Chrome window, please paste cookies to import")
+		return IsolatedLoginResult{}, errors.New("no graphical desktop environment detected (missing DISPLAY / WAYLAND_DISPLAY); cannot launch local Chrome window, please paste cookies to import")
 	}
 
 	chromeBin := strings.TrimSpace(req.BrowserPath)
@@ -154,7 +154,7 @@ func RunIncognitoLogin(ctx context.Context, req IsolatedLoginRequest) (IsolatedL
 		chromeBin = FindLocalChromeBinary()
 	}
 	if chromeBin == "" {
-		return IsolatedLoginResult{}, errors.New("no local Chrome / Edge / Brave browser found; install Chrome or set GEMINI_CHROME_PATH")
+		return IsolatedLoginResult{}, errors.New("local Chrome / Edge / Brave browser not found; please install Chrome or set GEMINI_CHROME_PATH")
 	}
 
 	timeout := req.Timeout
@@ -177,12 +177,12 @@ func RunIncognitoLogin(ctx context.Context, req IsolatedLoginRequest) (IsolatedL
 
 	debugPort, err := pickFreeLocalPort()
 	if err != nil {
-		return IsolatedLoginResult{}, fmt.Errorf("allocate local debug port: %w", err)
+		return IsolatedLoginResult{}, fmt.Errorf("failed to allocate local debug port: %w", err)
 	}
 
 	userDataDir, err := os.MkdirTemp("", "gemini-web2api-chrome-login-*")
 	if err != nil {
-		return IsolatedLoginResult{}, fmt.Errorf("create temp browser profile dir: %w", err)
+		return IsolatedLoginResult{}, fmt.Errorf("failed to create temporary browser profile directory: %w", err)
 	}
 	defer func() {
 		for range 6 {
@@ -216,7 +216,7 @@ func RunIncognitoLogin(ctx context.Context, req IsolatedLoginRequest) (IsolatedL
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
-		return IsolatedLoginResult{}, fmt.Errorf("launch Chrome browser: %w", err)
+		return IsolatedLoginResult{}, fmt.Errorf("failed to launch Chrome browser: %w", err)
 	}
 
 	var procExited atomic.Bool
@@ -277,7 +277,7 @@ func RunIncognitoLogin(ctx context.Context, req IsolatedLoginRequest) (IsolatedL
 		case <-loginCtx.Done():
 			return IsolatedLoginResult{}, errors.New("timed out waiting for Google Gemini Web login (5 minutes); please retry")
 		case <-waitDone:
-			return IsolatedLoginResult{}, errors.New("browser window closed; login canceled")
+			return IsolatedLoginResult{}, errors.New("browser window closed; login cancelled")
 		case <-ticker.C:
 		}
 
@@ -357,9 +357,6 @@ func RunIncognitoLogin(ctx context.Context, req IsolatedLoginRequest) (IsolatedL
 		storagePath = filepath.Join(req.OutputDir, accountID, storageFileName)
 		state.Metadata = auth.Inherit(storagePath, state.Metadata)
 	}
-	if !gemini.IsChromeVersion(state.Metadata.Chrome) {
-		state.Metadata.Chrome = gemini.PickChromeVersion()
-	}
 	if storagePath != "" {
 		file, err := auth.New(storagePath, state)
 		if err != nil {
@@ -408,14 +405,14 @@ func prepareBrowserProxy(proxyAddr string) (string, func(), error) {
 	}
 	parsed, err := url.Parse(proxyAddr)
 	if err != nil {
-		return "", noop, fmt.Errorf("parse proxy address: %w", err)
+		return "", noop, fmt.Errorf("failed to parse proxy URL: %w", err)
 	}
 	if parsed.User == nil && !strings.EqualFold(parsed.Scheme, "https") {
 		return proxyAddr, noop, nil
 	}
 	relay, err := proxydial.StartRelay(parsed)
 	if err != nil {
-		return "", noop, fmt.Errorf("start local proxy relay: %w", err)
+		return "", noop, fmt.Errorf("failed to start local proxy relay: %w", err)
 	}
 	return "socks5://" + relay.Addr().String(), func() { _ = relay.Close() }, nil
 }
@@ -428,7 +425,7 @@ func pickFreeLocalPort() (int, error) {
 	defer listener.Close()
 	addr, ok := listener.Addr().(*net.TCPAddr)
 	if !ok || addr.Port <= 0 {
-		return 0, errors.New("failed to acquire free local port")
+		return 0, errors.New("failed to acquire a free local port")
 	}
 	return addr.Port, nil
 }
@@ -471,7 +468,7 @@ func waitForCDPReady(ctx context.Context, client *http.Client, port int, exited 
 		case <-time.After(150 * time.Millisecond):
 		}
 	}
-	return errors.New("timed out waiting for Chrome remote debugging port")
+	return errors.New("timed out waiting for Chrome remote debugging port to become ready")
 }
 
 func listCDPPageTargets(ctx context.Context, client *http.Client, port int) ([]cdpPageTarget, error) {

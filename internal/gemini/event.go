@@ -1,6 +1,8 @@
 package gemini
 
-// EventKind represents the normalized protocol event type.
+import "errors"
+
+// EventKind identifies the normalized protocol event type.
 type EventKind string
 
 const (
@@ -16,7 +18,7 @@ const (
 	EventDone          EventKind = "done"
 )
 
-// SnapshotOperation describes how a cumulative snapshot changed relative to the previous version.
+// SnapshotOperation indicates how a cumulative snapshot changed relative to the previous version.
 type SnapshotOperation string
 
 const (
@@ -25,7 +27,7 @@ const (
 	SnapshotTruncate SnapshotOperation = "truncate"
 )
 
-// Phase represents the candidate generation phase.
+// Phase indicates the candidate generation phase.
 type Phase int
 
 const (
@@ -35,7 +37,7 @@ const (
 	PhaseToolComplete Phase = 4
 )
 
-// FinishReason represents the normalized finish reason.
+// FinishReason indicates the normalized completion reason.
 type FinishReason string
 
 const (
@@ -43,7 +45,7 @@ const (
 	FinishError FinishReason = "error"
 )
 
-// Usage holds token usage reported by upstream.
+// Usage holds the token counts reported by upstream.
 type Usage struct {
 	PromptTokens     int
 	CompletionTokens int
@@ -51,24 +53,24 @@ type Usage struct {
 	TotalTokens      int
 }
 
-// OutputTokens returns output token count including visible thoughts.
+// OutputTokens returns the total output tokens including visible thoughts.
 func (u Usage) OutputTokens() int {
 	return u.CompletionTokens + u.ThoughtTokens
 }
 
-// EventMetadataData holds additional metadata returned by the web protocol.
+// EventMetadataData holds auxiliary metadata returned by the web protocol.
 type EventMetadataData struct {
 	Title        string
 	ControlToken string
 	ModelHash    string
 	ModelName    string
-	// LimitNotice is the quota notice returned by upstream alongside a downgraded reply after quota exhaustion.
+	// LimitNotice is the quota notice emitted alongside a downgraded reply after reaching a usage limit.
 	LimitNotice string
-	// FailureReply indicates that upstream flagged this reply as a fixed failure response.
+	// FailureReply indicates upstream flagged this reply as a canned failure response.
 	FailureReply bool
 }
 
-// CodeEventType represents a built-in Gemini Web code execution event type.
+// CodeEventType identifies the Gemini Web built-in code execution event type.
 type CodeEventType string
 
 const (
@@ -77,7 +79,7 @@ const (
 	CodeStderr    CodeEventType = "code_stderr"
 )
 
-// CodeExecutionEvent represents code executed by Google and its result.
+// CodeExecutionEvent represents Google-executed code and its output.
 type CodeExecutionEvent struct {
 	Index    int
 	Type     CodeEventType
@@ -86,7 +88,7 @@ type CodeExecutionEvent struct {
 	Complete bool
 }
 
-// Citation represents the web source corresponding to an inline citation marker in the response body.
+// Citation represents a web source linked to a citation marker in the response body.
 type Citation struct {
 	ID        int    `json:"id"`
 	SourceID  string `json:"source_id,omitempty"`
@@ -107,6 +109,22 @@ type ProtocolError struct {
 	Message    string
 	Retryable  bool
 	Cause      error
+	// FailureSource records how a canned failure reply was matched (e.g. stream:flag, stream:text, stream:flag+text, report:text).
+	FailureSource string
+}
+
+// FailureOrigin returns the failure match source for logging and request ledger accounting.
+func (e *ProtocolError) FailureOrigin() string {
+	return e.FailureSource
+}
+
+// FailureSource returns the canned failure match source carried by err, or empty if none.
+func FailureSource(err error) string {
+	var protocolErr *ProtocolError
+	if errors.As(err, &protocolErr) {
+		return protocolErr.FailureSource
+	}
+	return ""
 }
 
 // Error returns a description suitable for logging and public error mapping.

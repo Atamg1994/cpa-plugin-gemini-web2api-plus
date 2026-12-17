@@ -2,63 +2,79 @@ package proxypool
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"net/url"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
 
-// Direct is the fixed-proxy setting value indicating a direct connection.
+// Direct is the fixed-proxy value indicating a direct connection without a proxy.
 const Direct = "direct"
 
-// checkTimeout is the maximum duration for checking a single proxy.
+// IDPrefix is the prefix for proxy pool entry IDs.
+const IDPrefix = "pool:"
+
+// proxyID returns a stable unique ID for a raw proxy URL without exposing passwords, distinguishing entries with different credentials.
+func proxyID(rawURL string) string {
+	sum := sha256.Sum256([]byte(rawURL))
+	return IDPrefix + hex.EncodeToString(sum[:8])
+}
+
+// checkTimeout is the timeout for probing a single proxy.
 const checkTimeout = 20 * time.Second
 
-// Pool is a shared proxy pool for accounts without a fixed proxy: each account binds to one proxy, failing over to the least-loaded healthy proxy when unavailable, and rebalancing across healthy proxies when the list changes.
+// Pool manages shared proxies for accounts without a fixed proxy, binding each account to one proxy, rebinding off unhealthy proxies, and rebalancing across healthy ones.
 type Pool struct {
 	mu       sync.Mutex
 	proxies  []*proxyState
 	bindings map[string]*proxyState
-	// fixed records fixed proxy addresses per account so they are included in per-proxy load counts.
+	// fixed tracks fixed proxy URLs per account so load counts include fixed accounts.
 	fixed map[string]string
 }
 
-// proxyState holds the check result for a single proxy in the pool.
+// proxyState holds the probe result for one proxy in the pool.
 type proxyState struct {
+	id      string
 	url     string
 	healthy bool
 	checked time.Time
 	latency time.Duration
+	exitIP  string
 	err     string
-	// blockedUntil is the timestamp until which the exit is suspended after a captcha block.
+	// blockedUntil is the deadline until which the egress is disabled after a captcha challenge.
 	blockedUntil time.Time
 }
 
-// usable reports whether the proxy is healthy and not currently blocked by a captcha suspension.
+// usable reports whether the proxy passed its last probe and is not blocked by captcha cooldown.
 func (s *proxyState) usable() bool {
 	return s.healthy && !time.Now().Before(s.blockedUntil)
 }
 
-// Status holds a proxy's current health status and bound accounts.
+// Status describes a proxy's current state and bound accounts.
 type Status struct {
+	ID        string    `json:"id"`
 	URL       string    `json:"url"`
 	Healthy   bool      `json:"healthy"`
 	CheckedAt time.Time `json:"checked_at,omitzero"`
 	LatencyMS int64     `json:"latency_ms"`
+	ExitIP    string    `json:"exit_ip,omitempty"`
 	Error     string    `json:"error,omitempty"`
-	// BlockedUntil is the timestamp until which the exit is suspended after a captcha block, omitted when not suspended.
+	// BlockedUntil is when a captcha block expires; omitted when not blocked.
 	BlockedUntil time.Time `json:"blocked_until,omitzero"`
 	Accounts     []string  `json:"accounts"`
 }
 
-// New creates a proxy pool; proxies are treated as healthy until first checked.
+// New creates a proxy pool where proxies are considered usable until their first probe.
 func New(urls []string) *Pool {
 	pool := &Pool{bindings: make(map[string]*proxyState), fixed: make(map[string]string)}
 	pool.SetProxies(urls)
 	return pool
 }
 
-// SetProxies replaces the proxy list, keeping check results and bindings for retained proxies, rebinding accounts from removed proxies to the least-loaded healthy proxy, and minimally rebalancing so healthy proxies differ by at most one account.
+// SetProxies replaces the proxy list, preserving state and bindings for retained proxies, moving orphaned accounts to least-loaded healthy proxies, and rebalancing within a delta of one.
 func (p *Pool) SetProxies(urls []string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -70,7 +86,7 @@ func (p *Pool) SetProxies(urls []string) {
 	for _, value := range urls {
 		state := previous[value]
 		if state == nil {
-			state = &proxyState{url: value, healthy: true}
+			state = &proxyState{id: proxyID(value), url: value, healthy: true}
 		}
 		if !p.contains(state) {
 			p.proxies = append(p.proxies, state)
@@ -93,7 +109,7 @@ func (p *Pool) SetProxies(urls []string) {
 	p.rebalance()
 }
 
-// rebalance iteratively moves the lexicographically largest account on the busiest healthy proxy to the least-loaded healthy proxy until their loads differ by at most one.
+// rebalance moves the highest-ID account from the most-loaded usable proxy to the least-loaded usable proxy until loads differ by at most one.
 func (p *Pool) rebalance() {
 	anyHealthy := p.anyHealthy()
 	accounts := make(map[*proxyState][]string, len(p.proxies))
@@ -144,7 +160,7 @@ func (p *Pool) contains(target *proxyState) bool {
 	return false
 }
 
-// Assign returns the proxy for an account: keeps its current binding if usable, otherwise binds to the least-loaded healthy proxy; keeps current binding if all are unhealthy, or returns the system proxy if the pool is empty.
+// Assign returns the proxy for accountID: keeps its current binding if usable, otherwise binds to the least-loaded usable proxy; returns System() if the pool is empty.
 func (p *Pool) Assign(accountID string) string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -161,7 +177,7 @@ func (p *Pool) Assign(accountID string) string {
 	return best.url
 }
 
-// Pick returns the least-loaded healthy proxy without binding, or the system proxy if the pool is empty.
+// Pick returns the least-loaded usable proxy without creating a binding, or System() if the pool is empty.
 func (p *Pool) Pick() string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -171,7 +187,7 @@ func (p *Pool) Pick() string {
 	return p.leastBound("").url
 }
 
-// anyHealthy reports whether any proxy in the pool is usable.
+// anyHealthy reports whether at least one proxy is usable.
 func (p *Pool) anyHealthy() bool {
 	for _, state := range p.proxies {
 		if state.usable() {
@@ -181,7 +197,7 @@ func (p *Pool) anyHealthy() bool {
 	return false
 }
 
-// fixedCounts returns the number of accounts with a fixed proxy matching each proxy in the pool.
+// fixedCounts counts how many accounts have each pool proxy configured as a fixed proxy.
 func (p *Pool) fixedCounts() map[*proxyState]int {
 	counts := make(map[*proxyState]int, len(p.proxies))
 	byURL := make(map[string]*proxyState, len(p.proxies))
@@ -196,7 +212,7 @@ func (p *Pool) fixedCounts() map[*proxyState]int {
 	return counts
 }
 
-// lessLoaded reports whether the candidate proxy has less load than the current one, breaking ties in favor of fewer fixed accounts.
+// lessLoaded reports whether candidate has lower load than current, preferring fewer fixed accounts on ties.
 func lessLoaded(candidateLoad, candidateFixed, currentLoad, currentFixed int) bool {
 	if candidateLoad != currentLoad {
 		return candidateLoad < currentLoad
@@ -204,7 +220,7 @@ func lessLoaded(candidateLoad, candidateFixed, currentLoad, currentFixed int) bo
 	return candidateFixed < currentFixed
 }
 
-// leastBound returns the proxy with the fewest bound and fixed accounts excluding accountID, considering only usable proxies when any exist, preferring proxies with fewer fixed accounts and earlier list order on ties.
+// leastBound returns the proxy with the lowest combined bound and fixed account count (excluding accountID), preferring usable proxies when any exist and proxies without fixed accounts on ties.
 func (p *Pool) leastBound(accountID string) *proxyState {
 	fixed := p.fixedCounts()
 	counts := make(map[*proxyState]int, len(p.proxies))
@@ -229,7 +245,7 @@ func (p *Pool) leastBound(accountID string) *proxyState {
 	return best
 }
 
-// SetFixed sets or clears an account's fixed proxy: if proxyURL is non-empty and not "direct", records it as fixed and clears any pool binding; otherwise clears the fixed proxy record.
+// SetFixed records or clears a fixed proxy for accountID: records non-empty non-direct URLs and clears pool bindings, or clears the fixed record otherwise.
 func (p *Pool) SetFixed(accountID string, proxyURL string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -241,7 +257,7 @@ func (p *Pool) SetFixed(accountID string, proxyURL string) {
 	p.fixed[accountID] = proxyURL
 }
 
-// Release removes an account's pool binding and fixed proxy record.
+// Release removes both pool bindings and fixed proxy records for accountID.
 func (p *Pool) Release(accountID string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -256,7 +272,7 @@ func (p *Pool) Empty() bool {
 	return len(p.proxies) == 0
 }
 
-// Check concurrently probes all proxies not in a captcha block period, updates their status, and returns accounts bound to unusable proxies when healthy alternatives exist.
+// Check probes all proxies not in captcha block concurrently and returns accounts bound to unusable proxies when usable alternatives exist.
 func (p *Pool) Check(ctx context.Context, probe func(context.Context, string) (time.Duration, error)) []string {
 	now := time.Now()
 	p.mu.Lock()
@@ -268,8 +284,9 @@ func (p *Pool) Check(ctx context.Context, probe func(context.Context, string) (t
 	}
 	p.mu.Unlock()
 	type result struct {
-		latency time.Duration
-		err     error
+		latency  time.Duration
+		err      error
+		canceled bool
 	}
 	results := make([]result, len(targets))
 	var wait sync.WaitGroup
@@ -280,7 +297,7 @@ func (p *Pool) Check(ctx context.Context, probe func(context.Context, string) (t
 			checkContext, cancel := context.WithTimeout(ctx, checkTimeout)
 			defer cancel()
 			latency, err := probe(checkContext, state.url)
-			results[index] = result{latency, err}
+			results[index] = result{latency: latency, err: err, canceled: err != nil && ctx.Err() != nil}
 		}()
 	}
 	wait.Wait()
@@ -289,10 +306,13 @@ func (p *Pool) Check(ctx context.Context, probe func(context.Context, string) (t
 	defer p.mu.Unlock()
 	now = time.Now()
 	for index, state := range targets {
+		if results[index].canceled {
+			continue
+		}
 		state.checked, state.latency, state.err = now, results[index].latency, ""
 		state.healthy = results[index].err == nil
 		if !state.healthy {
-			state.latency, state.err = 0, WithLoopbackHint(state.url, results[index].err).Error()
+			state.latency, state.exitIP, state.err = 0, "", WithLoopbackHint(state.url, results[index].err).Error()
 		}
 	}
 	if !p.anyHealthy() {
@@ -308,7 +328,101 @@ func (p *Pool) Check(ctx context.Context, probe func(context.Context, string) (t
 	return moved
 }
 
-// Block suspends url until until and returns accounts bound to it when other healthy proxies exist.
+// Resolve returns the raw proxy URL for a pool entry ID.
+func (p *Pool) Resolve(id string) (string, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, state := range p.proxies {
+		if state.id == id {
+			return state.url, true
+		}
+	}
+	return "", false
+}
+
+// IDFor returns the pool entry ID matching rawURL, or empty string if not in the pool.
+func (p *Pool) IDFor(rawURL string) string {
+	if rawURL == "" {
+		return ""
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, state := range p.proxies {
+		if state.url == rawURL {
+			return state.id
+		}
+	}
+	return ""
+}
+
+// CheckOne probes a single proxy (matching by ID, raw URL, or redacted URL) and returns its updated status, accounts to rebind, and whether it was found in the pool.
+func (p *Pool) CheckOne(ctx context.Context, target string, probe func(context.Context, string) (time.Duration, string, error)) (Status, []string, bool) {
+	p.mu.Lock()
+	var matched *proxyState
+	for _, state := range p.proxies {
+		if state.id == target {
+			matched = state
+			break
+		}
+	}
+	if matched == nil && !strings.HasPrefix(target, IDPrefix) {
+		for _, state := range p.proxies {
+			if state.url == target || Redact(state.url) == target {
+				matched = state
+				break
+			}
+		}
+	}
+	if matched == nil {
+		p.mu.Unlock()
+		return Status{}, nil, false
+	}
+	rawURL := matched.url
+	p.mu.Unlock()
+
+	checkContext, cancel := context.WithTimeout(ctx, checkTimeout)
+	defer cancel()
+	latency, exitIP, err := probe(checkContext, rawURL)
+	canceled := err != nil && ctx.Err() != nil
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !canceled {
+		matched.checked, matched.latency, matched.exitIP, matched.err = time.Now(), latency, exitIP, ""
+		matched.healthy = err == nil
+		if matched.healthy {
+			matched.blockedUntil = time.Time{}
+		} else {
+			matched.latency, matched.exitIP, matched.err = 0, "", WithLoopbackHint(matched.url, err).Error()
+		}
+	}
+	var moved []string
+	if p.anyHealthy() && !matched.usable() {
+		for id, state := range p.bindings {
+			if state == matched {
+				moved = append(moved, id)
+			}
+		}
+		sort.Strings(moved)
+	}
+	ids := []string{}
+	for id, state := range p.bindings {
+		if state == matched {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	status := Status{
+		ID: matched.id, URL: Redact(matched.url), Healthy: matched.healthy, CheckedAt: matched.checked,
+		LatencyMS: matched.latency.Milliseconds(), ExitIP: matched.exitIP, Error: matched.err, Accounts: ids,
+	}
+	if time.Now().Before(matched.blockedUntil) {
+		status.BlockedUntil = matched.blockedUntil
+	}
+	return status, moved, true
+}
+
+// Block disables a proxy until until and returns accounts bound to it when other usable proxies exist.
 func (p *Pool) Block(url string, until time.Time) []string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -331,7 +445,7 @@ func (p *Pool) Block(url string, until time.Time) []string {
 	return moved
 }
 
-// Status returns the status of each proxy in the pool with passwords redacted.
+// Status returns the status of every proxy in the pool with passwords redacted.
 func (p *Pool) Status() []Status {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -344,8 +458,8 @@ func (p *Pool) Status() []Status {
 		ids := append([]string{}, accounts[state]...)
 		sort.Strings(ids)
 		result = append(result, Status{
-			URL: Redact(state.url), Healthy: state.healthy, CheckedAt: state.checked,
-			LatencyMS: state.latency.Milliseconds(), Error: state.err, Accounts: ids,
+			ID: state.id, URL: Redact(state.url), Healthy: state.healthy, CheckedAt: state.checked,
+			LatencyMS: state.latency.Milliseconds(), ExitIP: state.exitIP, Error: state.err, Accounts: ids,
 		})
 		if time.Now().Before(state.blockedUntil) {
 			result[len(result)-1].BlockedUntil = state.blockedUntil
@@ -354,7 +468,7 @@ func (p *Pool) Status() []Status {
 	return result
 }
 
-// Redact returns a proxy URL with its password redacted.
+// Redact returns the proxy URL with any password masked.
 func Redact(value string) string {
 	parsed, err := url.Parse(value)
 	if err != nil || parsed.User == nil {

@@ -17,13 +17,17 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// modelRecoveryWindow is how long requests queue when all accounts are cooling down: waits if the earliest account recovers within this window, otherwise returns 429
+// modelRecoveryWindow is the queue wait limit when all accounts are in cooldown: wait if the earliest account recovers within this duration, otherwise return 429
 const modelRecoveryWindow = time.Minute
 
-// errCatalogNotReady is returned when no account or guest session has a model catalog ready
-var errCatalogNotReady = &gemini.ProtocolError{HTTPStatus: http.StatusServiceUnavailable, Message: "Account and guest session model catalogs are not ready yet; please retry shortly"}
+func recoveryWindow(pool *balancer.AccountPool) time.Duration {
+	return max(modelRecoveryWindow, pool.CooldownDuration())
+}
 
-// hiddenModelError returns a 403 error if the model is disabled in settings for the public API, or nil otherwise
+// errCatalogNotReady indicates that no accounts are ready or have loaded a model catalog yet
+var errCatalogNotReady = &gemini.ProtocolError{HTTPStatus: http.StatusServiceUnavailable, Message: "No model catalog is ready yet: accounts and the guest session are still loading"}
+
+// hiddenModelError returns a 403 error if the model is disabled in settings for public APIs, or nil otherwise
 func hiddenModelError(pool *balancer.AccountPool, modelName string) error {
 	rawID := gemini.NormalizeModelID(modelName)
 	mapped := config.MapModel(modelName)
@@ -48,58 +52,76 @@ func hiddenModelError(pool *balancer.AccountPool, modelName string) error {
 	return nil
 }
 
-// modelKnown validates whether a model is recognized: 403 if disabled in settings, 503 if no catalogs exist or some accounts are still loading catalogs, 403 if restricted to a higher subscription tier, or 404 otherwise
-func modelKnown(pool *balancer.AccountPool, modelName string) error {
+// modelKnown checks whether a model is recognized: 403 if disabled in settings or disjoint from the request's account scope, 503 if no catalog exists yet or pending accounts have not loaded catalogs, 403 if available only on a higher subscription tier, and 404 otherwise
+func modelKnown(ctx context.Context, pool *balancer.AccountPool, modelName string) error {
 	if err := hiddenModelError(pool, modelName); err != nil {
 		return err
 	}
-	availability := pool.ModelAvailability(context.Background(), config.MapModel(modelName))
+	availability := pool.ModelAvailability(ctx, config.MapModel(modelName))
 	if availability.Known {
 		return nil
+	}
+	if !availability.Catalog && availability.Scoped == 0 {
+		keyScope := pool.ModelAvailability(ctx, "")
+		if keyScope.Scoped > 0 {
+			return &gemini.ProtocolError{HTTPStatus: http.StatusForbidden, Message: fmt.Sprintf("Accounts bound to model %q are outside the available accounts for this request", modelName)}
+		}
+		if len(keyScope.Pending) > 0 {
+			keyScope.Known = false
+			return catalogError(modelName, keyScope, "")
+		}
+		return errCatalogNotReady
 	}
 	if !availability.Catalog || len(availability.Pending) > 0 {
 		return catalogError(modelName, availability, "")
 	}
-	if err := tierError(pool, modelName); err != nil {
+	if err := tierError(ctx, pool, modelName); err != nil {
 		return err
 	}
-	return &gemini.ProtocolError{HTTPStatus: http.StatusNotFound, Message: modelNotFoundMessage(pool, modelName)}
+	return &gemini.ProtocolError{HTTPStatus: http.StatusNotFound, Message: modelNotFoundMessage(ctx, pool, modelName)}
 }
 
-// tierError returns a 403 error when a model is only available on a higher subscription tier (locked upgrade item or seen only in other-tier catalogs), or nil otherwise
-func tierError(pool *balancer.AccountPool, modelName string) error {
+// tierError returns a 403 error when a model is only available on a higher subscription tier: either locked as an upgrade in the scoped accounts' catalogs or seen only in out-of-scope accounts of another tier; returns nil otherwise
+func tierError(ctx context.Context, pool *balancer.AccountPool, modelName string) error {
 	id := gemini.CanonicalModelID(config.MapModel(modelName))
 	catalogs := gemini.AccountCatalogs()
 	counts := make(map[string]int)
-	for _, account := range pool.Status().Accounts {
-		if catalog, ok := catalogs[account.AccountID]; ok {
+	scoped := make(map[string]bool)
+	for _, account := range pool.CatalogAccountsFor(ctx) {
+		scoped[account.ID] = true
+		if catalog, ok := catalogs[account.ID]; ok {
 			counts[cmp.Or(catalog.Tier, "guest")]++
 		}
 	}
 	var current []string
 	for _, tier := range slices.Sorted(maps.Keys(counts)) {
-		current = append(current, fmt.Sprintf("%s (%d)", tier, counts[tier]))
+		current = append(current, fmt.Sprintf("%s: %d", tier, counts[tier]))
 	}
 	locked := false
 	var required []string
 	for _, account := range slices.Sorted(maps.Keys(catalogs)) {
 		catalog := catalogs[account]
 		tier := cmp.Or(catalog.Tier, "guest")
-		locked = locked || slices.Contains(catalog.Locked, id)
+		if scoped[account] {
+			locked = locked || slices.Contains(catalog.Locked, id)
+		}
+		if _, sameTier := counts[tier]; sameTier {
+			continue
+		}
 		if slices.ContainsFunc(catalog.Entries, func(entry gemini.CatalogEntry) bool { return entry.ID == id }) && !slices.Contains(required, tier) {
 			required = append(required, tier)
 		}
 	}
 	switch {
 	case len(required) > 0:
-		return &gemini.ProtocolError{HTTPStatus: http.StatusForbidden, Message: fmt.Sprintf("Model %q requires an account on tier %s; current account tiers: %s", modelName, strings.Join(required, ", "), strings.Join(current, ", "))}
+		return &gemini.ProtocolError{HTTPStatus: http.StatusForbidden, Message: fmt.Sprintf("Model %q requires an account on subscription tier %s (current account tiers: %s)", modelName, strings.Join(required, ", "), strings.Join(current, ", "))}
 	case locked:
-		return &gemini.ProtocolError{HTTPStatus: http.StatusForbidden, Message: fmt.Sprintf("Model %q requires a higher subscription tier (shown as an upgrade option on current accounts); current account tiers: %s", modelName, strings.Join(current, ", "))}
+		return &gemini.ProtocolError{HTTPStatus: http.StatusForbidden, Message: fmt.Sprintf("Model %q requires a higher subscription tier and is shown as an upgrade on the current account (current account tiers: %s)", modelName, strings.Join(current, ", "))}
 	}
 	return nil
 }
 
-// catalogError returns an error describing why a model is unrecognized based on catalog state, nil if known, or 404 with notFound if absent from all loaded catalogs
+// catalogError returns an error describing why the model could not be recognized from catalogs, nil if recognized, or 404 with notFound if no loaded catalog contains it
 func catalogError(modelName string, availability balancer.ModelAvailability, notFound string) error {
 	switch {
 	case availability.Known:
@@ -107,30 +129,41 @@ func catalogError(modelName string, availability balancer.ModelAvailability, not
 	case !availability.Catalog:
 		return errCatalogNotReady
 	case len(availability.Pending) > 0:
-		return &gemini.ProtocolError{HTTPStatus: http.StatusServiceUnavailable, Message: fmt.Sprintf("Model %q is not in loaded catalogs; accounts still loading catalogs: %s", modelName, strings.Join(availability.Pending, "; "))}
+		return &gemini.ProtocolError{HTTPStatus: http.StatusServiceUnavailable, Message: fmt.Sprintf("Model %q is not in the model catalogs read so far; %s not loaded the catalog yet (%s)", modelName, accountCount(len(availability.Pending), "has", "have"), strings.Join(slices.Compact(slices.Sorted(slices.Values(availability.PendingStates))), ", "))}
 	}
 	return &gemini.ProtocolError{HTTPStatus: http.StatusNotFound, Message: notFound}
 }
 
-// cooldownError returns a 429 error when all accounts supporting the model are cooling down
-func cooldownError(modelName string, wait time.Duration, reasons []string) error {
-	message := fmt.Sprintf("All accounts for model %q are cooling down; recovers in %s", modelName, wait.Round(time.Second))
-	if len(reasons) > 0 {
-		message += ": " + strings.Join(reasons, "; ")
+// accountCount returns the English phrase "n account(s) <verb>", with single and plural as the verb forms
+func accountCount(n int, single string, plural string) string {
+	if n == 1 {
+		return "1 account " + single
 	}
-	return &gemini.ProtocolError{HTTPStatus: http.StatusTooManyRequests, Message: message}
+	return fmt.Sprintf("%d accounts %s", n, plural)
 }
 
-// noAccountError returns 429 with recovery time when all accounts are cooling down, or a retryable 503 otherwise
+// withCauses appends public causes in parentheses to message
+func withCauses(message string, causes []string) string {
+	if len(causes) == 0 {
+		return message
+	}
+	return message + " (" + strings.Join(causes, "; ") + ")"
+}
+
+// cooldownError returns a 429 error when all accounts supporting the model are cooling down; the recovery time is communicated only via Retry-After and the trailing retry message
+func cooldownError(modelName string, causes []string) error {
+	return &gemini.ProtocolError{HTTPStatus: http.StatusTooManyRequests, Message: withCauses(fmt.Sprintf("Rate limit exceeded: every Gemini Web account that serves model %q is cooling down", modelName), causes)}
+}
+
+// noAccountError returns an error when no account is available: 429 if all are cooling down, otherwise a retryable 503
 func noAccountError(ctx context.Context, pool *balancer.AccountPool, modelName string) error {
-	recoverAt := pool.RetryAfter(ctx, modelName)
-	if recoverAt.IsZero() {
-		return &gemini.ProtocolError{HTTPStatus: http.StatusServiceUnavailable, Message: "No accounts available", Retryable: true}
+	if pool.RetryAfter(ctx, modelName).IsZero() {
+		return &gemini.ProtocolError{HTTPStatus: http.StatusServiceUnavailable, Message: "No Gemini Web account is available", Retryable: true}
 	}
-	return cooldownError(modelName, time.Until(recoverAt), pool.ModelAvailability(ctx, modelName).Reasons)
+	return cooldownError(modelName, pool.ModelAvailability(ctx, modelName).Causes)
 }
 
-// awaitModel checks whether a model can be scheduled: validates via modelKnown, returns 503 with reasons if unready, waits if all accounts are cooling down within modelRecoveryWindow, or returns 429 otherwise
+// awaitModel waits or returns an error before scheduling a model: delegates hidden or unrecognized models to modelKnown, returns 503 with causes if all supporting accounts are unready, and waits if all are in cooldown and the earliest recovers within modelRecoveryWindow (otherwise 429)
 func awaitModel(c *gin.Context, pool *balancer.AccountPool, modelName string) error {
 	if err := hiddenModelError(pool, modelName); err != nil {
 		return err
@@ -143,24 +176,24 @@ func awaitModel(c *gin.Context, pool *balancer.AccountPool, modelName string) er
 		case availability.Ready:
 			return nil
 		case !availability.Catalog || !availability.Known:
-			if err := modelKnown(pool, modelName); err != nil {
+			if err := modelKnown(c.Request.Context(), pool, modelName); err != nil {
 				return err
 			}
-			return catalogError(modelName, availability, fmt.Sprintf("Model %q is not in the catalog of accounts bound to this API key", modelName))
+			return catalogError(modelName, availability, fmt.Sprintf("Model %q is not in the model catalogs of accounts bound to the current API key", modelName))
 		}
 		recoverAt := pool.RetryAfter(c.Request.Context(), modelID)
 		if recoverAt.IsZero() {
-			return &gemini.ProtocolError{HTTPStatus: http.StatusServiceUnavailable, Message: fmt.Sprintf("No accounts currently available for model %q: %s", modelName, strings.Join(availability.Reasons, "; "))}
+			return &gemini.ProtocolError{HTTPStatus: http.StatusServiceUnavailable, Message: withCauses(fmt.Sprintf("No Gemini Web account can serve model %q right now", modelName), availability.Causes)}
 		}
 		wait := time.Until(recoverAt)
-		if wait > modelRecoveryWindow {
-			return cooldownError(modelName, wait, availability.Reasons)
+		if wait > recoveryWindow(pool) {
+			return cooldownError(modelName, availability.Causes)
 		}
 		timer := time.NewTimer(wait)
 		select {
 		case <-c.Request.Context().Done():
 			timer.Stop()
-			return &gemini.ProtocolError{HTTPStatus: logging.StatusClientClosed, Message: "Client disconnected while waiting for account recovery"}
+			return &gemini.ProtocolError{HTTPStatus: logging.StatusClientClosed, Message: "Client disconnected while waiting for an account to recover"}
 		case <-changed:
 		case <-timer.C:
 		}

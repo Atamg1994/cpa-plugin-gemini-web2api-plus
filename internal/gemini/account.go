@@ -7,7 +7,7 @@ import (
 	http "github.com/bogdanfinn/fhttp"
 )
 
-// Cookie represents an HTTP cookie whose authentication state can be persisted losslessly.
+// Cookie represents a cookie whose authentication attributes can be persisted losslessly.
 type Cookie struct {
 	Name     string `json:"name"`
 	Value    string `json:"value"`
@@ -19,19 +19,22 @@ type Cookie struct {
 	SameSite string `json:"same_site"`
 }
 
-// AccountSource holds an account's stable identity and cookie persistence hooks.
+// AccountSource provides the fixed identity and cookie persistence hooks for an account.
 type AccountSource struct {
 	ID       string
 	Cookies  []Cookie
 	Language string
-	// AuthUser is the account index in multi-account cookies, matching the /u/N URL path (0 for the default account).
+	// AuthUser is the target account index in multi-account cookies, corresponding to /u/N in Gemini Web URLs (0 for the default account).
 	AuthUser int
-	// Chrome is the Chrome major version bound to the account (0 selects the latest version in the pool).
-	Chrome  int
+	// Chrome is the pinned Chrome major version for the account; 0 selects the latest version in the pool.
+	Chrome int
+	// Save is called serially under the client's save lock, receiving the latest cookie snapshot taken after acquiring the lock.
 	Save    func([]Cookie) error
 	Refresh func(context.Context) ([]Cookie, error)
-	// RotateBound refreshes the device-bound session when bound cookies are near expiration and returns the wait duration until the next refresh. cookies returns the account's current cookies, and send executes a request with the account's client and persists response cookies.
+	// RotateBound refreshes the device-bound session before the bound cookie expires and returns the wait duration until the next refresh; cookies returns the account's current cookies, and send issues requests with the account client and absorbs response cookies.
 	RotateBound func(ctx context.Context, cookies func() []Cookie, send func(*http.Request) (int, http.Header, error)) (time.Duration, error)
 	// Concurrency is the maximum number of concurrent upstream requests for the account; 0 is treated as 1.
 	Concurrency int
+	// DisableTelemetry disables background page telemetry reporting, used for temporary verification clients during import and discovery.
+	DisableTelemetry bool
 }

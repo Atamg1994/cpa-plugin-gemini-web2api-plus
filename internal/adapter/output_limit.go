@@ -5,7 +5,7 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/tokencount"
 )
 
-// outputLimit truncates candidate 0 thought and text to the requested output token limit: estimates running total from deltas and locates exact truncation point on snapshots when exceeded
+// outputLimit truncates candidate 0 thought and text output at the request's output limit: cumulative tokens are estimated from local incremental counts and exact snapshot counts locate the truncation point when exceeded
 type outputLimit struct {
 	max  int
 	used int
@@ -13,15 +13,15 @@ type outputLimit struct {
 	hit bool
 }
 
-// newOutputLimit creates an outputLimit with limit max, or nil if max <= 0; already-emitted content on resume counts toward usage
-func newOutputLimit(max int, resume partialOutput) *outputLimit {
+// newOutputLimit returns an outputLimit with limit max, or nil when max <= 0
+func newOutputLimit(max int) *outputLimit {
 	if max <= 0 {
 		return nil
 	}
-	return &outputLimit{max: max, used: tokencount.Text(resume.text) + tokencount.Text(resume.thought)}
+	return &outputLimit{max: max}
 }
 
-// apply checks the limit after candidate 0 thought or text events update accumulator: truncates and rewrites the event when exceeded, returning the updated event and whether the limit was reached
+// apply checks the limit after a candidate 0 thought or text event is applied to accumulator; if exceeded, it truncates the segment within the limit, rewrites the event, and returns the rewritten event and whether the limit was reached
 func (l *outputLimit) apply(accumulator *EventAccumulator, event gemini.Event) (gemini.Event, bool) {
 	if event.Candidate != 0 || event.Kind != gemini.EventText && event.Kind != gemini.EventThought {
 		return event, false

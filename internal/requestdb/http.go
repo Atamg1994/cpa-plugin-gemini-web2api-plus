@@ -17,10 +17,10 @@ import (
 // usageMaxSpan is the maximum allowed time range for a single usage query.
 const usageMaxSpan = 93 * 24 * time.Hour
 
-// usageMaxBuckets is the maximum allowed bucket count for a single usage query.
+// usageMaxBuckets is the maximum number of buckets allowed in a single usage query.
 const usageMaxBuckets = 1500
 
-// usageBucketSizes lists manually selectable bucket durations.
+// usageBucketSizes lists the allowed manual bucket durations.
 var usageBucketSizes = []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute, time.Hour, 24 * time.Hour}
 
 // writeError writes an admin API error response.
@@ -28,7 +28,7 @@ func writeError(c *gin.Context, status int, code string, message string) {
 	c.JSON(status, gin.H{"error": gin.H{"code": code, "message": message}})
 }
 
-// autoUsageBucket chooses an automatic bucket duration based on the time span length.
+// autoUsageBucket selects a bucket duration based on the query span.
 func autoUsageBucket(span time.Duration) time.Duration {
 	switch {
 	case span <= 2*time.Hour:
@@ -41,7 +41,7 @@ func autoUsageBucket(span time.Duration) time.Duration {
 	return 24 * time.Hour
 }
 
-// parseUsageRange parses from and to, validating their ordering and maximum span.
+// parseUsageRange parses from and to timestamps and validates ordering and max span.
 func parseUsageRange(values url.Values) (time.Time, time.Time, error) {
 	from, err := time.Parse(time.RFC3339, values.Get("from"))
 	if err != nil {
@@ -52,7 +52,7 @@ func parseUsageRange(values url.Values) (time.Time, time.Time, error) {
 		return time.Time{}, time.Time{}, fmt.Errorf("to must be an RFC 3339 timestamp")
 	}
 	if !from.Before(to) {
-		return time.Time{}, time.Time{}, fmt.Errorf("from must be earlier than to")
+		return time.Time{}, time.Time{}, fmt.Errorf("from must be before to")
 	}
 	if to.Sub(from) > usageMaxSpan {
 		return time.Time{}, time.Time{}, fmt.Errorf("time range cannot exceed 93 days")
@@ -60,7 +60,7 @@ func parseUsageRange(values url.Values) (time.Time, time.Time, error) {
 	return from.UTC(), to.UTC(), nil
 }
 
-// parseUsageFilters parses comma-separated filter values per dimension, ignoring empty and duplicate values.
+// parseUsageFilters parses comma-separated dimension filter values, ignoring empty and duplicate items.
 func parseUsageFilters(values url.Values) UsageFilters {
 	filters := UsageFilters{}
 	for _, dimension := range UsageDimensions {
@@ -75,7 +75,7 @@ func parseUsageFilters(values url.Values) UsageFilters {
 	return filters
 }
 
-// UsageHandler handles GET /api/usage, returning a usage report for the requested time range.
+// UsageHandler handles GET /api/usage and returns the usage report for the requested range.
 func UsageHandler(store *Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		values := c.Request.URL.Query()
@@ -87,7 +87,7 @@ func UsageHandler(store *Store) gin.HandlerFunc {
 		query := UsageQuery{From: from, To: to, Location: time.UTC, Filters: parseUsageFilters(values), Stack: "model"}
 		if name := values.Get("tz"); name != "" {
 			if query.Location, err = time.LoadLocation(name); err != nil {
-				writeError(c, http.StatusBadRequest, "invalid_request", "tz must be an IANA timezone name")
+				writeError(c, http.StatusBadRequest, "invalid_request", "tz must be a valid IANA timezone name")
 				return
 			}
 		}
@@ -106,7 +106,7 @@ func UsageHandler(store *Store) gin.HandlerFunc {
 		}
 		if value := values.Get("stack"); value != "" {
 			if !slices.Contains(UsageDimensions, value) {
-				writeError(c, http.StatusBadRequest, "invalid_request", "stack must be model, account, protocol, or state")
+				writeError(c, http.StatusBadRequest, "invalid_request", "stack must be model, account, api_key, protocol, or state")
 				return
 			}
 			query.Stack = value
@@ -120,7 +120,7 @@ func UsageHandler(store *Store) gin.HandlerFunc {
 	}
 }
 
-// parseUsageRecordQuery parses time range, filters, status code, search query, and pagination params for request records.
+// parseUsageRecordQuery parses range, filters, status code, search query, and pagination parameters for request records.
 func parseUsageRecordQuery(values url.Values) (UsageRecordQuery, error) {
 	from, to, err := parseUsageRange(values)
 	if err != nil {
@@ -148,7 +148,7 @@ func parseUsageRecordQuery(values url.Values) (UsageRecordQuery, error) {
 	return query, nil
 }
 
-// RecordsHandler handles GET /api/usage/records, returning a page of request records in reverse chronological order.
+// RecordsHandler handles GET /api/usage/records and returns a page of request records in reverse completion order.
 func RecordsHandler(store *Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		query, err := parseUsageRecordQuery(c.Request.URL.Query())
@@ -165,7 +165,7 @@ func RecordsHandler(store *Store) gin.HandlerFunc {
 	}
 }
 
-// ExportHandler handles GET /api/usage/records.csv, streaming all matching request records in range as a CSV attachment.
+// ExportHandler handles GET /api/usage/records.csv and streams matching request records as a CSV attachment.
 func ExportHandler(store *Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		query, err := parseUsageRecordQuery(c.Request.URL.Query())
@@ -184,7 +184,7 @@ func ExportHandler(store *Store) gin.HandlerFunc {
 	}
 }
 
-// BodyHandler handles GET /api/requests/:id/body, returning the saved truncated request/response bodies.
+// BodyHandler handles GET /api/requests/:id/body and returns the stored truncated request/response body.
 func BodyHandler(store *Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		body, err := store.RequestBody(c.Request.Context(), c.Param("id"))

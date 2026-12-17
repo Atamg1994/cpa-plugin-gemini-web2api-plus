@@ -68,15 +68,25 @@ type Client struct {
 
 	bootstrapMu sync.RWMutex
 	bootstrap   *Bootstrap
+	uploadCache uploadCache
 
-	cookieMu    sync.Mutex
-	cookies     map[string]Cookie
+	cookieMu sync.Mutex
+	cookies  map[string]Cookie
+	// saveMu serializes cookie persistence, reading the latest snapshot under lock so older concurrent snapshots never overwrite newer cookies.
+	saveMu      sync.Mutex
 	save        func([]Cookie) error
 	refresh     func(context.Context) ([]Cookie, error)
 	rotateBound func(context.Context, func() []Cookie, func(*http.Request) (int, http.Header, error)) (time.Duration, error)
 	refreshSlot *semaphore.Weighted
 	// cookieVersion counts successful refreshes; read before issuing a request and compared on refresh to reuse a concurrent refresh.
 	cookieVersion atomic.Uint64
+	// telemetry manages page analytics reporting and UI event session state.
+	telemetry *telemetryState
+}
+
+// ChromeVersion returns the Chrome major version bound for this client's lifetime.
+func (c *Client) ChromeVersion() int {
+	return c.chrome.major
 }
 
 // ContextWindow returns the web input context window for the account's plan tier.
@@ -102,7 +112,12 @@ func (c *Client) CachedUsage() *UsageInfo {
 	return c.usage.Load()
 }
 
-// slotYieldContextKey is the context key for the request slot yield coordinator.
+// SetCachedUsage sets cached Gemini Web usage for test injection.
+func (c *Client) SetCachedUsage(usage *UsageInfo) {
+	c.usage.Store(usage)
+}
+
+// slotYieldContextKey is the context key for the request-slot yield coordinator.
 type slotYieldContextKey struct{}
 
 // SlotYieldController coordinates outer timeout slot yielding with inner background polling yielding to prevent double-releasing a slot.
@@ -170,7 +185,7 @@ func NewClient(source AccountSource, proxyURL string, saveHistory bool) (*Client
 	if err != nil {
 		return nil, err
 	}
-	httpClient, err := chrome.httpClient(upstreamIdleTimeout, tls_client.WithProxyUrl(proxyURL))
+	httpClient, err := chrome.httpClient(upstreamIdleTimeout, proxyURL)
 	if err != nil {
 		return nil, fmt.Errorf("create HTTP client: %w", err)
 	}
@@ -199,6 +214,9 @@ func NewClient(source AccountSource, proxyURL string, saveHistory bool) (*Client
 		refresh:     source.Refresh,
 		rotateBound: source.RotateBound,
 		timer:       pageTimer{origin: time.Now()},
+	}
+	if !source.DisableTelemetry {
+		client.telemetry = newTelemetryState(time.Now())
 	}
 	if source.AuthUser > 0 {
 		client.authUser = source.AuthUser
@@ -311,6 +329,7 @@ func (c *Client) Init(ctx context.Context) error {
 }
 
 func (c *Client) init(ctx context.Context, allowRefresh bool) error {
+	navStarted := time.Now()
 	version := c.cookieVersion.Load()
 	resp, err := c.navigate(ctx, c.pageURL(pathInit))
 	if err != nil {
@@ -353,10 +372,39 @@ func (c *Client) init(ctx context.Context, allowRefresh bool) error {
 	if err := c.absorbResponseCookies(req.URL, resp); err != nil {
 		return err
 	}
-	catalog, accountTier, err := c.fetchModelCatalog(ctx, bootstrap)
-	var preferences Preferences
-	if err == nil && !c.guest {
-		preferences, err = c.fetchPreferences(ctx, bootstrap)
+	var (
+		catalog     ModelCatalog
+		accountTier AccountTier
+		preferences Preferences
+		abuseStatus AbuseStatus
+		abuseErr    error
+	)
+	if c.guest {
+		catalog, accountTier, err = c.fetchModelCatalog(ctx, bootstrap, 0)
+	} else {
+		// Pre-allocate initial _reqid values in official home-page load order (ESY5D, otAQ7b, GPRiHf) and fire in parallel.
+		prefReqID := c.nextReqID()
+		catalogReqID := c.nextReqID()
+		abuseReqID := c.nextReqID()
+		var catalogErr, prefErr error
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			preferences, prefErr = c.fetchPreferencesWithID(ctx, bootstrap, prefReqID)
+		}()
+		go func() {
+			defer wg.Done()
+			catalog, accountTier, catalogErr = c.fetchModelCatalog(ctx, bootstrap, catalogReqID)
+		}()
+		go func() {
+			defer wg.Done()
+			abuseStatus, abuseErr = c.fetchAbuseStatus(ctx, bootstrap, abuseReqID)
+		}()
+		wg.Wait()
+		if err = catalogErr; err == nil {
+			err = prefErr
+		}
 	}
 	if err != nil {
 		if allowRefresh && renewable(err) && c.refresh != nil {
@@ -368,12 +416,12 @@ func (c *Client) init(ctx context.Context, allowRefresh bool) error {
 		return retryableProtocolError(err.Error(), err)
 	}
 	if !c.guest {
-		if status, err := c.fetchAbuseStatus(ctx, bootstrap); err != nil {
-			logging.Warn(c.accountID, "failed to read account restriction status", "reason", err)
+		if abuseErr != nil {
+			logging.Warn(c.accountID, "failed to read account abuse status", "reason", abuseErr)
 		} else {
-			c.abuse.Store(&status)
-			if status.Restricted {
-				logging.Warn(c.accountID, "Google flagged this account as restricted; open Gemini in a browser to check", "code", status.Code, "signal", status.Signal)
+			previous := c.abuse.Swap(&abuseStatus)
+			if abuseStatus.Restricted && (previous == nil || *previous != abuseStatus) {
+				logging.Warn(c.accountID, "Google flagged this account with an abuse signal; account may be restricted (open Gemini in a browser to check)", "code", abuseStatus.Code, "signal", abuseStatus.Signal)
 			}
 		}
 	}
@@ -393,6 +441,11 @@ func (c *Client) init(ctx context.Context, allowRefresh bool) error {
 	c.bootstrapMu.Lock()
 	c.bootstrap = &bootstrap
 	c.bootstrapMu.Unlock()
+	c.timer.mu.Lock()
+	c.timer.origin = time.Now()
+	c.timer.last = 0
+	c.timer.mu.Unlock()
+	c.emitPageLoadTelemetry(bootstrap, navStarted, time.Since(navStarted))
 	return nil
 }
 
@@ -421,10 +474,13 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 	if model.Feature != 0 {
 		request.Feature = model.Feature
 	}
+	if model.FormatOption != 0 {
+		request.FormatOption = model.FormatOption
+	}
 	request.Gem = model.Gem
-	request.tools = bootstrap.Catalog.toolSelection(request.Feature, request.AspectRatio)
+	request.tools = bootstrap.Catalog.toolSelectionWith(request.Feature, request.AspectRatio, request.FormatOption, request.ImageCount)
 	request.personalIntelligence = bootstrap.Catalog.personalIntelligence
-	temporaryChat := c.TemporaryChats() && !request.Feature.savedChatOnly() && !request.ClientTools
+	temporaryChat := c.TemporaryChats() && !request.Feature.SavedChatOnly() && request.FormatOption == 0 && !request.ClientTools
 	if request.Conversation.Snapshot().Saved {
 		temporaryChat = false
 	}
@@ -449,13 +505,6 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 	}
 	trace := logging.FromContext(ctx)
 	trace.SetThinking(request.ThinkingLevel.String())
-	uploads, uploadBytes := 0, 0
-	for _, file := range request.Files {
-		if file.URL == "" {
-			uploads++
-			uploadBytes += len(file.Data)
-		}
-	}
 	uploadStarted := time.Now()
 	uploadFailed := func(err error) error {
 		if allowRefresh && renewable(err) && c.refresh != nil {
@@ -463,6 +512,45 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 		}
 		return err
 	}
+	type uploadGroup struct {
+		hash    [32]byte
+		indices []int
+	}
+	var cachedKeys [][32]byte
+	var pendingGroups []uploadGroup
+	var preUploaded []int
+	groupIndexByHash := make(map[[32]byte]int)
+	uploadBytes := 0
+	cacheHits := 0
+	dedupSaved := 0
+	now := time.Now()
+	for index := range request.Files {
+		file := &request.Files[index]
+		if file.URL != "" {
+			if file.FileID == "" {
+				preUploaded = append(preUploaded, index)
+			}
+			continue
+		}
+		hash := uploadCacheKey(*file)
+		if cached, ok := c.uploadCache.get(hash, now); ok {
+			file.URL = cached.URL
+			file.MimeType = cached.MimeType
+			file.FileID = cached.FileID
+			cachedKeys = append(cachedKeys, hash)
+			cacheHits++
+			continue
+		}
+		if pos, exists := groupIndexByHash[hash]; exists {
+			pendingGroups[pos].indices = append(pendingGroups[pos].indices, index)
+			dedupSaved++
+			continue
+		}
+		groupIndexByHash[hash] = len(pendingGroups)
+		pendingGroups = append(pendingGroups, uploadGroup{hash: hash, indices: []int{index}})
+		uploadBytes += len(file.Data)
+	}
+	uploads := len(pendingGroups)
 	if uploads > 0 {
 		trace.SetStage("accepting upload terms")
 		if err := c.acceptUploadTerms(ctx, &bootstrap, model, request.ThinkingLevel); err != nil {
@@ -472,22 +560,39 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 	}
 	group, groupCtx := errgroup.WithContext(ctx)
 	group.SetLimit(uploadLimit)
-	for index := range request.Files {
+	for _, item := range pendingGroups {
+		first := item.indices[0]
+		group.Go(func() error {
+			uploaded, err := c.uploadFile(groupCtx, bootstrap, request.Files[first])
+			if err != nil {
+				return err
+			}
+			for _, idx := range item.indices {
+				request.Files[idx].URL = uploaded.URL
+				request.Files[idx].MimeType = uploaded.MimeType
+			}
+			fileID, err := c.processFile(groupCtx, bootstrap, model, request.ThinkingLevel, uploaded)
+			if err != nil {
+				return err
+			}
+			uploaded.FileID = fileID
+			c.uploadCache.put(item.hash, uploaded, time.Now())
+			for _, idx := range item.indices {
+				request.Files[idx].FileID = fileID
+			}
+			return nil
+		})
+	}
+	for _, index := range preUploaded {
 		file := &request.Files[index]
 		group.Go(func() error {
-			if file.URL == "" {
-				uploaded, err := c.uploadFile(groupCtx, bootstrap, *file)
-				if err != nil {
-					return err
-				}
-				*file = uploaded
+			fileID, err := c.processFile(groupCtx, bootstrap, model, request.ThinkingLevel, *file)
+			if err != nil {
+				return err
 			}
-			if file.FileID == "" {
-				fileID, err := c.processFile(groupCtx, bootstrap, model, request.ThinkingLevel, *file)
-				if err != nil {
-					return err
-				}
-				file.FileID = fileID
+			file.FileID = fileID
+			if len(file.Data) > 0 {
+				c.uploadCache.put(uploadCacheKey(*file), *file, time.Now())
 			}
 			return nil
 		})
@@ -495,8 +600,8 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 	if err := group.Wait(); err != nil {
 		return uploadFailed(err)
 	}
-	if uploads > 0 {
-		trace.Stage("attachment upload complete", "count", uploads, "size", formatBytes(uploadBytes), "elapsed", time.Since(uploadStarted))
+	if uploads > 0 || cacheHits > 0 || dedupSaved > 0 {
+		trace.Stage("attachment upload completed", "count", uploads, "size", formatBytes(uploadBytes), "elapsed", time.Since(uploadStarted))
 	}
 	streamRequestID, err := newProtocolID()
 	if err != nil {
@@ -510,7 +615,6 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 	if previousMode == 0 {
 		previousMode = selectedModelMode(bootstrap.Catalog, bootstrap.Preferences)
 	}
-	inner := buildGeneratePayload(request, bootstrap.Language, bootstrap.Preferences, streamRequestID, contextID, temporaryChat, model.Mode != previousMode)
 	streamCtx, stopWatch := watchStreamIdle(ctx)
 	defer stopWatch()
 	chatMode := any(0)
@@ -523,9 +627,30 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 	tier, enterprise := c.headerTier(bootstrap)
 	modelHeader := buildAccountModelHeader(c.features(), model, bootstrap.Language, chatMode, tier, enterprise, request.ThinkingLevel, c.clientID, bootstrap.BL, c.pageTiming())
 
+	retryUploadCache := func(err error) (bool, error) {
+		var cacheErr *ProtocolError
+		if len(cachedKeys) == 0 || !errors.As(err, &cacheErr) || cacheErr.Code != 1100 {
+			return false, nil
+		}
+		c.uploadCache.delete(cachedKeys)
+		retryReq := request
+		retryReq.Files = make([]FileData, len(request.Files))
+		copy(retryReq.Files, request.Files)
+		for i := range retryReq.Files {
+			if len(retryReq.Files[i].Data) > 0 {
+				retryReq.Files[i].URL = ""
+				retryReq.Files[i].FileID = ""
+			}
+		}
+		return true, c.stream(ctx, retryReq, emit, allowRefresh)
+	}
+
 	failed := func(err error) error {
 		if idle := streamIdleError(streamCtx); idle != nil {
 			return idle
+		}
+		if retried, retryErr := retryUploadCache(err); retried {
+			return retryErr
 		}
 		if allowRefresh && renewable(err) && c.refresh != nil {
 			return c.restream(ctx, version, request, emit)
@@ -538,11 +663,24 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 		}
 		return err
 	}
-	trace.SetStage("waiting for Gemini Web response")
+	trace.SetStage("waiting for upstream response")
+	sendAt := time.Now()
 	session, err := c.openChannel(streamCtx, c.channelHeaders(bootstrap, modelHeader, streamRequestID))
 	if err != nil {
 		return failed(err)
 	}
+	if request.BeginContinuation != nil && !request.researchConfirm {
+		request.Branch, err = request.BeginContinuation(request.Conversation.Snapshot())
+		if err != nil {
+			go session.terminate()
+			return err
+		}
+	}
+	if request.Feature == FeatureTask && request.Branch {
+		go session.terminate()
+		return conversationLostError("Task mode does not support branching from an earlier turn; rebuild conversation")
+	}
+	inner := buildGeneratePayload(request, bootstrap.Language, bootstrap.Preferences, streamRequestID, contextID, temporaryChat, model.Mode != previousMode)
 	pollCtx, stopPoll := context.WithCancelCause(streamCtx)
 	defer stopPoll(nil)
 	go func() {
@@ -550,6 +688,9 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 			[]any{[]any{[]any{1, model.Hash, bootstrap.Language, streamRequestID}, 0, nil, nil, nil, nil, nil, []any{nil, nil, nil, nil, []any{inner, nil, nil, 1}}}},
 			[]any{nil, []any{1, nil, nil, nil, nil, nil, nil, nil, []any{request.Prompt}}},
 		)
+		if err == nil {
+			c.emitTurnSendTelemetry(bootstrap, model, sendAt)
+		}
 		if err == nil && taskTerms {
 			err = c.acceptTaskTerms(ctx, bootstrap, model, request.ThinkingLevel)
 		}
@@ -569,46 +710,82 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 			}
 		}()
 	}
+	emittedContent := false
 	withDownload := func(event Event) error {
+		if event.Kind == EventError && len(cachedKeys) > 0 && !emittedContent {
+			var cacheErr *ProtocolError
+			if errors.As(event.Err, &cacheErr) && cacheErr.Code == 1100 {
+				return cacheErr
+			}
+		}
+		switch event.Kind {
+		case EventText, EventThought, EventCode, EventMedia, EventImageProgress:
+			emittedContent = true
+		}
 		if event.Media != nil && event.Media.download != nil {
 			event.Media.download.mode, event.Media.download.variant, event.Media.download.level, event.Media.download.temporaryChat = model.Mode, model.Variant, request.ThinkingLevel, temporaryChat
 		}
 		return emit(event)
 	}
-	guard := newModelGuard(model, newFailureTextGuard(withDownload).Emit)
+	expectedModel := model
+	expectedModel.Feature = request.Feature
+	expectedModel.FormatOption = request.FormatOption
+	textGuard := newFailureTextGuard(withDownload)
+	textGuard.prompt = request.Prompt
+	guard := newModelGuard(expectedModel, textGuard.Emit)
+	var pollProgress func([]any) error
+	if request.Feature == FeatureVideo && request.FormatOption == 0 {
+		pollProgress = videoPollRefusal
+	}
 	decoder := NewFrameDecoder()
 	decoder.heartbeat = trace.UpstreamHeartbeat
 	decoder.awaitIncomplete = request.researchPlan != nil
+	prevRID := next.RID
+	receiptSent := false
 	err = decoder.Decode(func(yield func(streamRecord) error) error {
 		return session.records(pollCtx, trace, yield)
 	}, decodeState, func(event Event) error {
 		progress(streamCtx)
+		if !receiptSent {
+			if rid := decodeState.Snapshot().RID; rid != "" && rid != prevRID {
+				receiptSent = true
+				c.emitResponseReceipt(bootstrap, rid, model, request.ThinkingLevel)
+			}
+		}
 		return guard.Emit(event)
 	})
-	if cause := context.Cause(pollCtx); cause != nil && streamCtx.Err() == nil {
+	sendCause := context.Cause(pollCtx)
+	sendFailed := sendCause != nil && streamCtx.Err() == nil
+	clientErr := ctx.Err()
+	if clientErr == nil {
+		clientErr = streamIdleError(streamCtx)
+	}
+	// An interrupted stream can still recover its reply via polling; only cancel a newly allocated turn so we never abort an earlier turn.
+	snapshot := decodeState.Snapshot()
+	newTurn := snapshot.CID != "" && snapshot.RID != "" && snapshot.RID != prevRID
+	aborted := errors.Is(err, ErrModelMismatch) || ((err != nil || sendFailed) && !decoder.sawEnd && !decoder.sawComplete)
+	if newTurn && !streamInterrupted(err) && (clientErr != nil || aborted) {
+		go c.cancelGeneration(session, bootstrap, snapshot.CID, snapshot.RID, decoder.metadata.ControlToken, model, request.ThinkingLevel)
+	} else if sendFailed {
 		go session.terminate()
-		return failed(cause)
+	} else {
+		go session.close()
 	}
-	if idle := streamIdleError(streamCtx); idle != nil && ctx.Err() == nil {
-		snapshot := decodeState.Snapshot()
-		go c.cancelGeneration(session, bootstrap, snapshot.CID, snapshot.RID, decoder.metadata.ControlToken, model, request.ThinkingLevel)
-		return idle
+	if sendFailed {
+		return failed(sendCause)
 	}
-	if ctx.Err() != nil {
-		snapshot := decodeState.Snapshot()
-		go c.cancelGeneration(session, bootstrap, snapshot.CID, snapshot.RID, decoder.metadata.ControlToken, model, request.ThinkingLevel)
-		return ctx.Err()
+	if clientErr != nil {
+		return clientErr
 	}
-	go session.close()
 	if request.researchPlan != nil {
 		*request.researchPlan = decoder.researchConfirm
 	}
 	if err == nil && decoder.background && !request.researchConfirm {
-		err = c.awaitTurn(ctx, decodeState, decoder, model, request.ThinkingLevel, nil, request.researchPlan, guard.Emit)
+		err = c.awaitTurn(ctx, decodeState, decoder, model, request.ThinkingLevel, pollProgress, request.researchPlan, guard.Emit)
 	}
 	if snapshot := decodeState.Snapshot(); streamInterrupted(err) && !temporaryChat && !c.guest && !request.researchConfirm && snapshot.CID != "" && snapshot.RID != next.RID {
-		trace.Stage("stream interrupted, polling conversation for reply", "reason", err)
-		err = c.awaitTurn(ctx, decodeState, decoder, model, request.ThinkingLevel, nil, request.researchPlan, guard.Emit)
+		trace.Stage("generation stream interrupted; polling conversation to recover reply", "reason", err)
+		err = c.awaitTurn(ctx, decodeState, decoder, model, request.ThinkingLevel, pollProgress, request.researchPlan, guard.Emit)
 	}
 	if errors.Is(err, ErrModelMismatch) && !guard.Emitted() {
 		if listed, signedIn, listErr := c.listAccountsSignedIn(ctx); listErr == nil && listed && !signedIn {
@@ -619,6 +796,11 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 		}
 	}
 	if err != nil {
+		if !emittedContent {
+			if retried, retryErr := retryUploadCache(err); retried {
+				return retryErr
+			}
+		}
 		if allowRefresh && !guard.Emitted() && renewable(err) && c.refresh != nil {
 			return c.restream(ctx, version, request, emit)
 		}
@@ -632,6 +814,7 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 		snapshot.ModelMode = model.Mode
 		request.Conversation.Update(snapshot)
 	}
+	c.emitTurnCompleteTelemetry(bootstrap, model)
 	return nil
 }
 
@@ -649,7 +832,7 @@ func (c *Client) restream(ctx context.Context, version uint64, request GenerateR
 // stopTimeout is the maximum wait to notify upstream to stop generation after client cancellation.
 const stopTimeout = 10 * time.Second
 
-// cancelGeneration sends the end message and NkpXw in the web stop-response order after client cancellation or stream stall, then closes the channel.
+// cancelGeneration sends an end message and NkpXw in official stop-generation order after client cancellation, stream stall, or early decode abort, then closes the channel.
 func (c *Client) cancelGeneration(session *channel, bootstrap Bootstrap, cid string, rid string, token string, model Model, level ThinkingLevel) {
 	ctx, cancel := context.WithTimeout(context.Background(), stopTimeout)
 	defer cancel()
@@ -788,8 +971,8 @@ func (c *Client) resolve(catalog ModelCatalog, id string) (Model, error) {
 	return model, err
 }
 
-func (c *Client) fetchModelCatalog(ctx context.Context, bootstrap Bootstrap) (ModelCatalog, AccountTier, error) {
-	request := batchRequest{rpcID: "otAQ7b", payload: "[1]", sourcePath: "/app", language: catalogLanguage, extension: "[]"}
+func (c *Client) fetchModelCatalog(ctx context.Context, bootstrap Bootstrap, reqID int64) (ModelCatalog, AccountTier, error) {
+	request := batchRequest{rpcID: "otAQ7b", payload: "[1]", sourcePath: "/app", language: catalogLanguage, extension: "[]", reqID: reqID}
 	payload, err := c.batchExecute(ctx, bootstrap, request)
 	if err != nil {
 		return ModelCatalog{}, AccountTier{}, err
@@ -800,6 +983,7 @@ func (c *Client) fetchModelCatalog(ctx context.Context, bootstrap Bootstrap) (Mo
 		if err := c.acceptTerms(ctx, bootstrap, mode); err != nil {
 			return ModelCatalog{}, AccountTier{}, fmt.Errorf("%w; failed to accept terms of service: %v", c.accountStatusError(status), err)
 		}
+		request.reqID = 0
 		if payload, err = c.batchExecute(ctx, bootstrap, request); err != nil {
 			return ModelCatalog{}, AccountTier{}, err
 		}
@@ -841,11 +1025,12 @@ func (c *Client) acceptTerms(ctx context.Context, bootstrap Bootstrap, mode int)
 var accountStatusReasons = map[int]string{
 	1014: "access temporarily restricted",
 	1021: "account access denied",
-	1040: "terms of service acceptance required on Gemini Web",
-	1042: "terms of service updated; re-acceptance required on Gemini Web",
+	1033: "account failed trust verification",
+	1040: "latest Terms of Service must be accepted on Gemini Web",
+	1042: "Terms of Service updated and must be re-accepted on Gemini Web",
 	1054: "access blocked by parent or guardian",
 	1057: "access requires parent or guardian approval",
-	1060: "Gemini is not supported in this country or region",
+	1060: "Gemini is not available in this country or region",
 }
 
 // ErrAccountRestricted indicates the model catalog account status code shows the account cannot use Gemini (e.g., pending terms, region, or guardian restriction).
@@ -869,22 +1054,23 @@ func (c *Client) accountStatusError(status int) error {
 var rpcActions = map[string]string{
 	"otAQ7b":       "fetching model catalog",
 	preferencesRPC: "fetching account preferences",
-	"GPRiHf":       "fetching account restriction status",
+	"GPRiHf":       "fetching account abuse status",
 	listGemsRPC:    "fetching Gem list",
-	"NkpXw":        "stopping upstream generation",
+	"NkpXw":        "notifying upstream to stop generation",
 	"GzXR5e":       "deleting web conversation",
 	"qWymEb":       "fetching conversation tasks",
-	"Q4Gw3c":       "deleting conversation task",
-	"F6qrid":       "fetching terms of service version",
-	"UVb0T":        "accepting terms of service",
+	"Q4Gw3c":       "deleting conversation tasks",
+	"F6qrid":       "fetching Terms of Service version",
+	"UVb0T":        "accepting Terms of Service",
 	"L5adhe":       "saving account preferences",
 	"c8o8Fe":       "fetching original image download URL",
-	"hNvQHb":       "fetching conversation turn",
+	"hNvQHb":       "polling conversation reply",
 	speechRPC:      "generating speech audio",
 	usageRPC:       "fetching usage",
+	"PCck7e":       "sending response receipt",
 }
 
-// batchRequest holds parameters for a single batchexecute RPC; mode, variant, and level are the selected model's mode, variant key, and thinking level (zero during page load).
+// batchRequest holds parameters for a single batchexecute RPC; mode, variant, and level reflect the active model selection (zero during page load).
 type batchRequest struct {
 	rpcID      string
 	payload    string
@@ -897,6 +1083,8 @@ type batchRequest struct {
 	// conversation marks an in-conversation request, writing Temporary Chat status to slot 7 and repeating feature IDs twice like generate requests.
 	conversation  bool
 	temporaryChat bool
+	// reqID is a pre-allocated _reqid; when 0, postBatch allocates one on demand.
+	reqID int64
 }
 
 // batchExecute sends a single batchexecute RPC via page XHR and returns its parsed payload.
@@ -927,7 +1115,7 @@ func (c *Client) postBatch(ctx context.Context, bootstrap Bootstrap, call batchR
 	if err != nil {
 		return nil, err
 	}
-	req.URL.RawQuery = c.batchQuery(bootstrap, rpcID, call.sourcePath, call.language)
+	req.URL.RawQuery = c.batchQueryWithID(bootstrap, rpcID, call.sourcePath, call.language, call.reqID)
 	c.applyXHRHeaders(req)
 	header := buildGenericHeader(c.features(), call.language, c.clientID, bootstrap.BL, call.mode, call.variant, call.level)
 	if call.conversation {
@@ -954,6 +1142,7 @@ func (c *Client) postBatch(ctx context.Context, bootstrap Bootstrap, call batchR
 	if err != nil {
 		return nil, transportProtocolError(rpcActions[rpcID], err)
 	}
+	c.recordTelemetryRPC(rpcID)
 	return body, nil
 }
 
@@ -1096,13 +1285,26 @@ func (c *Client) nextReqID() int64 {
 
 // frontendQuery builds bl, f.sid, hl, _reqid, and rt query parameters in web page order.
 func (c *Client) frontendQuery(bootstrap Bootstrap, language string) string {
+	return c.frontendQueryWithID(bootstrap, language, 0)
+}
+
+// frontendQueryWithID behaves like frontendQuery, using pre-allocated reqID when non-zero.
+func (c *Client) frontendQueryWithID(bootstrap Bootstrap, language string, reqID int64) string {
+	if reqID == 0 {
+		reqID = c.nextReqID()
+	}
 	return "bl=" + url.QueryEscape(bootstrap.BL) + "&f.sid=" + url.QueryEscape(bootstrap.FSID) + "&hl=" + url.QueryEscape(language) +
-		"&_reqid=" + strconv.FormatInt(c.nextReqID(), 10) + "&rt=c"
+		"&_reqid=" + strconv.FormatInt(reqID, 10) + "&rt=c"
 }
 
 // batchQuery builds the batchexecute query string in web page order, placing rpcids and source-path before frontendQuery parameters.
 func (c *Client) batchQuery(bootstrap Bootstrap, rpcID, sourcePath, language string) string {
-	return "rpcids=" + url.QueryEscape(rpcID) + "&source-path=" + url.QueryEscape(c.pathPrefix+sourcePath) + "&" + c.frontendQuery(bootstrap, language)
+	return c.batchQueryWithID(bootstrap, rpcID, sourcePath, language, 0)
+}
+
+// batchQueryWithID behaves like batchQuery, using pre-allocated reqID when non-zero.
+func (c *Client) batchQueryWithID(bootstrap Bootstrap, rpcID, sourcePath, language string, reqID int64) string {
+	return "rpcids=" + url.QueryEscape(rpcID) + "&source-path=" + url.QueryEscape(c.pathPrefix+sourcePath) + "&" + c.frontendQueryWithID(bootstrap, language, reqID)
 }
 
 // pageTimer mimics the web page's TimeUsageTracker, accumulating elapsed time at 0.1 ms precision since the previous timed request.
@@ -1160,14 +1362,9 @@ func (c *Client) refreshCookies(ctx context.Context, version uint64) error {
 		return retryableProtocolError(fmt.Sprintf("failed to install refreshed cookies: %v", err), err)
 	}
 	c.cookieVersion.Add(1)
-	logging.Info(c.accountID, "account authentication refresh complete", "elapsed", time.Since(started))
-	c.cookieMu.Lock()
-	snapshot := c.cookieSnapshotLocked()
-	c.cookieMu.Unlock()
-	if c.save != nil {
-		if err := c.save(snapshot); err != nil {
-			return retryableProtocolError(fmt.Sprintf("failed to save refreshed cookies: %v", err), err)
-		}
+	logging.Info(c.accountID, "account authentication refreshed", "elapsed", time.Since(started))
+	if err := c.saveLatestCookies(); err != nil {
+		return retryableProtocolError(fmt.Sprintf("failed to save refreshed cookies: %v", err), err)
 	}
 	return nil
 }
@@ -1195,8 +1392,9 @@ func formatBytes(size int) string {
 	return fmt.Sprintf("%d B", size)
 }
 
-// CloseIdleConnections closes idle connections on the protocol HTTP clients.
+// CloseIdleConnections stops background telemetry and closes idle connections on the protocol HTTP clients.
 func (c *Client) CloseIdleConnections() {
+	c.stopTelemetry()
 	c.httpClient.CloseIdleConnections()
 	c.mediaClient.CloseIdleConnections()
 }
@@ -1235,10 +1433,10 @@ func (c *Client) freeTier() bool {
 	return !c.guest && c.Tier() == "free"
 }
 
-// isAuthenticationError reports whether err is an upstream HTTP 401/403 or batchexecute frame status 7; BardErrorInfo 1060 (mapped to 403) is an egress IP restriction rather than an auth error.
+// isAuthenticationError reports whether err represents upstream HTTP 401/403 or batchexecute status 7; BardErrorInfo 1060 (egress IP restriction) and 1061 (unsupported feature/model) also surface HTTP 403 but are not authentication errors.
 func isAuthenticationError(err error) bool {
 	var protocolErr *ProtocolError
-	return errors.As(err, &protocolErr) && protocolErr.Code != 1060 && (protocolErr.HTTPStatus == http.StatusUnauthorized || protocolErr.HTTPStatus == http.StatusForbidden)
+	return errors.As(err, &protocolErr) && protocolErr.Code != 1060 && protocolErr.Code != 1061 && (protocolErr.HTTPStatus == http.StatusUnauthorized || protocolErr.HTTPStatus == http.StatusForbidden)
 }
 
 func newProtocolID() (string, error) {
@@ -1287,18 +1485,23 @@ func responseStatusError(resp *http.Response, operation string) *ProtocolError {
 	if err == nil && location.Hostname() == resp.Request.URL.Hostname() && strings.HasPrefix(resp.Request.URL.Path, "/u/") {
 		return &ProtocolError{
 			HTTPStatus: http.StatusUnauthorized, Code: http.StatusUnauthorized, Retryable: true, Cause: ErrSignedOut,
-			Message: fmt.Sprintf("%s redirected to %s while %s, account index not found in cookie session: verify the account is signed in via browser and re-import it", resp.Request.URL.Path, location.Path, operation),
+			Message: fmt.Sprintf("%s redirected to %s while %s; account slot missing from Cookie session: verify the account is signed in and re-import it", resp.Request.URL.Path, location.Path, strings.TrimSpace(whenPrefix(operation))),
 		}
 	}
 	return httpStatusError(resp.StatusCode, operation)
 }
 
-// httpStatusError converts an upstream HTTP status code into a ProtocolError; 401 and 403 indicate expired account session.
+// whenPrefix normalizes an action description for error messages.
+func whenPrefix(operation string) string {
+	return strings.TrimSpace(operation)
+}
+
+// httpStatusError converts an upstream HTTP status code into a ProtocolError; 401 and 403 indicate an expired account session.
 func httpStatusError(status int, operation string) *ProtocolError {
 	err := &ProtocolError{
 		HTTPStatus: status,
 		Code:       status,
-		Message:    fmt.Sprintf("Gemini Web returned HTTP %d while %s", status, operation),
+		Message:    fmt.Sprintf("upstream returned HTTP %d while %s", status, whenPrefix(operation)),
 		Retryable:  status == 401 || status == 403 || status == 429 || status >= 500,
 	}
 	if status == http.StatusUnauthorized || status == http.StatusForbidden {
@@ -1331,20 +1534,28 @@ func transportProtocolError(operation string, err error) error {
 	if errors.As(err, &urlErr) {
 		cause = urlErr.Err
 	}
-	return retryableProtocolError(fmt.Sprintf("network error while %s: %v", operation, cause), errors.Join(ErrTransport, err))
+	return retryableProtocolError(fmt.Sprintf("network connection error while %s: %v", whenPrefix(operation), cause), errors.Join(ErrTransport, err))
 }
 
 // rpcStatusError converts item 5 RPC status on a payloadless wrb.fr record into a ProtocolError; status 7 (PERMISSION_DENIED) maps to HTTP 403, and the message includes only the status code (no RPC name or raw array).
 func rpcStatusError(operation string, record []any) *ProtocolError {
 	status, _ := arrayAt(record, 5)
 	code, ok := intAt(status, 0)
+	if code == 3 {
+		return &ProtocolError{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       http.StatusBadRequest,
+			Retryable:  false,
+			Message:    fmt.Sprintf("request parameters rejected by upstream while %s (status code 3)", whenPrefix(operation)),
+		}
+	}
 	if code == 7 {
 		return httpStatusError(http.StatusForbidden, operation)
 	}
 	if !ok {
-		return retryableProtocolError(fmt.Sprintf("Gemini Web returned no data while %s", operation), nil)
+		return retryableProtocolError("upstream returned no data while "+whenPrefix(operation), nil)
 	}
-	return retryableProtocolError(fmt.Sprintf("Gemini Web returned no data while %s, status code %d", operation, code), nil)
+	return retryableProtocolError(fmt.Sprintf("upstream returned no data while %s (status code %d)", whenPrefix(operation), code), nil)
 }
 
 func retryableProtocolError(message string, cause error) *ProtocolError {

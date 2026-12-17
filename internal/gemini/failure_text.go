@@ -7,18 +7,22 @@ import (
 	"strings"
 )
 
-// ErrUpstreamFailureText indicates that Gemini Web returned a fixed failure text instead of an answer.
-var ErrUpstreamFailureText = errors.New("Gemini Web returned a fixed failure reply")
+// ErrUpstreamFailureText indicates Gemini Web substituted a canned failure reply for an answer.
+var ErrUpstreamFailureText = errors.New("Gemini Web returned a canned failure reply")
 
-// upstreamFailureTexts lists known fixed failure texts returned by Gemini Web in the response body.
+// upstreamFailureTexts lists known canned failure replies returned by Gemini Web in the body, matched after normalizing whitespace and curly quotes.
 var upstreamFailureTexts = []string{
 	"Sorry, something went wrong. Please try your request again.",
 	"Something went wrong. Please try again.",
-	"Something went wrong.",
+	"Something went wrong. Please try again later.",
 	"I encountered an error doing what you asked. Could you try again?",
 	"I seem to be encountering an error. Can I try something else for you?",
 	"I'm having a hard time fulfilling your request. Can I help you with something else instead?",
 	"Normally I can help with things like this, but I don't seem to have access to that content. You can try again or ask me for something else.",
+	"Our servers are at capacity. Please try again later.",
+	"Our servers are currently overloaded. Please try again later.",
+	"我们的服务器已达负载上限。请稍后再试。",
+	"我們的伺服器已達負載上限。請稍後再試。",
 	"请恕我爱莫能助，我只是一个语言模型，不能理解或回复你的这个问题。",
 	"身为一个语言模型，我没办法提供这方面的帮助。",
 	"我只会生成文本，你提出的问题超出了我的程序逻辑范畴。",
@@ -30,38 +34,50 @@ var upstreamFailureTexts = []string{
 	"我只是一个文本 AI，在这方面没法帮到你。",
 	"由于程序代码的局限，我没法办到。",
 	"我只是一个语言模型，无法提供这方面的帮助。",
-	"我只是文字型 AI，這件事無法幫忙。",
-	"我只是個語言模型，無法了解此內容，所以無法幫助你。",
 	"我是語言模型，這件事恐怕幫不上忙。",
+	"我是語言模型，沒有能力幫這個忙。",
+	"我只是個語言模型，這件事幫不上忙。",
+	"這件事我幫不了忙，我只是個語言模型。",
+	"我只能處理及生成文字內容，這件事我幫不上忙。",
 	"我幫不上忙，因為我只是個語言模型。",
 	"我只是個語言模型，沒有必要的相關資訊或能力，所以幫不上忙。",
 }
 
-// ErrInputBlocked indicates that Gemini Web blocked the request based on the input itself; resending the same input will still be blocked.
-var ErrInputBlocked = errors.New("Gemini Web blocked the request based on input")
+var failureTextReplacer = strings.NewReplacer("\u2019", "'", "\u2018", "'")
 
-// inputBlockNotice is the filter notice prefix written into the response body when Gemini Web blocks by input, before the body is rewritten to a refusal flagged as a failure reply.
+// normalizeFailureText collapses whitespace and normalizes curly quotes to straight single quotes to avoid missing canned failure replies due to upstream formatting differences.
+func normalizeFailureText(text string) string {
+	return strings.Join(strings.Fields(failureTextReplacer.Replace(text)), " ")
+}
+
+// ErrInputBlocked indicates Gemini Web blocked the request based on its input, so retrying the same input will also be blocked.
+var ErrInputBlocked = errors.New("Gemini Web blocked the request based on its input")
+
+// inputBlockNotice is the prefix of the filter notice written into the reply body when Gemini Web blocks an input, before rewriting the body to a flagged failure refusal.
 const inputBlockNotice = "This request was blocked by Gemini's filters."
 
-// errorCardPrefix is the prefix of error card links in the primary candidate body during temporary upstream failures, where the page renders a retry button.
+// errorCardPrefix is the URL prefix of error cards shown in the primary candidate body on temporary upstream failures (rendered with a retry button in the UI).
 const errorCardPrefix = "http://googleusercontent.com/card_content/"
 
-// errorCardPattern matches an entire body consisting of an error card link.
+// errorCardPattern matches a body consisting solely of an error card link.
 var errorCardPattern = regexp.MustCompile(`^http://googleusercontent\.com/card_content/\d+$`)
 
-// failureTextGuard buffers text events while the primary candidate body could still turn out to be a failure reply or filter notice; on completion, input blocks return a non-retryable error, while upstream-flagged failure replies or final bodies matching a fixed failure text return a retryable error.
+// failureTextGuard holds back primary candidate text events while the body might still be a canned failure reply or filter notice, returning a non-retryable error for input blocks or a retryable error if flagged or matching a canned failure text.
 type failureTextGuard struct {
 	emit    func(Event) error
+	report  bool
 	pending []Event
 	text    string
-	// released is the primary candidate text snapshot already released downstream.
+	// released is the primary candidate text snapshot already emitted downstream.
 	released string
-	// notice is the full notice text starting from the filter notice in the body.
+	// notice is the full filter notice extracted starting from inputBlockNotice.
 	notice string
-	// flagged indicates whether upstream metadata marked this reply as a failure reply.
+	// flagged indicates upstream metadata marked this reply as a failure reply.
 	flagged bool
-	// media indicates that the primary candidate includes media; when Gemini Web still delivers a video alongside failure text, it is treated as a normal reply.
-	media   bool
+	// media indicates the primary candidate includes media; replies delivering video alongside failure text are treated as valid.
+	media bool
+	// prompt is the request prompt; if it already contains a canned failure string, an identical reply is a user-requested translation or echo.
+	prompt  string
 	decided bool
 }
 
@@ -69,7 +85,12 @@ func newFailureTextGuard(emit func(Event) error) *failureTextGuard {
 	return &failureTextGuard{emit: emit}
 }
 
-// Emit forwards events, buffering text when it could still be a failure reply or filter notice, and returns an error on completion according to failure.
+// newReportFailureTextGuard creates a failureTextGuard for Deep Research report turns with a report: source prefix for separate accounting.
+func newReportFailureTextGuard(emit func(Event) error) *failureTextGuard {
+	return &failureTextGuard{emit: emit, report: true}
+}
+
+// Emit forwards events, buffering when the body may still be a canned failure reply or filter notice and checking failure() on completion.
 func (g *failureTextGuard) Emit(event Event) error {
 	switch {
 	case event.Kind == EventText && event.Candidate == 0:
@@ -133,7 +154,7 @@ func (g *failureTextGuard) release() error {
 	return nil
 }
 
-// holding reports whether the current text could still be a failure reply, or the unreleased tail could still be a filter notice.
+// holding reports whether the current body might still be a canned failure reply, or the unreleased tail might still be a filter notice.
 func (g *failureTextGuard) holding() bool {
 	tail := g.text
 	if strings.HasPrefix(g.text, g.released) {
@@ -143,20 +164,50 @@ func (g *failureTextGuard) holding() bool {
 	return g.flagged || isFailureTextPrefix(g.text) || tail != "" && (strings.HasPrefix(inputBlockNotice, tail) || strings.HasPrefix(tail, inputBlockNotice))
 }
 
-// failure returns the error for this reply: input block if a filter notice was later rewritten into a failure-flagged refusal that is not a fixed failure text, a retryable error for failure replies, or nil for normal replies.
+// failure returns the reply error: non-retryable input block when a filter notice is followed by a flagged non-canned refusal, retryable error for failure replies, or nil for valid replies.
 func (g *failureTextGuard) failure() error {
 	switch {
-	case g.notice != "" && g.flagged && !g.media && !isFailureText(g.text):
+	case g.notice != "" && g.flagged && !g.media && !g.failureText():
 		return &ProtocolError{HTTPStatus: 400, Code: 400, Message: g.notice, Cause: ErrInputBlocked}
 	case g.failed():
-		return failureTextError(g.text)
+		return failureTextError(g.text, g.failureSource())
 	}
 	return nil
 }
 
 // failed reports whether this reply is a failure reply.
 func (g *failureTextGuard) failed() bool {
-	return !g.media && (g.flagged || isFailureText(g.text))
+	return !g.media && (g.flagged || g.failureText())
+}
+
+// failureText reports whether the final body matches a canned failure text (excluding cases where the prompt itself contained that text).
+func (g *failureTextGuard) failureText() bool {
+	if !isFailureText(g.text) {
+		return false
+	}
+	return g.prompt == "" || !strings.Contains(normalizeFailureText(g.prompt), normalizeFailureText(g.text))
+}
+
+// failureSource returns the match source for the failure reply, distinguishing normal generation (stream:) vs report turns (report:) and payload[31] flag vs text matching.
+func (g *failureTextGuard) failureSource() string {
+	prefix := "stream:"
+	if g.report {
+		prefix = "report:"
+	}
+	if errorCardPattern.MatchString(strings.TrimSpace(g.text)) {
+		return prefix + "error_card"
+	}
+	matchedText := isKnownFailureText(g.text)
+	switch {
+	case g.flagged && matchedText:
+		return prefix + "flag+text"
+	case g.flagged:
+		return prefix + "flag"
+	case matchedText:
+		return prefix + "text"
+	default:
+		return prefix + "flag"
+	}
 }
 
 func isFailureTextPrefix(text string) bool {
@@ -164,8 +215,22 @@ func isFailureTextPrefix(text string) bool {
 	if strings.HasPrefix(errorCardPrefix, trimmed) || strings.HasPrefix(trimmed, errorCardPrefix) && strings.Trim(trimmed[len(errorCardPrefix):], "0123456789") == "" {
 		return true
 	}
+	normalized := normalizeFailureText(text)
+	if normalized == "" {
+		return true
+	}
 	for _, failure := range upstreamFailureTexts {
-		if strings.HasPrefix(failure, trimmed) {
+		if strings.HasPrefix(failure, normalized) {
+			return true
+		}
+	}
+	return false
+}
+
+func isKnownFailureText(text string) bool {
+	normalized := normalizeFailureText(text)
+	for _, failure := range upstreamFailureTexts {
+		if normalized == failure {
 			return true
 		}
 	}
@@ -173,28 +238,23 @@ func isFailureTextPrefix(text string) bool {
 }
 
 func isFailureText(text string) bool {
-	trimmed := strings.TrimSpace(text)
-	if errorCardPattern.MatchString(trimmed) {
+	if errorCardPattern.MatchString(strings.TrimSpace(text)) {
 		return true
 	}
-	for _, failure := range upstreamFailureTexts {
-		if trimmed == failure {
-			return true
-		}
-	}
-	return false
+	return isKnownFailureText(text)
 }
 
-func failureTextError(text string) *ProtocolError {
-	message := fmt.Sprintf("Gemini Web returned a fixed failure reply: %s", strings.TrimSpace(text))
+func failureTextError(text string, source string) *ProtocolError {
+	message := fmt.Sprintf("Gemini Web returned a canned failure reply: %s", strings.TrimSpace(text))
 	if errorCardPattern.MatchString(strings.TrimSpace(text)) {
-		message = "Gemini Web returned a \"Something went wrong\" error card"
+		message = `Gemini Web returned a "Something went wrong, please try again" error card`
 	}
 	return &ProtocolError{
-		HTTPStatus: 502,
-		Code:       502,
-		Message:    message,
-		Retryable:  true,
-		Cause:      ErrUpstreamFailureText,
+		HTTPStatus:    502,
+		Code:          502,
+		Message:       message,
+		Retryable:     true,
+		Cause:         ErrUpstreamFailureText,
+		FailureSource: source,
 	}
 }

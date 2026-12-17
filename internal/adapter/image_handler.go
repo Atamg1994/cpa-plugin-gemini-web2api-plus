@@ -160,8 +160,8 @@ func handleImageRequest(c *gin.Context, pool *balancer.AccountPool, request Imag
 	if request.N == 0 {
 		request.N = 1
 	}
-	if request.N < 1 || request.N > 4 {
-		writeOpenAIError(c, http.StatusBadRequest, "invalid_request", "n must be between 1 and 4")
+	if request.N < 1 || request.N > 10 {
+		writeOpenAIError(c, http.StatusBadRequest, "invalid_request", "n must be between 1 and 10")
 		return
 	}
 	if request.ResponseFormat == "" {
@@ -171,7 +171,11 @@ func handleImageRequest(c *gin.Context, pool *balancer.AccountPool, request Imag
 		writeOpenAIError(c, http.StatusBadRequest, "invalid_request", "response_format must be b64_json or url")
 		return
 	}
-	setUnsupportedParameters(c, nonEmptyImageParameters(request))
+	isGIF := false
+	if resolved, ok := findModel(pool, request.Model); ok && resolved.FormatOption != 0 {
+		isGIF = true
+	}
+	setUnsupportedParameters(c, nonEmptyImageParameters(request, isGIF))
 
 	if !request.Stream {
 		defer startNonstreamKeepalive(c)()
@@ -179,9 +183,14 @@ func handleImageRequest(c *gin.Context, pool *balancer.AccountPool, request Imag
 	prompt := request.Prompt
 	images := make([][]byte, 0, request.N)
 	for index := 0; index < request.N && len(images) < request.N; index++ {
+		remaining := request.N - len(images)
+		imageCount := 0
+		if !isGIF {
+			imageCount = remaining
+		}
 		responseID := fmt.Sprintf("img_%d_%d", time.Now().UnixNano(), index)
 		result, accountID, err := runGeneration(
-			c.Request.Context(), pool, "", sessionContinue, request.Model, responseID, generationMedia{requireImage: true, aspectRatio: aspectRatio}, gemini.ThinkingLow, ToolBridge{},
+			c.Request.Context(), pool, "", sessionContinue, request.Model, responseID, generationMedia{requireImage: true, aspectRatio: aspectRatio, imageCount: imageCount}, gemini.ThinkingLow, ToolBridge{},
 			func(*gemini.Client, bool) (string, []gemini.FileData, error) {
 				files := make([]gemini.FileData, 0, len(inputs))
 				for _, input := range inputs {
@@ -243,7 +252,7 @@ func handleImageRequest(c *gin.Context, pool *balancer.AccountPool, request Imag
 	c.JSON(http.StatusOK, response)
 }
 
-// resolveImageAspectRatio resolves size and aspect_ratio into the upstream aspect ratio; treats auto as unset and returns an error on invalid format or conflicting ratios
+// resolveImageAspectRatio resolves size and aspect_ratio into the aspect ratio passed upstream; "auto" is treated as unspecified, and invalid formats or conflicting ratios return an error
 func resolveImageAspectRatio(rawSize string, rawAspectRatio string) (string, error) {
 	size := strings.TrimSpace(rawSize)
 	if strings.EqualFold(size, "auto") {
@@ -259,7 +268,7 @@ func resolveImageAspectRatio(rawSize string, rawAspectRatio string) (string, err
 		var ok bool
 		sizeRatio, normalizedSize, ok = gemini.ParseAspectRatio(size, false)
 		if !ok {
-			return "", fmt.Errorf("invalid size %q: expected auto or WIDTHxHEIGHT (e.g. 1024x1024, 1536x1024)", rawSize)
+			return "", fmt.Errorf("invalid size %q; expected \"auto\" or WxH (e.g. 1024x1024, 1536x1024)", rawSize)
 		}
 	}
 	var aspectRatio float64
@@ -268,7 +277,7 @@ func resolveImageAspectRatio(rawSize string, rawAspectRatio string) (string, err
 		var ok bool
 		aspectRatio, normalizedAspect, ok = gemini.ParseAspectRatio(aspect, true)
 		if !ok {
-			return "", fmt.Errorf("invalid aspect_ratio %q: expected WIDTH:HEIGHT (e.g. 16:9, 9:16, 1:1)", rawAspectRatio)
+			return "", fmt.Errorf("invalid aspect_ratio %q; expected W:H (e.g. 16:9, 9:16, 1:1)", rawAspectRatio)
 		}
 	}
 	if normalizedSize != "" && normalizedAspect != "" {
@@ -285,7 +294,7 @@ func resolveImageAspectRatio(rawSize string, rawAspectRatio string) (string, err
 	return normalizedSize, nil
 }
 
-// imageFields returns output_format and size for a generated image
+// imageFields returns output_format and size fields for a generated image
 func imageFields(data []byte) gin.H {
 	fields := gin.H{"output_format": strings.TrimPrefix(http.DetectContentType(data), "image/")}
 	if width, height := imageSize(data); width > 0 && height > 0 {
@@ -303,7 +312,7 @@ func defaultImageModel(pool *balancer.AccountPool) string {
 	return ""
 }
 
-func nonEmptyImageParameters(request ImageGenerationRequest) []string {
+func nonEmptyImageParameters(request ImageGenerationRequest, isGIF bool) []string {
 	var result []string
 	if request.Quality != "" {
 		result = append(result, "quality")
@@ -314,7 +323,7 @@ func nonEmptyImageParameters(request ImageGenerationRequest) []string {
 	if request.PartialImages != nil {
 		result = append(result, "partial_images")
 	}
-	if request.OutputFormat != "" {
+	if request.OutputFormat != "" && !(isGIF && strings.EqualFold(strings.TrimSpace(request.OutputFormat), "gif")) {
 		result = append(result, "output_format")
 	}
 	if request.OutputCompression != nil {

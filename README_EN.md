@@ -12,16 +12,16 @@
 
 > **Upstream Attribution & Acknowledgements**  
 > This repository is a native **[CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI)** dynamic-library plugin port (C ABI v1 / Schema v10) of **[Mag1cFall/Gemini-Web2API](https://github.com/Mag1cFall/Gemini-Web2API)**.  
-> The core Google Gemini Web protocol stack (`gemini.google.com` Bard/StreamGenerate batch RPC, Chrome 142–157 TLS/HTTP2 fingerprint emulation, automatic Cookie rotation, keyless Guest sessions, multi-account load balancing, and multi-protocol translation) originates from **[Mag1cFall/Gemini-Web2API](https://github.com/Mag1cFall/Gemini-Web2API)** under the [MIT License](./LICENSE).
+> The core Google Gemini Web protocol stack (`gemini.google.com` Bard/StreamGenerate batch RPC, Chrome 142–158 TLS/HTTP2 fingerprint emulation, automatic Cookie rotation, keyless Guest sessions, multi-account load balancing, and multi-protocol translation) originates from **[Mag1cFall/Gemini-Web2API](https://github.com/Mag1cFall/Gemini-Web2API)** under the [MIT License](./LICENSE).
 
 ---
 
 ## Key Features
 
-- **Pure Go Native Shared Library · Zero External Runtime Dependencies**: Uses `Mag1cFall/fhttp` and `bogdanfinn/tls-client` to emulate Chrome 142–157 TLS/HTTP2 fingerprints (including `x-sec-ch-ua-not-a-border` and weighted version pools) directly inside the compiled shared library (`.dylib` / `.so` / `.dll`)—no Python, Node.js, Playwright, or headless browser required.
+- **Pure Go Native Shared Library · Zero External Runtime Dependencies**: Uses `Mag1cFall/fhttp` and `bogdanfinn/tls-client` to emulate Chrome 142–158 TLS/HTTP2 fingerprints (including `x-sec-ch-ua-not-a-border`, weighted version pools, and automatic IPv6-to-IPv4 `/sorry` redirect fallback) directly inside the compiled shared library (`.dylib` / `.so` / `.dll`)—no Python, Node.js, Playwright, or headless browser required.
 - **Full Google Gemini Web Model & Feature Coverage**:
   - **Core Chat & Reasoning Models**: `gemini-default`, `gemini-3.8-flash`, `gemini-3.5-flash-lite`, `gemini-4-carbon`, `gemini-4-argon` (with persistent upstream model-rename tracking, `google/` & `models/` prefix compatibility, and custom model mappings), with Thinking Level controls.
-  - **Feature Variants & Multimodal**: `gemini-3.1-flash-image` (image generation & editing), `gemini-video` (Veo video generation), `gemini-music` (Lyria music), `gemini-canvas`, `gemini-deep-research`, `gemini-guided-learning`, and audio TTS/STT (`/v1/audio/*`).
+  - **Feature Variants & Multimodal**: `gemini-3.1-flash-image` (image generation & editing), `gemini-gif` (animated GIF generation), `gemini-video` (Veo video generation), `gemini-video-gif` (video-to-GIF generation), `gemini-music` (Lyria music), `gemini-canvas`, `gemini-deep-research`, `gemini-guided-learning`, and audio TTS/STT (`/v1/audio/*`).
   - **Extended Endpoints**: Interactions API (`/v1/interactions`, `/v1beta/interactions`), Gemini Context Caching (`/v1/cachedContents`, `/v1beta/cachedContents`), OpenAI Responses API, and MCP endpoint.
 - **Keyless Guest Session + Multi-Source Google Account Pool**:
   - Out-of-the-box **keyless Guest session** support;
@@ -32,7 +32,7 @@
   1. `auth_provider`: Supports clicking **"Start Login"** directly in the ECPA / CPA OAuth dashboard (`auth.login_start` / `auth.login_poll`) to launch an isolated local Chrome window and auto-capture credentials, syncing 1-to-1 with `~/.cli-proxy-api/gemini-web2api-<id>.json`.
   2. `model_provider`: Static + per-credential dynamic discovery of Gemini Web models and capabilities (1M context window).
   3. `model_router`: Routes prefixed (`gemini-web/<model>`), custom `model_mapping` aliases, and unprefixed model requests.
-  4. `scheduler`: Delegates to Gemini-Web2API's `AccountPool` (`round-robin` and `fill-first`), per-account concurrency limits, and per-model cooldown tracking.
+  4. `scheduler`: Delegates to Gemini-Web2API's `AccountPool` (`round-robin`, `fill-first`, and `least-used`), per-account concurrency limits, and per-model cooldown tracking.
   5. `executor`: Synchronous & streaming generation, client tool bridging (XML / Native Function Calling), local SentencePiece token counting, and multimodal file uploads.
   6. `request_lifecycle_plugin`: Tracks request completion and upstream status codes.
   7. `quota_provider`: Reports account subscription tiers (Free / Plus / Pro / Ultra), status, and per-model cooldown recovery timers in the CPA dashboard with one-click reset.

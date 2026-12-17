@@ -4,10 +4,10 @@ import (
 	"gopkg.in/natefinch/lumberjack.v2"
 )
 
-// FileMB is the rotation size limit in MB for a single log file.
+// FileMB is the rotation size limit for a single log file.
 const FileMB = 10
 
-// SetFile enables or disables file logging: when enabled, every console event is also written uncolored in the same format to path, rotating at FileMB and deleting the oldest files when total size exceeds maxTotalMB; existing rotation is kept if path and cap are unchanged, and disabling closes only the file.
+// SetFile enables or disables file logging: when enabled, console events are also written in the same format without ANSI colors to path, rotated at FileMB, deleting the oldest archives when total size exceeds maxTotalMB; existing rotation state is preserved if path and limit are unchanged, and disabling closes the file.
 func SetFile(path string, enabled bool, maxTotalMB int) error {
 	std.mu.Lock()
 	defer std.mu.Unlock()
@@ -26,7 +26,7 @@ func SetFile(path string, enabled bool, maxTotalMB int) error {
 		return nil
 	}
 	if std.file == nil {
-		std.file = &lumberjack.Logger{Filename: path, MaxSize: FileMB, MaxBackups: backups, LocalTime: true}
+		std.file = &lumberjack.Logger{Filename: path, MaxSize: FileMB, MaxBackups: backups, LocalTime: true, Compress: true}
 	}
 	if std.format == "json" {
 		std.fileWrite = newJSONConsole(std.file)

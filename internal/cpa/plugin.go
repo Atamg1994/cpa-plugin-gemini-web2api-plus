@@ -251,8 +251,8 @@ func (p *Plugin) handleRegister(raw []byte) (any, error) {
 					Name:        "routing_strategy",
 					Type:        pluginapi.ConfigFieldTypeEnum,
 					Default:     "round-robin",
-					EnumValues:  []string{"round-robin", "fill-first"},
-					Description: "Account load balancing strategy (round-robin or fill-first)",
+					EnumValues:  []string{"round-robin", "fill-first", "least-used"},
+					Description: "Account load balancing strategy (round-robin, fill-first, or least-used)",
 				},
 				{
 					Name:        "route_unprefixed_models",
@@ -295,6 +295,30 @@ func (p *Plugin) handleRegister(raw []byte) (any, error) {
 					Type:        pluginapi.ConfigFieldTypeString,
 					Default:     config.Defaults["FIRST_EVENT_HEDGE_MODELS"],
 					Description: "Comma-separated model IDs eligible for first-event backup hedging",
+				},
+				{
+					Name:        "first_event_timeout",
+					Type:        pluginapi.ConfigFieldTypeString,
+					Default:     "off",
+					Description: "Abort and switch accounts if upstream produces no first event within this duration/seconds (or off)",
+				},
+				{
+					Name:        "max_account_switches",
+					Type:        pluginapi.ConfigFieldTypeInteger,
+					Default:     -1,
+					Description: "Maximum account failovers per request (-1 uses automatic pool limit, 0 disables switching)",
+				},
+				{
+					Name:        "max_quota_switches",
+					Type:        pluginapi.ConfigFieldTypeString,
+					Default:     "off",
+					Description: "Maximum account failovers on quota exhaustion per request (off, auto, or non-negative integer)",
+				},
+				{
+					Name:        "account_switch_interval",
+					Type:        pluginapi.ConfigFieldTypeString,
+					Default:     "off",
+					Description: "Delay before retrying on a switched account (off or positive duration/seconds)",
 				},
 				{
 					Name:        "hidden_models",

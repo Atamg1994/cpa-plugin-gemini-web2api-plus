@@ -16,7 +16,7 @@ func (c *Client) replaceCookies(cookies []Cookie) error {
 	for _, cookie := range cookies {
 		cookie = normalizeCookie(cookie, "gemini.google.com")
 		if cookie.Name == "" {
-			return fmt.Errorf("cookie name is empty")
+			return fmt.Errorf("empty cookie name")
 		}
 		target, err := cookieURL(cookie)
 		if err != nil {
@@ -38,7 +38,6 @@ func (c *Client) absorbResponseCookies(requestURL *url.URL, resp *http.Response)
 		return nil
 	}
 	c.cookieMu.Lock()
-	defer c.cookieMu.Unlock()
 	now := time.Now()
 	changed := false
 	for _, source := range setCookies {
@@ -51,9 +50,12 @@ func (c *Client) absorbResponseCookies(requestURL *url.URL, resp *http.Response)
 			Secure:   source.Secure,
 			SameSite: sameSiteString(source.SameSite),
 		}
-		if !source.Expires.IsZero() {
+		switch {
+		case source.MaxAge > 0:
+			cookie.Expires = now.Add(time.Duration(source.MaxAge) * time.Second).Unix()
+		case !source.Expires.IsZero():
 			cookie.Expires = source.Expires.Unix()
-		} else {
+		default:
 			cookie.Expires = -1
 		}
 		cookie = normalizeCookie(cookie, requestURL.Hostname())
@@ -72,13 +74,24 @@ func (c *Client) absorbResponseCookies(requestURL *url.URL, resp *http.Response)
 		c.cookies[key] = cookie
 		changed = true
 	}
-	if !changed || c.save == nil {
+	c.cookieMu.Unlock()
+	if !changed {
 		return nil
 	}
-	if err := c.save(c.cookieSnapshotLocked()); err != nil {
+	if err := c.saveLatestCookies(); err != nil {
 		return fmt.Errorf("save account cookies: %w", err)
 	}
 	return nil
+}
+
+// saveLatestCookies reads the latest cookie snapshot under the save lock and persists it without blocking in-memory cookie reads.
+func (c *Client) saveLatestCookies() error {
+	if c.save == nil {
+		return nil
+	}
+	c.saveMu.Lock()
+	defer c.saveMu.Unlock()
+	return c.save(c.cookieSnapshot())
 }
 
 func (c *Client) cookieSnapshotLocked() []Cookie {
@@ -105,6 +118,7 @@ func (c *Client) cookieSnapshot() []Cookie {
 	return c.cookieSnapshotLocked()
 }
 
+// normalizeCookie fills in missing domain and path for a cookie: defaults domain to requestHost when empty, and maps bare google.com to .google.com (except for __Host- cookies).
 func normalizeCookie(cookie Cookie, requestHost string) Cookie {
 	cookie.Domain = strings.ToLower(strings.TrimSpace(cookie.Domain))
 	if cookie.Domain == "" {
@@ -130,7 +144,7 @@ func cookieURL(cookie Cookie) (*url.URL, error) {
 	return url.Parse("https://" + host + "/")
 }
 
-// cookieDomain formats the Set-Cookie Domain attribute with a leading dot for domain cookies, or empty for host-only cookies.
+// cookieDomain formats a Set-Cookie Domain attribute with a leading dot, leaving it empty (host-only) when absent.
 func cookieDomain(attribute string) string {
 	attribute = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(attribute)), ".")
 	if attribute == "" {
@@ -139,7 +153,7 @@ func cookieDomain(attribute string) string {
 	return "." + attribute
 }
 
-// toHTTPCookie converts a Cookie for use by the cookie jar, writing Domain only for domain cookies with a leading dot.
+// toHTTPCookie converts a Cookie for use in the jar, setting Domain only for leading-dot domain cookies.
 func toHTTPCookie(cookie Cookie) *http.Cookie {
 	domain := ""
 	if strings.HasPrefix(cookie.Domain, ".") {

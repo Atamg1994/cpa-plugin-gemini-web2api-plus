@@ -13,7 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// arguments holds tools/call arguments.
+// arguments holds the parameters passed to tools/call.
 type arguments map[string]json.RawMessage
 
 // str returns a trimmed string argument.
@@ -43,7 +43,7 @@ func (a arguments) list(name string) []string {
 	return result
 }
 
-// tool defines an MCP tool: when selectsModel is true, it accepts a model parameter for models supporting feature; properties and required define remaining arguments.
+// tool defines an MCP tool; when selectsModel is true, it accepts a model parameter populated from catalog models supporting feature.
 type tool struct {
 	name         string
 	title        string
@@ -56,7 +56,7 @@ type tool struct {
 	call         func(s *server, c *gin.Context, args arguments) gin.H
 }
 
-// toolList lists all tools exposed by tools/list.
+// toolList defines all tools exposed via tools/list.
 var toolList = []tool{
 	{
 		name: "web_search", title: "Web search", readOnly: true, selectsModel: true,
@@ -106,10 +106,13 @@ var toolList = []tool{
 	},
 	{
 		name: "start_deep_research", title: "Start Deep Research", selectsModel: true, feature: gemini.FeatureDeepResearch,
-		description: "Start a Gemini Deep Research report. It browses many sources and takes several minutes or longer; poll get_deep_research with the returned id.",
-		properties:  gin.H{"query": gin.H{"type": "string", "description": "The research topic or question."}},
-		required:    []string{"query"},
-		call:        startResearch,
+		description: "Start a Gemini Deep Research report. It browses many sources and takes several minutes or longer; poll get_deep_research with the returned id, or pass a progressToken to wait for the report with progress notifications.",
+		properties: gin.H{
+			"query":            gin.H{"type": "string", "description": "The research topic or question."},
+			"reasoning_effort": gin.H{"type": "string", "enum": []string{"low", "medium", "high"}, "description": "Thinking intensity for the research model."},
+		},
+		required: []string{"query"},
+		call:     startResearch,
 	},
 	{
 		name: "get_deep_research", title: "Get Deep Research", readOnly: true,
@@ -120,7 +123,7 @@ var toolList = []tool{
 	},
 }
 
-// toolByName returns the tool matching name.
+// toolByName looks up a tool by name.
 func toolByName(name string) (tool, bool) {
 	for _, item := range toolList {
 		if item.name == name {
@@ -130,7 +133,7 @@ func toolByName(name string) (tool, bool) {
 	return tool{}, false
 }
 
-// tools returns tool definitions for tools/list, populating the model enum from the catalog for feature-backed tools.
+// tools builds the tools/list definitions, populating model enums from catalog entries matching each tool's feature.
 func (s *server) tools() []gin.H {
 	catalog := adapter.Catalog(s.pool)
 	definitions := make([]gin.H, 0, len(toolList))
@@ -142,7 +145,7 @@ func (s *server) tools() []gin.H {
 		if item.selectsModel {
 			var models []string
 			for _, model := range catalog {
-				if model.Feature == item.feature && model.AliasOf == "" && model.Gem == "" {
+				if model.Feature == item.feature && model.AliasOf == "" && model.Gem == "" && !(item.feature == gemini.FeatureVideo && model.FormatOption != 0) {
 					models = append(models, model.ID)
 				}
 			}
@@ -161,20 +164,20 @@ func (s *server) tools() []gin.H {
 	return definitions
 }
 
-// model returns the requested model, or the catalog model for feature (or the default catalog model when feature is 0).
+// model returns the requested model or falls back to the catalog model for feature (or default model when feature is 0).
 func (s *server) model(args arguments, feature gemini.Feature) (string, error) {
 	if model := args.str("model"); model != "" {
 		return model, nil
 	}
 	for _, model := range adapter.Catalog(s.pool) {
-		if model.Feature == feature && model.AliasOf == "" && (feature != 0 || model.Default) {
+		if model.Feature == feature && model.FormatOption == 0 && model.AliasOf == "" && (feature != 0 || model.Default) {
 			return model.ID, nil
 		}
 	}
 	return "", fmt.Errorf("no ready account offers this tool")
 }
 
-// toolError returns an isError tool result.
+// toolError returns an MCP tool result with isError set to true.
 func toolError(format string, values ...any) gin.H {
 	return gin.H{"content": []gin.H{{"type": "text", "text": fmt.Sprintf(format, values...)}}, "isError": true}
 }
@@ -184,7 +187,7 @@ func textContent(text string) gin.H {
 	return gin.H{"type": "text", "text": text}
 }
 
-// mediaContent returns an image or audio content block based on MIME type, or an embedded resource otherwise.
+// mediaContent returns an image or audio content block by MIME type, or an embedded resource otherwise.
 func mediaContent(mimeType string, data string, uri string) gin.H {
 	switch {
 	case strings.HasPrefix(mimeType, "image/"):
@@ -223,7 +226,7 @@ type geminiResult struct {
 	} `json:"candidates"`
 }
 
-// generate invokes a model via Gemini generateContent with parts as user turn content.
+// generate invokes Gemini generateContent with the given user parts and extra request fields.
 func (s *server) generate(c *gin.Context, model string, parts []gin.H, extra gin.H) (geminiResult, error) {
 	body := gin.H{"contents": []gin.H{{"role": "user", "parts": parts}}}
 	for key, value := range extra {
@@ -281,7 +284,7 @@ func webSearch(s *server, c *gin.Context, args arguments) gin.H {
 	}
 }
 
-// imagePart converts a data: URL to inlineData and an http(s) URL to fileData.
+// imagePart converts a data: URL to inlineData or an http(s) URL to fileData.
 func imagePart(value string) (gin.H, error) {
 	if rest, ok := strings.CutPrefix(value, "data:"); ok {
 		header, data, found := strings.Cut(rest, ",")
@@ -289,6 +292,7 @@ func imagePart(value string) (gin.H, error) {
 		if !found || !isBase64 {
 			return nil, fmt.Errorf("image URL must be a base64 data: URL or an http(s) URL")
 		}
+		mimeType, _, _ = strings.Cut(mimeType, ";")
 		return gin.H{"inlineData": gin.H{"mimeType": mimeType, "data": data}}, nil
 	}
 	parsed, err := url.Parse(value)
@@ -422,8 +426,12 @@ func startResearch(s *server, c *gin.Context, args arguments) gin.H {
 	if err != nil {
 		return toolError("%v", err)
 	}
+	body := gin.H{"model": model, "input": query, "background": true, "store": true}
+	if effort := args.str("reasoning_effort"); effort != "" {
+		body["reasoning"] = gin.H{"effort": effort}
+	}
 	var research map[string]any
-	if err := s.call(c, http.MethodPost, "/v1/responses", gin.H{"model": model, "input": query, "background": true, "store": true}, &research); err != nil {
+	if err := s.call(c, http.MethodPost, "/v1/responses", body, &research); err != nil {
 		return toolError("Deep Research failed to start: %v", err)
 	}
 	return researchResult(research)
@@ -441,7 +449,7 @@ func researchStatus(s *server, c *gin.Context, args arguments) gin.H {
 	return researchResult(research)
 }
 
-// researchResult returns the Responses object ID, status, and body of a completed report.
+// researchResult extracts the ID, status, and completed report text from a Responses object.
 func researchResult(research map[string]any) gin.H {
 	summary := gin.H{"id": research["id"], "status": research["status"], "error": research["error"]}
 	content := []gin.H{}
@@ -461,18 +469,18 @@ func researchResult(research map[string]any) gin.H {
 	return gin.H{"content": append([]gin.H{textContent(string(encoded))}, content...), "structuredContent": summary}
 }
 
-// objectResult returns a protocol object as both JSON text and structuredContent.
+// objectResult formats a protocol object as JSON text alongside structuredContent.
 func objectResult(object map[string]any) gin.H {
 	encoded, _ := json.Marshal(object)
 	return gin.H{"content": []gin.H{textContent(string(encoded))}, "structuredContent": object}
 }
 
-// publicURL returns the full path under the service's external base URL.
+// publicURL returns the full public URL for path under the service's external base URL.
 func publicURL(c *gin.Context, path string) string {
 	return adapter.RequestBaseURL(c) + path
 }
 
-// fetch retrieves binary content from the public API and returns base64 data and MIME type.
+// fetch downloads binary content from the public API and returns base64 data and MIME type.
 func (s *server) fetch(c *gin.Context, path string) (string, string, error) {
 	status, header, body := s.do(c, http.MethodGet, path, nil)
 	if status != http.StatusOK {

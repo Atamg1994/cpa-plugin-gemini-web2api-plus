@@ -6,28 +6,28 @@ import (
 	"time"
 )
 
-// AbuseStatus is the account restriction status returned by GPRiHf on page load; Restricted=false means no restriction flag.
+// AbuseStatus holds the account anomaly status returned by GPRiHf on page load; Restricted=false indicates no anomaly flag.
 type AbuseStatus struct {
 	Restricted bool   `json:"restricted"`
 	Code       int    `json:"code,omitempty"`
 	Signal     string `json:"signal,omitempty"`
 }
 
-// AbuseStatus returns the restriction status read during the most recent initialization, or nil for guest sessions or before initialization.
+// AbuseStatus returns the account anomaly status read during the most recent initialization, or nil for guest sessions or before initialization.
 func (c *Client) AbuseStatus() *AbuseStatus {
 	return c.abuse.Load()
 }
 
-// fetchAbuseStatus queries the account restriction status via the GPRiHf RPC used on page load.
-func (c *Client) fetchAbuseStatus(ctx context.Context, bootstrap Bootstrap) (AbuseStatus, error) {
-	payload, err := c.batchExecute(ctx, bootstrap, batchRequest{rpcID: "GPRiHf", payload: "[]", sourcePath: "/app", language: bootstrap.Language, extension: "[]"})
+// fetchAbuseStatus reads the account anomaly status via the GPRiHf RPC used during web page load.
+func (c *Client) fetchAbuseStatus(ctx context.Context, bootstrap Bootstrap, reqID int64) (AbuseStatus, error) {
+	payload, err := c.batchExecute(ctx, bootstrap, batchRequest{rpcID: "GPRiHf", payload: "[]", sourcePath: "/app", language: bootstrap.Language, extension: "[]", reqID: reqID})
 	if err != nil {
 		return AbuseStatus{}, err
 	}
 	return parseAbuseStatus(payload), nil
 }
 
-// parseAbuseStatus parses the GPRiHf payload like the web frontend: [] for normal accounts; when a usage-limit policy warning is present, payload[0] is the alert record, [0][0] is the issued microsecond timestamp, and [0][2][0] is the violation type code (the frontend shows a usage-limit warning card when both are non-zero).
+// parseAbuseStatus parses the GPRiHf payload matching the web frontend: [] for normal accounts; when a usage-limit policy warning is present, payload[0] is the alert record with issued microsecond timestamp at [0][0] and violation type code at [0][2][0] (the web UI shows the warning card when both are non-zero).
 func parseAbuseStatus(payload []any) AbuseStatus {
 	info, _ := arrayAt(payload, 0)
 	if len(info) == 0 {
@@ -45,7 +45,7 @@ func parseAbuseStatus(payload []any) AbuseStatus {
 	}
 }
 
-// unixSecondsMicro reads a microsecond timestamp field and converts it to Unix seconds, supporting both JSON numbers and strings.
+// unixSecondsMicro reads a microsecond timestamp field and converts it to Unix seconds, supporting both JSON numbers and string encodings.
 func unixSecondsMicro(values []any, path ...int) int64 {
 	raw, ok := valueAt(values, path...)
 	if !ok {

@@ -24,23 +24,23 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/proxypool"
 )
 
-// Settings holds configuration for the account lifecycle.
+// Settings holds configuration for account lifecycle management.
 type Settings struct {
 	// InitTimeout is the timeout for a single account initialization attempt.
 	InitTimeout time.Duration
-	// RetryInterval is the interval before retrying initialization after a failure.
+	// RetryInterval is the wait interval before retrying initialization after failure.
 	RetryInterval time.Duration
-	// Proxy is a comma-separated proxy pool assigned to accounts without a fixed proxy and to the guest session.
+	// Proxy is a comma-separated proxy pool assigned to guest sessions and accounts without a fixed proxy.
 	Proxy string
-	// SaveHistory indicates whether generation requests are saved to official web history.
+	// SaveHistory controls whether generation requests are saved to official web history.
 	SaveHistory bool
-	// AuthDir is the directory where accounts imported from the admin API are written.
+	// AuthDir is the directory where imported account auth states are written.
 	AuthDir string
-	// Concurrency is the maximum concurrent upstream requests per account.
+	// Concurrency is the maximum number of concurrent upstream requests per account.
 	Concurrency int
 }
 
-// Manager runs initialization, failure recovery, and cookie rotation for each account, and supports runtime additions and removals.
+// Manager runs initialization, failure recovery, and cookie rotation for each account and supports runtime additions and removals.
 type Manager struct {
 	ctx      context.Context
 	pool     *balancer.AccountPool
@@ -48,11 +48,11 @@ type Manager struct {
 	settings Settings
 	accounts map[string]*managed
 	order    []string
-	// guest is the lifecycle of the guest session.
+	// guest tracks the guest session lifecycle.
 	guest *managed
-	// operations serializes stop and restart calls for the same account.
+	// operations serializes stop and restart operations per account.
 	operations sync.Map
-	// proxies is the shared proxy pool for accounts without a fixed proxy; proxyCheck requests an immediate check.
+	// proxies is the shared proxy pool for accounts without a fixed proxy; proxyCheck triggers an immediate pool check.
 	proxies    *proxypool.Pool
 	proxyCheck chan struct{}
 	// guestMu serializes guest session restarts.
@@ -66,7 +66,7 @@ type managed struct {
 	firstDone chan struct{}
 }
 
-// operate acquires the per-account operation lock and returns a release function.
+// operate acquires the per-account operation lock and returns its release function.
 func (m *Manager) operate(accountID string) func() {
 	lock, _ := m.operations.LoadOrStore(accountID, &sync.Mutex{})
 	mutex := lock.(*sync.Mutex)
@@ -74,7 +74,7 @@ func (m *Manager) operate(accountID string) func() {
 	return mutex.Unlock
 }
 
-// New creates an account manager; all accounts stop when ctx is canceled.
+// New creates an account manager that stops all accounts when ctx is cancelled.
 func New(ctx context.Context, pool *balancer.AccountPool, settings Settings) *Manager {
 	manager := &Manager{
 		ctx: ctx, pool: pool, settings: settings, accounts: make(map[string]*managed),
@@ -97,7 +97,7 @@ func (m *Manager) Settings() Settings {
 	return m.settings
 }
 
-// Start registers and starts all accounts and the guest session, returning after the first initialization round completes.
+// Start registers and starts all accounts and the guest session, returning after initial initialization finishes for all.
 func (m *Manager) Start(accounts []auth.LoadedAccount) {
 	for _, account := range accounts {
 		m.proxies.SetFixed(account.ID, fixedProxy(account))
@@ -113,10 +113,13 @@ func (m *Manager) Start(accounts []auth.LoadedAccount) {
 	go m.watchProxies()
 }
 
-// guestReloadInterval is the interval at which the guest session reloads the homepage and model catalog, matching the default account rotation interval.
+// guestReloadInterval is how often the guest session reloads the home page and model catalog, matching the default account rotation interval.
 const guestReloadInterval = 10 * time.Minute
 
-// launchGuest creates the guest client and starts its lifecycle, calling firstDone when its first init round finishes; if previous is non-nil, it keeps serving requests until the new client finishes its first init round.
+// chromeWaitInterval is the polling interval when waiting for local Chrome to update rejected renewal material.
+var chromeWaitInterval = guestReloadInterval
+
+// launchGuest creates the guest client and starts its lifecycle, calling firstDone after initial init; if previous is non-nil, it stays active until the new client finishes initial init.
 func (m *Manager) launchGuest(previous *managed, firstDone func()) {
 	settings := m.Settings()
 	proxy, source := m.poolProxy(gemini.GuestID)
@@ -130,7 +133,7 @@ func (m *Manager) launchGuest(previous *managed, firstDone func()) {
 	if err != nil {
 		m.handover(gemini.GuestID, nil, previous)
 		m.pool.MarkFailed(gemini.GuestID, err)
-		logging.Error(gemini.GuestID, "guest session creation failed", "error", err)
+		logging.Error(gemini.GuestID, "failed to create guest session", "error", err)
 		firstDone()
 		return
 	}
@@ -148,7 +151,7 @@ func (m *Manager) launchGuest(previous *managed, firstDone func()) {
 	}()
 }
 
-// withAccountProxyHint attaches host-proxy troubleshooting guidance when a network or timeout error occurs via a loopback proxy inside a container.
+// withAccountProxyHint attaches host-proxy troubleshooting guidance when a loopback proxy fails with a connection or timeout error inside a container.
 func withAccountProxyHint(proxyURL string, err error) error {
 	if errors.Is(err, gemini.ErrTransport) || errors.Is(err, context.DeadlineExceeded) {
 		return proxypool.WithLoopbackHint(proxyURL, err)
@@ -156,7 +159,7 @@ func withAccountProxyHint(proxyURL string, err error) error {
 	return err
 }
 
-// runGuest initializes the guest session until it succeeds, then periodically reloads the homepage and model catalog (preserving existing params on failure); swaps out previous when the first init round finishes.
+// runGuest initializes the guest session until ready and then periodically reloads the home page and model catalog, keeping prior parameters on reload failure; swaps out previous after initial init.
 func (m *Manager) runGuest(ctx context.Context, proxy string, client *gemini.Client, previous *managed, firstDone func()) {
 	first := sync.OnceFunc(firstDone)
 	defer first()
@@ -174,13 +177,13 @@ func (m *Manager) runGuest(ctx context.Context, proxy string, client *gemini.Cli
 		if err == nil {
 			client.ObserveCatalog()
 			m.pool.MarkReady(gemini.GuestID)
-			logging.Info(gemini.GuestID, "guest session ready", "models", len(client.Models()), "elapsed", time.Since(started))
+			logging.Info(gemini.GuestID, "guest session ready", "models", len(client.Models()), "duration", time.Since(started))
 			break
 		}
 		err = withAccountProxyHint(proxy, err)
 		retry := retryInterval(settings.RetryInterval, err)
 		if m.pool.MarkFailed(gemini.GuestID, err) {
-			logging.Warn(gemini.GuestID, "guest session init failed", "elapsed", time.Since(started), "nextRetry", retry, "error", err)
+			logging.Warn(gemini.GuestID, "guest session init failed", "duration", time.Since(started), "next_retry", retry, "error", err)
 		}
 		first()
 		if !sleep(ctx, retry) {
@@ -217,7 +220,7 @@ func (m *Manager) runGuest(ctx context.Context, proxy string, client *gemini.Cli
 	}
 }
 
-// StopGuest stops and removes the guest session from the account pool.
+// StopGuest stops and removes the guest session from the pool.
 func (m *Manager) StopGuest() {
 	m.guestMu.Lock()
 	defer m.guestMu.Unlock()
@@ -237,7 +240,7 @@ func (m *Manager) RelaunchGuest() {
 	m.relaunchGuest()
 }
 
-// Add registers and starts a newly imported account, returning after the first init round finishes.
+// Add registers and starts a newly imported account, returning once its initial initialization finishes.
 func (m *Manager) Add(account auth.LoadedAccount) error {
 	defer m.operate(account.ID)()
 	m.mu.Lock()
@@ -264,7 +267,7 @@ func (m *Manager) Add(account auth.LoadedAccount) error {
 	return nil
 }
 
-// WaitFirstInit waits for an account's first initialization round to finish (if currently initializing).
+// WaitFirstInit waits for the account's initial initialization to finish if it is still in progress.
 func (m *Manager) WaitFirstInit(ctx context.Context, accountID string) {
 	m.mu.Lock()
 	entry := m.accounts[accountID]
@@ -279,7 +282,7 @@ func (m *Manager) WaitFirstInit(ctx context.Context, accountID string) {
 	}
 }
 
-// handover switches the account pool to client during a replacement launch, then stops previous's lifecycle; does nothing if previous is nil.
+// handover switches the pool to client during a replacement launch and then stops previous; no-op when previous is nil.
 func (m *Manager) handover(accountID string, client *gemini.Client, previous *managed) {
 	if previous == nil {
 		return
@@ -293,11 +296,15 @@ func (m *Manager) handover(accountID string, client *gemini.Client, previous *ma
 	}
 }
 
-// launch creates an account client and starts its lifecycle, calling firstDone when the first init round finishes or the account is disabled; file-backed accounts start with the file's current cookies, renewal material, and settings; if previous is non-nil, it keeps serving requests until the new client finishes its first init round.
+// chromeVersionFor returns the Chrome major version an account should use, overridden in tests to simulate version rollover.
+var chromeVersionFor = gemini.ChromeVersion
+
+// launch creates an account client and starts its lifecycle, calling firstDone after initial init or when disabled; accounts with an auth file use its current cookies, renewal material, and settings; if previous is non-nil, it continues serving until the new client finishes initial init.
 func (m *Manager) launch(account auth.LoadedAccount, previous *managed, firstDoneCh chan struct{}, firstDone func()) {
 	if account.File != nil {
 		account = account.File.Account()
 	}
+	account.Source.Chrome = chromeVersionFor(account.ID)
 	proxy, source := m.accountProxy(account)
 	account.ProxyURL = proxy
 	info := balancer.AccountInfo{Source: "cookie", Profile: account.Profile, Proxy: proxy, ProxySource: source}
@@ -342,7 +349,7 @@ func (m *Manager) launch(account auth.LoadedAccount, previous *managed, firstDon
 	if err != nil {
 		m.handover(account.ID, nil, previous)
 		m.pool.MarkFailed(account.ID, err)
-		logging.Error(account.ID, "account creation failed", "error", err)
+		logging.Error(account.ID, "failed to create account client", "error", err)
 		firstDone()
 		return
 	}
@@ -357,10 +364,10 @@ func (m *Manager) launch(account auth.LoadedAccount, previous *managed, firstDon
 	}()
 }
 
-// networkRetryInterval caps the retry interval after a connection failure or initialization timeout.
+// networkRetryInterval caps the retry delay after connection failures or init timeouts.
 const networkRetryInterval = 10 * time.Second
 
-// retryInterval returns the retry delay after an init failure: capped at networkRetryInterval for transport/timeout errors, set to balancer.CaptchaCooldown for captcha blocks, and the configured value otherwise.
+// retryInterval returns the retry delay after an init failure: capped at networkRetryInterval for transport/timeouts, CaptchaCooldown for captcha, or configured otherwise.
 func retryInterval(configured time.Duration, err error) time.Duration {
 	switch {
 	case errors.Is(err, gemini.ErrTransport) || errors.Is(err, context.DeadlineExceeded):
@@ -371,7 +378,7 @@ func retryInterval(configured time.Duration, err error) time.Duration {
 	return configured
 }
 
-// run initializes the account until it succeeds, then rotates cookies at the interval returned by the rotation page until ctx is canceled; swaps out previous when the first init round finishes.
+// run initializes the account until ready and then rotates cookies on the schedule returned by the rotation endpoint until ctx is cancelled; swaps out previous after initial init.
 func (m *Manager) run(ctx context.Context, account auth.LoadedAccount, client *gemini.Client, previous *managed, firstDone func()) {
 	first := sync.OnceFunc(firstDone)
 	defer first()
@@ -392,8 +399,11 @@ func (m *Manager) run(ctx context.Context, account auth.LoadedAccount, client *g
 		}
 		err = withAccountProxyHint(account.ProxyURL, err)
 		retry := retryInterval(settings.RetryInterval, err)
+		if gemini.IsAuthenticationError(err) && account.OAuth == nil {
+			retry = max(retry, time.Hour)
+		}
 		if m.pool.MarkFailed(account.ID, err) {
-			logging.Error(account.ID, "account init failed", "elapsed", time.Since(started), "nextRetry", retry, "error", err)
+			logging.Error(account.ID, "account init failed", "duration", time.Since(started), "next_retry", retry, "error", err)
 		} else {
 			logging.Debug(account.ID, "account init failed", "error", err)
 		}
@@ -422,9 +432,16 @@ func (m *Manager) run(ctx context.Context, account auth.LoadedAccount, client *g
 			logCatalogChange(account.ID, before, catalogOf(client))
 			if state == balancer.StateAuthRequired || state == balancer.StateUnavailable {
 				m.pool.MarkReady(account.ID)
-				logging.Info(account.ID, "account recovered and ready", "elapsed", time.Since(started))
+				logging.Info(account.ID, "account recovered", "duration", time.Since(started))
+			} else {
+				m.pool.ClearBackgroundError(account.ID)
 			}
-			logging.Debug(account.ID, "cookie rotation completed", "elapsed", time.Since(started), "next", next)
+			logging.Debug(account.ID, "cookie rotation completed", "duration", time.Since(started), "next", next)
+			if target := chromeVersionFor(account.ID); target != client.ChromeVersion() {
+				logging.Info(account.ID, "Chrome version pool advanced; replacing account client", "old_version", client.ChromeVersion(), "new_version", target)
+				go m.replaceClient(account.ID, client)
+				return
+			}
 		case rotationTooSoon(err):
 			logging.Debug(account.ID, "cookie rotation too soon", "next", next)
 		case gemini.IsAuthenticationError(err):
@@ -432,11 +449,11 @@ func (m *Manager) run(ctx context.Context, account auth.LoadedAccount, client *g
 				next = max(next, time.Hour)
 			}
 			if m.pool.MarkFailed(account.ID, err) {
-				logging.Warn(account.ID, "account session expired", "nextCheck", next, "error", err)
+				logging.Warn(account.ID, "account session expired", "next_check", next, "error", err)
 			}
 		case errors.Is(err, gemini.ErrAccountRestricted):
 			if m.pool.MarkFailed(account.ID, err) {
-				logging.Warn(account.ID, "account unavailable", "nextCheck", next, "error", err)
+				logging.Warn(account.ID, "account unavailable", "next_check", next, "error", err)
 			}
 		case errors.Is(err, gemini.ErrCaptcha):
 			m.pool.ReportFailure(account.ID, "", err)
@@ -451,10 +468,28 @@ func (m *Manager) run(ctx context.Context, account auth.LoadedAccount, client *g
 	}
 }
 
-// rotationJitter is the maximum random stagger added to periodic rotations so multiple accounts sharing an exit do not rotate or reload at once.
+// replaceClient replaces an account's client when its Chrome major version advances, letting the old client serve until the new one finishes initial init.
+func (m *Manager) replaceClient(accountID string, previous *gemini.Client) {
+	if m.ctx.Err() != nil {
+		return
+	}
+	defer m.operate(accountID)()
+	if m.ctx.Err() != nil {
+		return
+	}
+	m.mu.Lock()
+	entry := m.accounts[accountID]
+	m.mu.Unlock()
+	if entry == nil || entry.account.Disabled || m.pool.Client(accountID) != previous {
+		return
+	}
+	_ = m.await(func(firstDone func()) { m.launch(entry.account, entry, nil, firstDone) })
+}
+
+// rotationJitter is the maximum random stagger added to periodic rotations so accounts sharing an egress do not fire simultaneously.
 const rotationJitter = 30 * time.Second
 
-// rotationWait adds random stagger to long periodic rotation intervals while preserving short intervals and device-bound active refreshes.
+// rotationWait adds random jitter to long periodic rotation intervals while preserving short intervals and active device-bound refreshes.
 func rotationWait(next time.Duration) time.Duration {
 	if next < guestReloadInterval {
 		return next
@@ -462,7 +497,7 @@ func rotationWait(next time.Duration) time.Duration {
 	return next + rand.N(rotationJitter)
 }
 
-// waitCaptchaCooldown pauses background requests while the account is in a captcha cooldown, returning when the cooldown expires, is manually cleared, or ctx is canceled.
+// waitCaptchaCooldown pauses background requests while an account is in a captcha cooldown, returning when it expires, is cleared, or ctx is cancelled.
 func (m *Manager) waitCaptchaCooldown(ctx context.Context, accountID string) bool {
 	for {
 		until := m.pool.CaptchaCooldownUntil(accountID)
@@ -483,7 +518,7 @@ func (m *Manager) waitCaptchaCooldown(ctx context.Context, accountID string) boo
 	}
 }
 
-// initialize loads homepage parameters, the model catalog, preferences, and usage; if usage data is unavailable for an account (e.g., Google Workspace), it still becomes ready.
+// initialize fetches home page parameters, model catalog, preferences, and usage; accounts without usage data (e.g. Google Workspace) still become ready.
 func initialize(ctx context.Context, client *gemini.Client, timeout time.Duration) error {
 	initContext, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -496,7 +531,7 @@ func initialize(ctx context.Context, client *gemini.Client, timeout time.Duratio
 	return nil
 }
 
-// rotationTooSoon reports whether a rotation failure is a 429 due to rotating too soon after the previous one, excluding captcha blocks.
+// rotationTooSoon reports whether a rotation error is a rate-limit 429 from rotating too frequently (excluding captcha challenges).
 func rotationTooSoon(err error) bool {
 	var protocolErr *gemini.ProtocolError
 	return !errors.Is(err, gemini.ErrCaptcha) && errors.As(err, &protocolErr) && protocolErr.Code == 429
@@ -513,11 +548,11 @@ func logReady(account auth.LoadedAccount, client *gemini.Client, duration time.D
 	if account.ProxyURL != "" {
 		fields = append(fields, "proxy", proxypool.Redact(account.ProxyURL))
 	}
-	fields = append(fields, "elapsed", duration)
+	fields = append(fields, "duration", duration)
 	logging.Info(account.ID, "account ready", fields...)
 }
 
-// accountCatalog holds an account's tier and model IDs for detecting changes after periodic reloads.
+// accountCatalog captures an account's tier and model IDs to detect changes during periodic reloads.
 type accountCatalog struct {
 	tier   string
 	models []string
@@ -534,7 +569,7 @@ func catalogOf(client *gemini.Client) accountCatalog {
 // logCatalogChange logs a warning when an account's tier changes and an info line listing added/removed models when its catalog changes.
 func logCatalogChange(accountID string, before, after accountCatalog) {
 	if before.tier != after.tier {
-		logging.Warn(accountID, "account subscription tier changed", "tier", before.tier+" → "+after.tier)
+		logging.Warn(accountID, "account tier changed", "tier", before.tier+" → "+after.tier)
 	}
 	var fields []any
 	if added := missingFrom(after.models, before.models); len(added) > 0 {
@@ -548,7 +583,7 @@ func logCatalogChange(accountID string, before, after accountCatalog) {
 	}
 }
 
-// missingFrom returns IDs present in ids but absent from others.
+// missingFrom returns IDs present in ids that are absent from others.
 func missingFrom(ids, others []string) []string {
 	var missing []string
 	for _, id := range ids {
@@ -568,7 +603,7 @@ func (m *Manager) state(accountID string) string {
 	return ""
 }
 
-// stop stops the account's lifecycle goroutine and waits for it to exit.
+// stop halts the account's lifecycle goroutine and waits for it to exit.
 func (m *Manager) stop(accountID string) (*managed, error) {
 	m.mu.Lock()
 	entry := m.accounts[accountID]
@@ -603,9 +638,10 @@ func (m *Manager) Remove(accountID string) error {
 	}
 	m.mu.Unlock()
 	if entry.account.File != nil {
+		entry.account.File.Detach()
 		path := entry.account.File.Path()
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("remove auth state %s: %w", path, err)
+			return fmt.Errorf("delete auth state %s: %w", path, err)
 		}
 		_ = os.Remove(filepath.Dir(path))
 	}
@@ -613,7 +649,7 @@ func (m *Manager) Remove(accountID string) error {
 	return nil
 }
 
-// SetEnabled enables or disables an account and writes the change back to its auth state.
+// SetEnabled enables or disables an account and persists the updated state.
 func (m *Manager) SetEnabled(accountID string, enabled bool) error {
 	defer m.operate(accountID)()
 	entry, err := m.stop(accountID)
@@ -636,9 +672,13 @@ func (m *Manager) SetEnabled(accountID string, enabled bool) error {
 	return m.restart(entry.account)
 }
 
-// SetProxy updates an account's fixed proxy and reinitializes it; empty string assigns from the pool, and "direct" uses a direct connection.
+// SetProxy updates the account's fixed proxy and reinitializes the account; empty assigns from the proxy pool, "direct" connects directly, and "pool:" resolves the pool entry ID to its raw URL.
 func (m *Manager) SetProxy(accountID string, proxy string) error {
-	proxy = strings.TrimSpace(proxy)
+	resolved, err := m.ResolveProxy(proxy)
+	if err != nil {
+		return err
+	}
+	proxy = resolved
 	if proxy != "" && proxy != proxypool.Direct {
 		if _, err := chromeauth.ValidateProxy(proxy); err != nil {
 			return err
@@ -672,6 +712,7 @@ func (m *Manager) TemporaryClient(ctx context.Context, accountID string) (*gemin
 	if account.File != nil {
 		account = account.File.Account()
 	}
+	account.Source.Chrome = chromeVersionFor(account.ID)
 	proxy := fixedProxy(account)
 	switch proxy {
 	case "":
@@ -692,7 +733,7 @@ func (m *Manager) TemporaryClient(ctx context.Context, accountID string) (*gemin
 	return client, nil
 }
 
-// Verify reinitializes an account and returns the result.
+// Verify reinitializes an account and returns the outcome.
 func (m *Manager) Verify(accountID string) error {
 	defer m.operate(accountID)()
 	entry, err := m.stop(accountID)
@@ -714,7 +755,7 @@ func (m *Manager) Verify(accountID string) error {
 	return nil
 }
 
-// SetSettings updates account settings and concurrently replaces affected clients while existing clients continue serving until first init completes: proxy pool changes affect accounts whose assigned proxy changed and the guest session; save-history changes affect all accounts; concurrency changes affect all accounts and the guest session.
+// SetSettings updates account settings and concurrently replaces clients for affected accounts while letting old clients serve until initial init completes: proxy pool changes affect accounts/guest whose assigned proxy changed, and SaveHistory/Concurrency changes affect all.
 func (m *Manager) SetSettings(settings Settings) {
 	m.mu.Lock()
 	previous := m.settings
@@ -754,17 +795,17 @@ func (m *Manager) SetSettings(settings Settings) {
 	wait.Wait()
 }
 
-// usesGlobalProxy reports whether an account has no fixed proxy and is assigned from the proxy pool.
+// usesGlobalProxy reports whether the account has no fixed proxy and uses the proxy pool.
 func usesGlobalProxy(account auth.LoadedAccount) bool {
 	return fixedProxy(account) == ""
 }
 
-// restart relaunches an account with a new client and waits for its first init round to finish.
+// restart relaunches the account with a fresh client and waits for initial init to finish.
 func (m *Manager) restart(account auth.LoadedAccount) error {
 	return m.await(func(firstDone func()) { m.launch(account, nil, nil, firstDone) })
 }
 
-// await calls launch and waits for its first init round to complete or the service to stop.
+// await invokes launch and waits for initial init to complete or the manager context to cancel.
 func (m *Manager) await(launch func(firstDone func())) error {
 	done := make(chan struct{})
 	launch(sync.OnceFunc(func() { close(done) }))
@@ -783,16 +824,20 @@ func (m *Manager) IDs() []string {
 	return append([]string(nil), m.order...)
 }
 
-// ImportCookie imports and starts an account from a Cookie header, browser-exported JSON, or Netscape cookies.txt.
+// ImportCookie imports an account from a Cookie header, browser-exported JSON, or Netscape cookies.txt and starts it.
 func (m *Manager) ImportCookie(ctx context.Context, cookies string, id string, proxy string, authUser int) (string, error) {
-	path, _, err := chromeauth.ImportCookies(ctx, chromeauth.CookieImportOptions{Cookies: cookies, ID: id, Output: m.Settings().AuthDir, Proxy: proxy, RequestProxy: m.importProxy(), AuthUser: authUser})
+	resolvedProxy, err := m.ResolveProxy(proxy)
+	if err != nil {
+		return "", err
+	}
+	path, _, err := chromeauth.ImportCookies(ctx, chromeauth.CookieImportOptions{Cookies: cookies, ID: id, Output: m.Settings().AuthDir, Proxy: resolvedProxy, RequestProxy: m.importProxy(), AuthUser: authUser})
 	if err != nil {
 		return "", err
 	}
 	return m.addFile(path)
 }
 
-// ImportState validates the auth state uploaded by setup --remote, writes it to the auth directory, and adds or updates the account.
+// ImportState validates uploaded auth state, writes it to the auth dir, and adds or updates the account.
 func (m *Manager) ImportState(data []byte) (string, error) {
 	var state auth.StorageState
 	if err := json.Unmarshal(data, &state); err != nil {
@@ -805,13 +850,19 @@ func (m *Manager) ImportState(data []byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	m.mu.Lock()
+	existing := m.accounts[state.Metadata.ID]
+	m.mu.Unlock()
+	if existing != nil && existing.account.File != nil {
+		existing.account.File.Detach()
+	}
 	if err := file.Write(); err != nil {
 		return "", err
 	}
 	return m.addFile(file.Path())
 }
 
-// addFile reads an auth state file; if the account already exists, replaces its client while letting the old client serve until the new client's first init finishes, otherwise adds it.
+// addFile loads an auth state file, replacing the client if the account already exists (letting the old client serve until initial init finishes) or adding a new account otherwise.
 func (m *Manager) addFile(path string) (string, error) {
 	file, err := auth.Load(path)
 	if err != nil {
@@ -826,6 +877,9 @@ func (m *Manager) addFile(path string) (string, error) {
 		m.mu.Lock()
 		previous := m.accounts[account.ID]
 		m.mu.Unlock()
+		if previous != nil && previous.account.File != nil && previous.account.File != account.File {
+			previous.account.File.Detach()
+		}
 		logging.Info(account.ID, "account credentials updated")
 		return account.ID, m.await(func(firstDone func()) { m.launch(account, previous, nil, firstDone) })
 	}
@@ -833,7 +887,7 @@ func (m *Manager) addFile(path string) (string, error) {
 	return account.ID, m.Add(account)
 }
 
-// SetPairingRenewal updates an account's remote pairing renewal credential digest and writes it back.
+// SetPairingRenewal updates and persists the account's remote pairing renewal credential digest.
 func (m *Manager) SetPairingRenewal(accountID string, digest string) error {
 	m.mu.Lock()
 	entry := m.accounts[accountID]
@@ -844,7 +898,7 @@ func (m *Manager) SetPairingRenewal(accountID string, digest string) error {
 	return entry.account.File.SetPairingRenewal(digest)
 }
 
-// PairingRenewal returns the saved remote pairing renewal credential digest, or empty if the account does not exist or has no remote pairing.
+// PairingRenewal returns the account's saved remote pairing renewal digest, or empty if missing or unconfigured.
 func (m *Manager) PairingRenewal(accountID string) string {
 	m.mu.Lock()
 	entry := m.accounts[accountID]

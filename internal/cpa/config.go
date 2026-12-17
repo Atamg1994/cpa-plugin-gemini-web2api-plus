@@ -35,6 +35,10 @@ type PluginConfig struct {
 	InitTimeout           string            `json:"init_timeout" yaml:"init_timeout"`
 	FirstEventHedge       string            `json:"first_event_hedge" yaml:"first_event_hedge"`
 	FirstEventHedgeModels string            `json:"first_event_hedge_models" yaml:"first_event_hedge_models"`
+	FirstEventTimeout     string            `json:"first_event_timeout" yaml:"first_event_timeout"`
+	MaxAccountSwitches    *int              `json:"max_account_switches" yaml:"max_account_switches"`
+	MaxQuotaSwitches      string            `json:"max_quota_switches" yaml:"max_quota_switches"`
+	AccountSwitchInterval string            `json:"account_switch_interval" yaml:"account_switch_interval"`
 	PerAccountConcurrency *int              `json:"per_account_concurrency" yaml:"per_account_concurrency"`
 	RoutingStrategy       string            `json:"routing_strategy" yaml:"routing_strategy"`
 	AccountOrder          string            `json:"account_order" yaml:"account_order"`
@@ -112,6 +116,18 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 			}
 			if pcfg.FirstEventHedgeModels == "" {
 				pcfg.FirstEventHedgeModels = opt.FirstEventHedgeModels
+			}
+			if pcfg.FirstEventTimeout == "" {
+				pcfg.FirstEventTimeout = opt.FirstEventTimeout
+			}
+			if pcfg.MaxAccountSwitches == nil {
+				pcfg.MaxAccountSwitches = opt.MaxAccountSwitches
+			}
+			if pcfg.MaxQuotaSwitches == "" {
+				pcfg.MaxQuotaSwitches = opt.MaxQuotaSwitches
+			}
+			if pcfg.AccountSwitchInterval == "" {
+				pcfg.AccountSwitchInterval = opt.AccountSwitchInterval
 			}
 			if pcfg.PerAccountConcurrency == nil {
 				pcfg.PerAccountConcurrency = opt.PerAccountConcurrency
@@ -220,7 +236,7 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 	}
 
 	routingStrategy := strings.ToLower(strings.TrimSpace(pcfg.RoutingStrategy))
-	if routingStrategy != "fill-first" {
+	if routingStrategy != "fill-first" && routingStrategy != "least-used" {
 		routingStrategy = "round-robin"
 	}
 
@@ -265,6 +281,23 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 	}
 	hiddenModels := config.NormalizeHiddenModels(hiddenRaw)
 
+	firstEventTimeout := strings.ToLower(strings.TrimSpace(pcfg.FirstEventTimeout))
+	if firstEventTimeout == "" {
+		firstEventTimeout = "off"
+	}
+	maxAccountSwitches := -1
+	if pcfg.MaxAccountSwitches != nil && *pcfg.MaxAccountSwitches >= 0 {
+		maxAccountSwitches = *pcfg.MaxAccountSwitches
+	}
+	maxQuotaSwitches := strings.ToLower(strings.TrimSpace(pcfg.MaxQuotaSwitches))
+	if maxQuotaSwitches == "" {
+		maxQuotaSwitches = "off"
+	}
+	accountSwitchInterval := strings.ToLower(strings.TrimSpace(pcfg.AccountSwitchInterval))
+	if accountSwitchInterval == "" {
+		accountSwitchInterval = "off"
+	}
+
 	cfg := config.Config{
 		AuthStatePaths:        []string{accountsDir},
 		ProxyURL:              proxyURL,
@@ -273,6 +306,10 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 		InitTimeout:           initTimeout,
 		FirstEventHedge:       firstEventHedge,
 		FirstEventHedgeModels: firstEventHedgeModels,
+		FirstEventTimeout:     firstEventTimeout,
+		MaxAccountSwitches:    maxAccountSwitches,
+		MaxQuotaSwitches:      maxQuotaSwitches,
+		AccountSwitchInterval: accountSwitchInterval,
 		AccountOrder:          accountOrder,
 		ModelAccounts:         modelAccounts,
 		ModelMapping:          modelMapping,

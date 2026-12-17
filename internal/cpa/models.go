@@ -417,11 +417,35 @@ func defaultFallbackModels() []adapter.CatalogModel {
 		},
 		{
 			Model: gemini.Model{
+				ID:           gemini.GIFModelID,
+				DisplayName:  "GIF",
+				Description:  "Gemini Web animated GIF generation",
+				Capabilities: []string{"image"},
+				Feature:      gemini.FeatureImage,
+				FormatOption: 64,
+			},
+			MinInputTokenLimit: 32768,
+			MaxInputTokenLimit: 32768,
+		},
+		{
+			Model: gemini.Model{
 				ID:           "gemini-video",
 				DisplayName:  "Veo",
 				Description:  "Gemini Web video generation",
 				Capabilities: []string{"video"},
 				Feature:      gemini.FeatureVideo,
+			},
+			MinInputTokenLimit: 32768,
+			MaxInputTokenLimit: 32768,
+		},
+		{
+			Model: gemini.Model{
+				ID:           gemini.VideoGIFModelID,
+				DisplayName:  "Video GIF",
+				Description:  "Gemini Web video-to-GIF generation",
+				Capabilities: []string{"video"},
+				Feature:      gemini.FeatureVideo,
+				FormatOption: 66,
 			},
 			MinInputTokenLimit: 32768,
 			MaxInputTokenLimit: 32768,

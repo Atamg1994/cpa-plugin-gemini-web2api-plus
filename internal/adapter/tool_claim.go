@@ -4,9 +4,12 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode/utf8"
+
+	"github.com/Mag1cFall/Gemini-Web2API/internal/claude"
 )
 
-// toolQuotaClaims matches sentences claiming tool call quota is exhausted, zero, or tools cannot be invoked (exhaustion/zero/negation co-occurring with tool terms in the same sentence)
+// toolQuotaClaims matches sentences claiming tool call quota/count is exhausted, zero, or tools cannot be invoked: exhaustion, zero, or negation markers co-occurring with tool nouns in the same sentence
 var toolQuotaClaims = []*regexp.Regexp{
 	regexp.MustCompile(`(无法|不能|没法|没有办法)[^。！？\n]{0,6}(调用|使用)[^。！？\n]{0,6}工具`),
 	regexp.MustCompile(`(?i)\b(cannot|can't|can not|unable to|no longer able to)\s+(call|use|invoke)\s+(the\s+|any\s+)?tools?\b`),
@@ -20,16 +23,16 @@ var toolQuotaClaims = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)(no|zero|0) (more |remaining )?(tool|function)[ -]?calls? (left|remaining|available)`),
 }
 
-// toolRefusalPredicate matches predicates claiming inability or lack of permission to access or execute, allowing an intra-clause adverbial between negation and action
+// toolRefusalPredicate matches predicates claiming inability to access or execute, allowing a non-clause-crossing adverbial between negation and action
 var toolRefusalPredicate = regexp.MustCompile(`(?i)(无法|不能|没有办法|没法|不具备|没有权限|无权)[^。！？；，,\n]{0,20}(访问|执行|读取|查看|操作|运行|连接|获取|调用|打开|写入|修改|删除)|\bi (cannot|can't|can not|am unable to|'m unable to|am not able to|do not have access|don't have access|have no access)|\b(cannot|can't|unable to) (directly )?(access|execute|run|read|open|modify|write)\b`)
 
-// toolRefusalTarget matches the deflected target: the user's local environment
+// toolRefusalTarget matches the target being disclaimed: the user's local environment
 var toolRefusalTarget = regexp.MustCompile(`(?i)本地|本机|文件系统|终端|命令行|操作系统|(你|您)的(电脑|设备|系统|环境|文件)|local (files?|machine|computer|environment|system)|file ?system|your (computer|machine|device|system|files|environment|terminal)|terminal|shell|command line`)
 
-// toolRefusalMaxRunes is the maximum reply length classified as a capability refusal; longer replies are normal answers
+// toolRefusalMaxRunes is the maximum body length classified as a capability refusal; longer bodies are normal responses
 const toolRefusalMaxRunes = 1200
 
-// misreportsTools reports whether a reply with no tool calls claims tool call quota is exhausted or refuses on grounds of lacking local environment access
+// misreportsTools reports whether a response body without tool calls claims tool call quota exhaustion or refuses to invoke tools due to lacking local environment access
 func misreportsTools(text string) bool {
 	if matches(toolQuotaClaims, text) {
 		return true
@@ -37,16 +40,81 @@ func misreportsTools(text string) bool {
 	return len([]rune(text)) <= toolRefusalMaxRunes && toolRefusalPredicate.MatchString(text) && toolRefusalTarget.MatchString(text)
 }
 
-// toolExcuseOpening reports whether the opening of the reply contains a quota-claim or refusal predicate, holding text back until reply completion to decide
-func toolExcuseOpening(text string) bool {
-	return matches(toolQuotaClaims, text) || toolRefusalPredicate.MatchString(text)
+type toolCorrectionKind uint8
+
+const (
+	noToolCorrection toolCorrectionKind = iota
+	correctToolRefusal
+	correctReadPromise
+)
+
+func (b ToolBridge) missingToolCorrection(text string, calls []ToolCall) toolCorrectionKind {
+	if b.Truncated || len(b.Definitions) == 0 || len(calls) != 0 || strings.EqualFold(strings.TrimSpace(b.Choice), "none") {
+		return noToolCorrection
+	}
+	if misreportsTools(text) {
+		return correctToolRefusal
+	}
+	if b.readRequested && bareReadPromise(text) {
+		return correctReadPromise
+	}
+	return noToolCorrection
 }
 
-// toolCorrection returns the correction note appended to the prompt on regeneration, listing the actual available tool names for this request
+// Narrowly recognize an instruction to act, not quoted output, planning, or a permission question.
+var actionRequest = regexp.MustCompile(`(?i)(?:请(?:你)?|你去|你来|去|先|直接)(?:先|去|帮我)?(?:阅读|读取|读|查看|检查|排查|搜索|查|测|修|跑|实现)|(?:^|\bplease\s+|\bgo ahead and\s+)(?:read|inspect|search|debug|fix|test|run|implement|check)\b`)
+var notAction = regexp.MustCompile(`(?i)[?？]|不要|不用|别去|先别|翻译|复述|只(?:需)?(?:输出|回答)|计划|方案|授权|权限|\b(?:translate|repeat|quote|plan|permission|would you|do not|don't|without)\b`)
+
+func claudeReadAction(request claude.ClaudeRequest, b ToolBridge) bool {
+	if b.Choice != "auto" || len(b.JSONSchema) != 0 || len(request.Messages) == 0 || !(b.hasTool("Read") || b.hasTool("Grep") || b.hasTool("Glob")) {
+		return false
+	}
+	last := request.Messages[len(request.Messages)-1]
+	if last.Role != "user" {
+		return false
+	}
+	blocks, text, err := claude.ParseMessageContent(last.Content)
+	if err != nil {
+		return false
+	}
+	for _, block := range blocks {
+		if block.Type == "tool_result" {
+			return false
+		}
+		if block.Type == "text" && !strings.HasPrefix(strings.TrimSpace(block.Text), "<") {
+			text += "\n" + block.Text
+		}
+	}
+	text = strings.TrimSpace(text)
+	return !strings.HasPrefix(text, "<") && actionRequest.MatchString(text) && !notAction.MatchString(text)
+}
+
+var futureRead = regexp.MustCompile(`(?i)^(?:我(?:现在)?(?:会先|先)(?:来|去)?(?:读取?|查看|检查|搜索|查找|打开)|(?:i(?:'ll|’ll| will)|let me)\s+(?:first\s+)?(?:read|inspect|search|look (?:at|through)|open|check)\b)`)
+var notBareRead = regexp.MustCompile(`(?i)[。？！!?；;\n]|\.\s|如果|若你|等你|同意|需要你|授权|权限|已经|读(?:取)?[过了]|(?:查看|检查|查找|搜索)[过了]|发现|结果是|结论|\b(?:if|unless|once you|permission|confirm|found|already)\b`)
+
+// Match only one short unfinished announcement, never a response with an answer or an approval condition.
+func bareReadPromise(text string) bool {
+	text = strings.TrimSpace(text)
+	if text == "" || len(text) >= toolOpeningHoldBytes {
+		return false
+	}
+	text = strings.TrimRight(text, "。.")
+	return futureRead.MatchString(text) && !notBareRead.MatchString(text)
+}
+
+// toolRefusalOpening reports whether a response prefix within toolRefusalMaxRunes runes contains a capability refusal predicate
+func toolRefusalOpening(text string) bool {
+	return utf8.RuneCountInString(text) <= toolRefusalMaxRunes && toolRefusalPredicate.MatchString(text)
+}
+
+// toolCorrection returns the correction instruction appended to the end of the prompt during regeneration, listing the actual tool names for this request
 func (b ToolBridge) toolCorrection() string {
 	names := make([]string, 0, len(b.Definitions))
 	for _, definition := range b.Definitions {
 		names = append(names, definition.Name)
 	}
-	return fmt.Sprintf("The previous reply claimed that tool call quota is exhausted or tools cannot be used. This is false and that reply is void: available tools are executed by the client in the user's environment with no call limit, and quota notices for built-in Gemini Web tools do not apply to them. Available tools: %s. The assistant will now output the calls needed to complete the task following the Tool Protocol.", strings.Join(names, ", "))
+	if b.correction == correctReadPromise {
+		return fmt.Sprintf("Your previous message only stated that you were going to read a file without actually emitting a tool call. The user has already requested execution; if you need to read, emit the real tool call following the protocol in the same response and wait for the client to execute it. If you cannot execute it, state the reason directly instead of promising a next step. Available tools: %s.", strings.Join(names, ", "))
+	}
+	return fmt.Sprintf("The previous response claimed that tool call quota was exhausted or that tools could not be used. That is false, and that response has been discarded: available tools are executed by the client in the user's environment with no call limit, and Gemini built-in tool quota notices do not apply to them. Available tools: %s. The assistant will now emit the tool calls required to complete the task following the tool protocol.", strings.Join(names, ", "))
 }

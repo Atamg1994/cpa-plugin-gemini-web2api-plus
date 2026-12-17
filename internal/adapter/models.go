@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"sort"
@@ -13,25 +14,34 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// CatalogModel represents a model in the public catalog along with its context window range across accounts
+// CatalogModel represents a model in the public catalog and its context window range across accounts
 type CatalogModel struct {
 	gemini.Model
 	MinInputTokenLimit int
 	MaxInputTokenLimit int
 	AccountCount       int
-	// Accounts lists ready accounts providing this model
+	// Accounts lists the ready accounts that serve this model
 	Accounts []string
-	// AliasOf is the target model ID for a MODEL_MAPPING alias or a pre-rename legacy ID
+	// AliasOf is the target model ID for a MODEL_MAPPING alias or a renamed legacy ID
 	AliasOf string
-	// Hidden indicates the model is disabled in settings and excluded from the public API
+	// Hidden indicates the model is disabled in settings and excluded from public APIs
 	Hidden bool
 }
 
-// Catalog aggregates the public model catalog across ready or cataloged accounts, excluding hidden models
+// Catalog aggregates models exposed in public APIs from ready or catalog-loaded accounts, omitting hidden models
 func Catalog(pool *balancer.AccountPool) []CatalogModel {
-	all := AllCatalog(pool)
-	visible := make([]CatalogModel, 0, len(all))
-	for _, model := range all {
+	return visibleModels(AllCatalog(pool))
+}
+
+// requestCatalog aggregates models exposed in public APIs from ready or catalog-loaded accounts available to the request's API key, omitting hidden models
+func requestCatalog(ctx context.Context, pool *balancer.AccountPool) []CatalogModel {
+	return visibleModels(catalogOf(pool.CatalogAccountsFor(ctx)))
+}
+
+// visibleModels returns the subset of models not disabled in settings
+func visibleModels(models []CatalogModel) []CatalogModel {
+	visible := make([]CatalogModel, 0, len(models))
+	for _, model := range models {
 		if !model.Hidden {
 			visible = append(visible, model)
 		}
@@ -39,9 +49,13 @@ func Catalog(pool *balancer.AccountPool) []CatalogModel {
 	return visible
 }
 
-// AllCatalog aggregates the full model catalog across ready or cataloged accounts (including hidden models), adding gemini-default, MODEL_MAPPING aliases targeting known models, and pre-rename legacy IDs
+// AllCatalog aggregates the full model catalog from ready or catalog-loaded accounts (including models disabled in settings), appending gemini-default, MODEL_MAPPING aliases pointing to existing models, and renamed legacy IDs
 func AllCatalog(pool *balancer.AccountPool) []CatalogModel {
-	accounts := pool.CatalogAccounts()
+	return catalogOf(pool.CatalogAccounts())
+}
+
+// catalogOf aggregates the full model catalog of accounts (including models disabled in settings), appending gemini-default, MODEL_MAPPING aliases pointing to existing models, and renamed legacy IDs
+func catalogOf(accounts []balancer.CatalogAccount) []CatalogModel {
 	byID := make(map[string]CatalogModel)
 	hashesByID := make(map[string]map[string]bool)
 	defaultVotes := make(map[string]int)
@@ -191,10 +205,15 @@ func AllCatalog(pool *balancer.AccountPool) []CatalogModel {
 	return models
 }
 
-// findModel searches the public catalog for a model ID, alias, or legacy pre-rename ID (accepting models/ or google/ prefixes)
+// findModel searches the public catalog for a model ID, alias, or legacy ID; id may carry a models/ or google/ prefix
 func findModel(pool *balancer.AccountPool, id string) (CatalogModel, bool) {
+	return findIn(Catalog(pool), id)
+}
+
+// findIn searches models for a model ID, alias, or legacy ID; id may carry a models/ or google/ prefix
+func findIn(models []CatalogModel, id string) (CatalogModel, bool) {
 	id = gemini.NormalizeModelID(id)
-	for _, model := range Catalog(pool) {
+	for _, model := range models {
 		if strings.EqualFold(model.ID, id) {
 			return model, true
 		}
@@ -202,20 +221,20 @@ func findModel(pool *balancer.AccountPool, id string) (CatalogModel, bool) {
 	return CatalogModel{}, false
 }
 
-// lookupModel finds a model ID or alias in the public catalog, returning a 503 or 404 from modelKnown when missing
-func lookupModel(pool *balancer.AccountPool, id string) (CatalogModel, error) {
-	if model, ok := findModel(pool, id); ok {
+// lookupModel looks up a model ID or alias in the public catalog of accounts available to the request's API key, delegating missing entries to modelKnown for 503 or 404 errors
+func lookupModel(ctx context.Context, pool *balancer.AccountPool, id string) (CatalogModel, error) {
+	if model, ok := findIn(requestCatalog(ctx, pool), id); ok {
 		return model, nil
 	}
-	if err := modelKnown(pool, id); err != nil {
+	if err := modelKnown(ctx, pool, id); err != nil {
 		return CatalogModel{}, err
 	}
-	return CatalogModel{}, &gemini.ProtocolError{HTTPStatus: http.StatusNotFound, Message: modelNotFoundMessage(pool, id)}
+	return CatalogModel{}, &gemini.ProtocolError{HTTPStatus: http.StatusNotFound, Message: modelNotFoundMessage(ctx, pool, id)}
 }
 
-// modelNotFoundMessage returns a missing-model error message listing available models
-func modelNotFoundMessage(pool *balancer.AccountPool, id string) string {
-	models := Catalog(pool)
+// modelNotFoundMessage returns a model-unavailable message listing the models available to the request's API key
+func modelNotFoundMessage(ctx context.Context, pool *balancer.AccountPool, id string) string {
+	models := requestCatalog(ctx, pool)
 	ids := make([]string, 0, len(models))
 	for _, model := range models {
 		ids = append(ids, model.ID)
@@ -244,7 +263,7 @@ func openAIModelObject(model CatalogModel) gin.H {
 	return object
 }
 
-// inputModalities returns accepted input modalities for a model: image/video/music tools accept text and reference images; chat models also accept audio, video, and file attachments
+// inputModalities returns the input modalities accepted by the model: image, video, and music tools accept text and reference images, while chat models also accept audio, video, and file attachments
 func inputModalities(model gemini.Model) []string {
 	switch model.Feature {
 	case gemini.FeatureImage, gemini.FeatureVideo, gemini.FeatureMusic:
@@ -272,10 +291,10 @@ func geminiModelObject(model CatalogModel) gin.H {
 	}
 }
 
-// ListModelsHandler returns the OpenAI model catalog (or Anthropic format when anthropic-version is present), returning 503 if no catalog is ready
+// ListModelsHandler returns the OpenAI model catalog, or Anthropic format when anthropic-version is present; returns 503 if no catalog is available
 func ListModelsHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if len(pool.CatalogAccounts()) == 0 {
+		if len(pool.CatalogAccountsFor(c.Request.Context())) == 0 {
 			if c.GetHeader("anthropic-version") != "" {
 				writeClaudeError(c, http.StatusServiceUnavailable, "overloaded_error", errCatalogNotReady.Message)
 				return
@@ -283,7 +302,7 @@ func ListModelsHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 			writeOpenAIError(c, http.StatusServiceUnavailable, "upstream_error", errCatalogNotReady.Message)
 			return
 		}
-		models := Catalog(pool)
+		models := requestCatalog(c.Request.Context(), pool)
 		if c.GetHeader("anthropic-version") != "" {
 			data := make([]gin.H, 0, len(models))
 			for _, model := range models {
@@ -304,11 +323,11 @@ func ListModelsHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	}
 }
 
-// RetrieveModelHandler returns a single model (or Anthropic format when anthropic-version is present)
+// RetrieveModelHandler returns a single model, formatted as Anthropic when the anthropic-version header is present
 func RetrieveModelHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		bindScope(c, pool, c.Param("model"))
-		model, err := lookupModel(pool, c.Param("model"))
+		model, err := lookupModel(c.Request.Context(), pool, c.Param("model"))
 		anthropic := c.GetHeader("anthropic-version") != ""
 		switch {
 		case err != nil && anthropic:
@@ -323,14 +342,14 @@ func RetrieveModelHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	}
 }
 
-// GeminiListModelsHandler returns the Gemini model catalog paginated by pageSize and pageToken, or 503 if no catalog is ready
+// GeminiListModelsHandler returns a paginated Gemini model catalog using pageSize and pageToken, or 503 if no catalog is available
 func GeminiListModelsHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if len(pool.CatalogAccounts()) == 0 {
+		if len(pool.CatalogAccountsFor(c.Request.Context())) == 0 {
 			writeGeminiError(c, http.StatusServiceUnavailable, "UNAVAILABLE", errCatalogNotReady.Message)
 			return
 		}
-		models, next, err := geminiPage(c, Catalog(pool))
+		models, next, err := geminiPage(c, requestCatalog(c.Request.Context(), pool))
 		if err != nil {
 			writeGeminiError(c, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
 			return
@@ -347,7 +366,7 @@ func GeminiListModelsHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	}
 }
 
-// geminiPage paginates items using Gemini API pageSize (default 50, max 1000) and pageToken (next start offset)
+// geminiPage returns a slice of items and nextPageToken per Gemini API pageSize (default 50, max 1000) and pageToken (starting offset of the next page)
 func geminiPage(c *gin.Context, items []CatalogModel) ([]CatalogModel, string, error) {
 	size, offset := 50, 0
 	if value := c.Query("pageSize"); value != "" {
@@ -377,7 +396,7 @@ func geminiPage(c *gin.Context, items []CatalogModel) ([]CatalogModel, string, e
 func GeminiGetModelHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		bindScope(c, pool, c.Param("model"))
-		model, err := lookupModel(pool, c.Param("model"))
+		model, err := lookupModel(c.Request.Context(), pool, c.Param("model"))
 		if err != nil {
 			writeGeminiError(c, upstreamStatus(err), geminiUpstreamStatus(err), err.Error())
 			return
@@ -386,12 +405,12 @@ func GeminiGetModelHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	}
 }
 
-// WriteOpenAINotFound writes an OpenAI-formatted unknown route error
+// WriteOpenAINotFound returns an unknown-route error in OpenAI format
 func WriteOpenAINotFound(c *gin.Context) {
 	writeOpenAIError(c, http.StatusNotFound, "unknown_url", fmt.Sprintf("Unknown request URL: %s %s", c.Request.Method, c.Request.URL.Path))
 }
 
-// WriteGeminiNotFound writes a Google-formatted unknown route error
+// WriteGeminiNotFound returns an unknown-route error in Google error format
 func WriteGeminiNotFound(c *gin.Context) {
 	writeGeminiError(c, http.StatusNotFound, "NOT_FOUND", fmt.Sprintf("Unknown request URL: %s %s", c.Request.Method, c.Request.URL.Path))
 }

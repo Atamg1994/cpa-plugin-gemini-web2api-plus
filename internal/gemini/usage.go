@@ -15,14 +15,14 @@ var ErrUsageUnavailable = errors.New("Gemini Web does not provide usage data for
 
 var errUsageEmpty = errors.New("Gemini Web usage response is empty")
 
-// AccountTier is the account tier derived from payload[16] and payload[17] of the otAQ7b model catalog.
+// AccountTier holds the account tier derived from otAQ7b payload[16] and payload[17].
 type AccountTier struct {
 	Tier           string
 	TierCode       int
 	EnterpriseTier int
 }
 
-// parseAccountTier derives the account tier and enterprise tier from payload[16] and payload[17] of the otAQ7b model catalog.
+// parseAccountTier derives the account tier and enterprise tier from otAQ7b payload[16] and payload[17].
 func parseAccountTier(payload []any) AccountTier {
 	if len(payload) <= 16 {
 		return AccountTier{}
@@ -62,7 +62,7 @@ func parseAccountTier(payload []any) AccountTier {
 	return AccountTier{Tier: tier, TierCode: code, EnterpriseTier: enterprise}
 }
 
-// buildAccountModelHeader builds the generate session model extension header protobuf: non-Ultra enterprise accounts write enterpriseTier to slot 12, while others write tier to slot 11.
+// buildAccountModelHeader constructs the model extension header protobuf for generation sessions, placing enterprise tier in slot 12 for non-Ultra enterprise accounts and account tier in slot 11 otherwise.
 func buildAccountModelHeader(features []int, model Model, language string, chatMode any, tier int, enterpriseTier int, thinkingLevel ThinkingLevel, clientID string, buildLabel string, timing []any) []byte {
 	var tierSlot, enterpriseSlot, levelSlot any
 	if enterpriseTier != 0 && tier != 3 && tier != 6 {
@@ -80,7 +80,7 @@ func buildAccountModelHeader(features []int, model Model, language string, chatM
 	}, model.Variant))
 }
 
-// Tier returns the current account's plan name, preferring the usage endpoint and falling back to the otAQ7b model catalog tier; empty for guest sessions.
+// Tier returns the current account's plan name, preferring the usage endpoint and falling back to otAQ7b; empty for guest sessions.
 func (c *Client) Tier() string {
 	if c.guest {
 		return ""
@@ -94,7 +94,7 @@ func (c *Client) Tier() string {
 	return ""
 }
 
-// tierFor returns the current account's plan name using the given bootstrap snapshot; empty for guest sessions.
+// tierFor returns the account's plan name using the provided bootstrap snapshot; empty for guest sessions.
 func (c *Client) tierFor(bootstrap Bootstrap) string {
 	if c.guest {
 		return ""
@@ -105,7 +105,7 @@ func (c *Client) tierFor(bootstrap Bootstrap) string {
 	return bootstrap.AccountTier.Tier
 }
 
-// headerTier returns the account tier code and enterprise tier code for the generate request model header using the given bootstrap snapshot.
+// headerTier returns the account tier code and enterprise tier code for generation request model headers using the provided bootstrap snapshot.
 func (c *Client) headerTier(bootstrap Bootstrap) (int, int) {
 	if c.guest {
 		return 1, 0
@@ -121,9 +121,11 @@ func (c *Client) headerTier(bootstrap Bootstrap) (int, int) {
 type UsageWindow struct {
 	UsedRatio float64   `json:"used_ratio"`
 	ResetAt   time.Time `json:"reset_at"`
+	// Remaining is the remaining credits/points for this window reported by Gemini Web.
+	Remaining *float64 `json:"remaining,omitempty"`
 }
 
-// UsageInfo holds Gemini Web usage information for a single account.
+// UsageInfo holds the Gemini Web usage details for a single account.
 type UsageInfo struct {
 	Tier                string       `json:"tier"`
 	TierCode            int          `json:"tier_code"`
@@ -187,7 +189,7 @@ func (c *Client) fetchUsage(ctx context.Context, allowRefresh bool) (UsageInfo, 
 func decodeUsageResponse(body []byte) (UsageInfo, error) {
 	payload, err := rpcPayload(bytes.NewReader(body), usageRPC, func(record []any) error {
 		if code, ok := intAt(record, 5, 0); ok && code != 7 {
-			return rpcStatusError("fetching usage", record)
+			return rpcStatusError("reading usage", record)
 		}
 		return errUsageEmpty
 	})
@@ -200,13 +202,13 @@ func decodeUsageResponse(body []byte) (UsageInfo, error) {
 func parseUsageInfo(payload []any) (UsageInfo, error) {
 	tierCode, ok := intAt(payload, 0)
 	if !ok {
-		return UsageInfo{}, fmt.Errorf("usage data missing tier")
+		return UsageInfo{}, fmt.Errorf("Gemini Web usage data missing tier")
 	}
 	var rows []any
 	if len(payload) > 1 && payload[1] != nil {
 		rows, ok = arrayAt(payload, 1)
 		if !ok {
-			return UsageInfo{}, fmt.Errorf("usage data missing usage windows")
+			return UsageInfo{}, fmt.Errorf("Gemini Web usage data missing usage windows")
 		}
 	}
 	usage := UsageInfo{Tier: usageTier(tierCode), TierCode: tierCode, FetchedAt: time.Now().UTC()}
@@ -236,7 +238,7 @@ func parseUsageInfo(payload []any) (UsageInfo, error) {
 		case 3:
 			remaining, ok := numberAt(row, 0)
 			if !ok {
-				return UsageInfo{}, fmt.Errorf("AI credits row missing remaining value")
+				return UsageInfo{}, fmt.Errorf("Gemini Web AI credits missing remaining value")
 			}
 			usage.RemainingCredits = &remaining
 		}
@@ -262,7 +264,11 @@ func parseUsageWindow(row []any) (*UsageWindow, error) {
 	if !secondsOK || !nanosOK {
 		return nil, fmt.Errorf("incomplete usage reset time")
 	}
-	return &UsageWindow{UsedRatio: ratio, ResetAt: time.Unix(int64(seconds), int64(nanos)).UTC()}, nil
+	window := &UsageWindow{UsedRatio: ratio, ResetAt: time.Unix(int64(seconds), int64(nanos)).UTC()}
+	if remaining, ok := numberAt(row, 0); ok {
+		window.Remaining = &remaining
+	}
+	return window, nil
 }
 
 func usageTier(code int) string {
@@ -280,7 +286,7 @@ func usageTier(code int) string {
 	}
 }
 
-// usageContextWindow returns the context window in tokens for a plan tier; 0 for unknown tiers means no local window check.
+// usageContextWindow returns the context window in tokens for a tier, or 0 for unknown tiers to skip local window checks.
 func usageContextWindow(tier string) int {
 	switch tier {
 	case "free":

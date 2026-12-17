@@ -16,7 +16,7 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/tokencount"
 )
 
-// Official Gemini API token counting rules: images <= 384px on both sides count as 258; larger images are tiled 768x768 at 258 per tile; audio is 32/s; video is 263/s; each PDF page counts as one image
+// Official Gemini API token counting rules: images with both dimensions <= 384px count as 258 tokens; larger images are tiled into 768×768 blocks at 258 tokens per tile; audio is 32/s; video is 263/s; PDF is 1 image per page
 const (
 	imageTileTokens     = 258
 	imageSmallEdge      = 384
@@ -38,7 +38,7 @@ const (
 	modalityDocument mediaModality = "DOCUMENT"
 )
 
-// mediaTokenCount aggregates estimated attachment token counts by modality
+// mediaTokenCount summarizes estimated token counts of attachments grouped by modality
 func mediaTokenCount(files []gemini.FileData) map[mediaModality]int {
 	counts := make(map[mediaModality]int)
 	for _, file := range files {
@@ -48,7 +48,7 @@ func mediaTokenCount(files []gemini.FileData) map[mediaModality]int {
 	return counts
 }
 
-// mediaTokens returns total estimated attachment tokens according to official counting rules
+// mediaTokens returns the total estimated tokens of attachments using the official counting rules
 func mediaTokens(files []gemini.FileData) int {
 	total := 0
 	for _, tokens := range mediaTokenCount(files) {
@@ -57,7 +57,7 @@ func mediaTokens(files []gemini.FileData) int {
 	return total
 }
 
-// fileTokens returns the modality and estimated token count of a single attachment
+// fileTokens returns the modality and estimated token count for a single attachment
 func fileTokens(file gemini.FileData) (mediaModality, int) {
 	mimeType := strings.ToLower(strings.TrimSpace(strings.Split(file.MimeType, ";")[0]))
 	if mimeType == "" || mimeType == "application/octet-stream" {
@@ -78,7 +78,7 @@ func fileTokens(file gemini.FileData) (mediaModality, int) {
 	return modalityDocument, imageTileTokens
 }
 
-// imageTokens calculates token count from image dimensions, treating unrecognized dimensions as one tile
+// imageTokens computes token count from image dimensions, treating unrecognized dimensions as one tile
 func imageTokens(data []byte) int {
 	width, height := imageSize(data)
 	if width <= 0 || height <= 0 || width <= imageSmallEdge && height <= imageSmallEdge {
@@ -110,7 +110,7 @@ func imageSize(data []byte) (int, int) {
 	return 0, 0
 }
 
-// audioSeconds returns audio duration: reads headers for WAV and FLAC, last page position for Ogg Opus, first-frame bitrate for MP3, and estimates at 128 kbps otherwise
+// audioSeconds returns audio duration: reads headers for WAV and FLAC, last page position for Ogg Opus, first-frame bit rate for MP3, and estimates at 128 kbps otherwise
 func audioSeconds(data []byte) float64 {
 	if seconds, ok := wavSeconds(data); ok {
 		return seconds
@@ -132,7 +132,7 @@ func audioSeconds(data []byte) float64 {
 	return float64(len(data)) * 8 / unknownAudioBitRate
 }
 
-// wavSeconds returns the duration of the RIFF WAVE data chunk
+// wavSeconds returns the duration of a RIFF WAVE data chunk
 func wavSeconds(data []byte) (float64, bool) {
 	if len(data) < 12 || string(data[:4]) != "RIFF" || string(data[8:12]) != "WAVE" {
 		return 0, false
@@ -153,7 +153,7 @@ func wavSeconds(data []byte) (float64, bool) {
 	return 0, false
 }
 
-// opusSeconds returns the Ogg Opus duration at 48 kHz from the last page's granule position minus pre-skip
+// opusSeconds returns the duration of an Ogg Opus stream computed from the last page granule position minus pre-skip at 48 kHz
 func opusSeconds(data []byte) (float64, bool) {
 	if len(data) < 47 || string(data[:4]) != "OggS" || string(data[28:36]) != "OpusHead" {
 		return 0, false
@@ -167,11 +167,11 @@ func opusSeconds(data []byte) (float64, bool) {
 	return float64(samples) / 48000, samples > 0
 }
 
-// mp3BitRate returns the bitrate of the first MPEG audio frame, skipping any ID3v2 tag
+// mp3BitRate returns the bit rate of the first MPEG audio frame, skipping any ID3v2 tag
 func mp3BitRate(data []byte) int {
 	offset := 0
 	if len(data) >= 10 && string(data[:3]) == "ID3" {
-		offset = 10 + int(data[6]&0x7f)<<21 | int(data[7]&0x7f)<<14 | int(data[8]&0x7f)<<7 | int(data[9]&0x7f)
+		offset = 10 + (int(data[6]&0x7f)<<21 | int(data[7]&0x7f)<<14 | int(data[8]&0x7f)<<7 | int(data[9]&0x7f))
 	}
 	mpeg1 := []int{0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320}
 	mpeg2 := []int{0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160}
@@ -191,7 +191,7 @@ func mp3BitRate(data []byte) int {
 	return 0
 }
 
-// mvhdSeconds returns the duration in seconds recorded in an MP4/QuickTime mvhd box; ok is false if missing or timescale is 0
+// mvhdSeconds returns the duration in seconds recorded in an MP4/QuickTime mvhd box, or ok=false if mvhd is missing or timescale is 0
 func mvhdSeconds(data []byte) (seconds float64, ok bool) {
 	index := bytes.Index(data, []byte("mvhd"))
 	if index < 4 || index+24 > len(data) {
@@ -212,7 +212,7 @@ func mvhdSeconds(data []byte) (seconds float64, ok bool) {
 	return float64(duration) / float64(scale), true
 }
 
-// videoSeconds returns the mvhd duration for MP4 and QuickTime, or estimates at 1 Mbps otherwise
+// videoSeconds returns the duration from the MP4/QuickTime mvhd box, or estimates at 1 Mbps otherwise
 func videoSeconds(data []byte) float64 {
 	if seconds, ok := mvhdSeconds(data); ok {
 		return seconds

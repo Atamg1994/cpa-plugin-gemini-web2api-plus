@@ -12,18 +12,18 @@ import (
 	"time"
 )
 
-// recordColumns lists columns selected for request record queries; the last column indicates whether a body was saved.
-const recordColumns = `r.id, r.response_id, r.time, r.protocol, r.path, r.model, r.provider_model, r.account, r.status, r.state,
+// recordColumns lists the columns selected for request record queries; the last column indicates whether a body is stored.
+const recordColumns = `r.id, r.response_id, r.time, r.protocol, r.path, r.model, r.provider_model, r.account, r.api_key, COALESCE(k.mask, ''), r.status, r.state,
  r.duration_ms, r.first_event_ms, r.queue_ms, r.input_tokens, r.reasoning_tokens, r.reply_tokens, r.total_tokens,
- r.tool_calls, r.error, r.attempts, r.thinking, EXISTS(SELECT 1 FROM request_bodies b WHERE b.id = r.id)`
+ r.tool_calls, r.error, r.failure_source, r.attempts, r.thinking, r.continuation_mode, r.rebuild_reason, r.sent_prompt_bytes, EXISTS(SELECT 1 FROM request_bodies b WHERE b.id = r.id)`
 
-// searchColumns lists request record columns matched by keyword search.
+// searchColumns lists the request record columns matched by keyword search.
 var searchColumns = []string{"id", "response_id", "model", "provider_model", "account", "error"}
 
-// likeEscaper escapes SQL LIKE wildcards for use with ESCAPE '\'.
+// likeEscaper escapes SQL LIKE wildcards in search keywords for use with ESCAPE '\'.
 var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 
-// recordFilter builds SQL WHERE conditions and parameters for time range, dimension filters, status code, and keyword search.
+// recordFilter builds the SQL WHERE clause for time range, dimension filters, status code, and search keyword.
 func recordFilter(query UsageRecordQuery) (string, []any) {
 	clause, args := filterSQL(query.Filters)
 	clause = ` WHERE r.time >= ? AND r.time < ?` + strings.ReplaceAll(clause, " AND ", " AND r.")
@@ -50,8 +50,9 @@ func scanRecord(rows *sql.Rows) (UsageRecord, error) {
 	var at int64
 	var attempts string
 	err := rows.Scan(&record.ID, &record.ResponseID, &at, &record.Protocol, &record.Path, &record.Model, &record.ProviderModel,
-		&record.Account, &record.Status, &record.State, &record.DurationMS, &record.FirstEventMS, &record.QueueMS, &record.InputTokens,
-		&record.ReasoningTokens, &record.ReplyTokens, &record.TotalTokens, &record.ToolCalls, &record.Error, &attempts, &record.Thinking, &record.HasBody)
+		&record.Account, &record.APIKey, &record.APIKeyLabel, &record.Status, &record.State, &record.DurationMS, &record.FirstEventMS, &record.QueueMS, &record.InputTokens,
+		&record.ReasoningTokens, &record.ReplyTokens, &record.TotalTokens, &record.ToolCalls, &record.Error, &record.FailureSource, &attempts, &record.Thinking,
+		&record.ContinuationMode, &record.RebuildReason, &record.SentPromptBytes, &record.HasBody)
 	if err != nil {
 		return record, err
 	}
@@ -62,16 +63,16 @@ func scanRecord(rows *sql.Rows) (UsageRecord, error) {
 	return record, nil
 }
 
-// exportPageSize is the batch size per query during CSV export, releasing the read connection between batches.
+// exportPageSize is the batch size per query when exporting CSV so read connections are released between pages.
 const exportPageSize = 1000
 
-// Records returns a page of request records in reverse completion order.
+// Records returns a page of request records ordered by completion time descending.
 func (store *Store) Records(ctx context.Context, query UsageRecordQuery) (UsageRecordPage, error) {
 	store.flush()
 	return store.recordPage(ctx, query)
 }
 
-// pageEnd returns the upper time bound for a record page, tightening to the cursor millisecond when earlier than query.To so the index scan starts at the cursor.
+// pageEnd tightens the upper time bound to the cursor millisecond when earlier than query.To so index scans start at the cursor.
 func pageEnd(query UsageRecordQuery) time.Time {
 	if query.Before != nil {
 		if bound := query.Before.Time.Add(time.Millisecond); bound.Before(query.To) {
@@ -81,7 +82,7 @@ func pageEnd(query UsageRecordQuery) time.Time {
 	return query.To
 }
 
-// recordPage queries a single page of request records.
+// recordPage queries one page of request records.
 func (store *Store) recordPage(ctx context.Context, query UsageRecordQuery) (UsageRecordPage, error) {
 	before := query.Before
 	query.To = pageEnd(query)
@@ -90,7 +91,7 @@ func (store *Store) recordPage(ctx context.Context, query UsageRecordQuery) (Usa
 		clause += ` AND (r.time < ? OR r.id < ?)`
 		args = append(args, before.Time.UnixMilli(), before.ID)
 	}
-	rows, err := store.reads.QueryContext(ctx, `SELECT `+recordColumns+` FROM requests r`+clause+
+	rows, err := store.reads.QueryContext(ctx, `SELECT `+recordColumns+` FROM requests r LEFT JOIN api_keys k ON k.id = r.api_key`+clause+
 		` ORDER BY r.time DESC, r.id DESC LIMIT ?`, append(args, query.Limit+1)...)
 	if err != nil {
 		return UsageRecordPage{}, err
@@ -114,13 +115,13 @@ func (store *Store) recordPage(ctx context.Context, query UsageRecordQuery) (Usa
 	return page, nil
 }
 
-// csvHeader lists column names for CSV exports.
+// csvHeader defines the column names in the exported CSV file.
 var csvHeader = []string{
-	"time", "id", "response_id", "protocol", "path", "model", "provider_model", "thinking", "account", "status", "state", "duration_ms",
-	"first_event_ms", "queue_ms", "input_tokens", "reasoning_tokens", "reply_tokens", "total_tokens", "tool_calls", "error", "attempts",
+	"time", "id", "response_id", "protocol", "path", "model", "provider_model", "thinking", "account", "api_key", "status", "state", "duration_ms",
+	"first_event_ms", "queue_ms", "input_tokens", "reasoning_tokens", "reply_tokens", "total_tokens", "tool_calls", "continuation_mode", "rebuild_reason", "sent_prompt_bytes", "error", "attempts",
 }
 
-// csvText prefixes a single quote to strings that spreadsheets might interpret as formulas.
+// csvText prefixes text that spreadsheets could interpret as a formula with a single quote.
 func csvText(value string) string {
 	if value != "" && strings.ContainsRune("=+-@\t\r", rune(value[0])) {
 		return "'" + value
@@ -128,7 +129,7 @@ func csvText(value string) string {
 	return value
 }
 
-// ExportRecords writes all matching request records in range as UTF-8 CSV with BOM in reverse completion order.
+// ExportRecords writes all matching request records in reverse completion order as UTF-8 CSV with BOM.
 func (store *Store) ExportRecords(ctx context.Context, query UsageRecordQuery, output io.Writer) error {
 	store.flush()
 	if _, err := io.WriteString(output, "\xef\xbb\xbf"); err != nil {
@@ -152,9 +153,10 @@ func (store *Store) ExportRecords(ctx context.Context, query UsageRecordQuery, o
 			}
 			if err := writer.Write([]string{
 				record.Time.Format(time.RFC3339Nano), record.ID, record.ResponseID, record.Protocol, csvText(record.Path),
-				csvText(record.Model), csvText(record.ProviderModel), record.Thinking, csvText(record.Account), strconv.Itoa(record.Status), record.State,
+				csvText(record.Model), csvText(record.ProviderModel), record.Thinking, csvText(record.Account), csvText(record.APIKeyLabel), strconv.Itoa(record.Status), record.State,
 				integer(record.DurationMS), integer(record.FirstEventMS), integer(record.QueueMS), integer(record.InputTokens),
 				integer(record.ReasoningTokens), integer(record.ReplyTokens), integer(record.TotalTokens), strconv.Itoa(record.ToolCalls),
+				record.ContinuationMode, record.RebuildReason, integer(record.SentPromptBytes),
 				csvText(record.Error), string(attempts),
 			}); err != nil {
 				return err

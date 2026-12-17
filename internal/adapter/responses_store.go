@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -66,20 +67,26 @@ func finishResponseJob(id string) bool {
 	return job != nil && job.cancelled
 }
 
-// startBackgroundJob runs background job id in a new goroutine with an independent request trace so work continues after the client request finishes and can be stopped via cancelResponseJob.
-// run executes with a non-cancellable ctx and cloned background Gin context, returning save and err; errors are recorded in the trace, save runs if uncancelled, and the request is recorded to the ledger.
-func startBackgroundJob(c *gin.Context, store *requestdb.Store, id string, kind string, model string, inputs int, tools int, run func(ctx context.Context, background *gin.Context) (save func(), err error)) {
-	trace, ctx := logging.NewRequest(context.WithoutCancel(c.Request.Context()), c.Request.Method, c.Request.URL.Path, c.ClientIP())
+// backgroundRun executes a background job with a request-cancellation-detached ctx and cloned gin.Context, returning a save callback on success.
+type backgroundRun func(ctx context.Context, background *gin.Context) (save func(), err error)
+
+// startBackgroundJob runs background job id in a new goroutine with independent request tracing so it continues after the client request ends and can be stopped via cancelResponseJob.
+// Errors or panics are recorded with upstream status and persisted via failed's save callback; when not canceled, save is invoked and the request is recorded in the store.
+func startBackgroundJob(c *gin.Context, store *requestdb.Store, id string, kind string, model string, inputs int, tools int, run backgroundRun, failed func(ctx context.Context, background *gin.Context, err error) (save func())) {
+	parent := logging.FromContext(c.Request.Context())
+	trace, ctx := logging.NewRequest(withBackgroundJob(context.WithoutCancel(c.Request.Context())), c.Request.Method, c.Request.URL.Path, c.ClientIP())
+	trace.SetAPIKey(parent.APIKey())
 	trace.Begin(kind, model, false, inputs, tools)
 	startResponseJob(id, trace.Cancel)
 	background := c.Copy()
 	background.Request = c.Request.Clone(ctx)
 	go func() {
-		save, err := run(ctx, background)
+		save, err := run.recovered(ctx, background)
 		status := http.StatusOK
 		if err != nil {
 			status = upstreamStatus(err)
 			trace.Fail(status, err.Error())
+			save = failed(ctx, background, err)
 		}
 		if !finishResponseJob(id) {
 			save()
@@ -88,10 +95,21 @@ func startBackgroundJob(c *gin.Context, store *requestdb.Store, id string, kind 
 	}()
 }
 
-// detachStream lets a background streaming request continue after client disconnect: returns a detached context, registers id as a cancellable job, discards writes after disconnect, and cleans up via the returned done func
+// recovered runs the job and converts panics into logged 500 protocol errors with stack traces.
+func (run backgroundRun) recovered(ctx context.Context, background *gin.Context) (save func(), err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			logging.Error(logging.SourceService, "background task panicked", "error", recovered, "stack", string(debug.Stack()))
+			save, err = nil, &gemini.ProtocolError{HTTPStatus: http.StatusInternalServerError, Message: fmt.Sprintf("background task failed: %v", recovered)}
+		}
+	}()
+	return run(ctx, background)
+}
+
+// detachStream keeps background streaming generation running after client disconnect: returns a cancellation-detached context, registers id as a cancelable job, discards writes after disconnect, and cleans up via the returned done callback.
 func detachStream(c *gin.Context, id string) (context.Context, func()) {
 	requestContext := c.Request.Context()
-	ctx, cancel := context.WithCancelCause(context.WithoutCancel(requestContext))
+	ctx, cancel := context.WithCancelCause(withBackgroundJob(context.WithoutCancel(requestContext)))
 	logging.FromContext(requestContext).Detach(cancel)
 	startResponseJob(id, func() { cancel(nil) })
 	c.Writer = &detachedWriter{ResponseWriter: c.Writer}
@@ -231,15 +249,17 @@ func startBackgroundResponse(c *gin.Context, pool *balancer.AccountPool, store *
 		if err == nil {
 			response, err = buildResponsesObject(run.id, run.created, request.PreviousResponseID, result, run.bridge, run.includeThoughts)
 		}
-		if err == nil {
-			rememberHistory(pool, result, request.Instructions, run.bridge, run.turns, nil)
-		}
 		if err != nil {
-			response = responseShell(run.id, config.MapModel(request.Model), run.created, "failed")
-			response["error"] = gin.H{"code": responsesErrorCode(err), "message": publicMessage(background, err.Error())}
+			return nil, err
 		}
+		rememberHistory(ctx, pool, result, request.Instructions, run.bridge, run.turns, nil)
 		applyRequestFields(response, request)
-		return func() { saveResponse(ctx, store, request, run.id, run.created, response) }, err
+		return func() { saveResponse(ctx, store, request, run.id, run.created, response) }, nil
+	}, func(ctx context.Context, background *gin.Context, err error) func() {
+		response := responseShell(run.id, config.MapModel(request.Model), run.created, "failed")
+		response["error"] = gin.H{"code": responsesErrorCode(err), "message": publicMessage(background, err.Error())}
+		applyRequestFields(response, request)
+		return func() { saveResponse(ctx, store, request, run.id, run.created, response) }
 	})
 	c.Header("X-Response-ID", run.id)
 	c.JSON(http.StatusOK, fieldorder.Official("responses", shell))
@@ -688,7 +708,7 @@ func ResponsesInputTokensHandler(pool *balancer.AccountPool, store *requestdb.St
 		}
 		bindScope(c, pool, request.Model)
 		if request.Model != "" {
-			if err := modelKnown(pool, request.Model); err != nil {
+			if err := modelKnown(c.Request.Context(), pool, request.Model); err != nil {
 				writeOpenAIError(c, upstreamStatus(err), openAIUpstreamCode(err), err.Error())
 				return
 			}
@@ -709,6 +729,9 @@ func ResponsesInputTokensHandler(pool *balancer.AccountPool, store *requestdb.St
 		}
 		contextTokens, continuation := 0, false
 		if key := conversationKey(request.PreviousResponseID, conversationID, c.GetHeader("X-Conversation-ID")); key != "" {
+			if request.PreviousResponseID == "" {
+				key, _ = conversations.resolveAlias(key)
+			}
 			if _, _, tokens, ok := conversations.get(key); ok {
 				contextTokens, continuation = tokens, true
 			} else if request.PreviousResponseID != "" {

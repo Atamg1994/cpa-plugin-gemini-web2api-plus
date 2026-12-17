@@ -31,13 +31,13 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// fileUploadLimit is the maximum byte size for a single uploaded file
+// fileUploadLimit is the maximum size in bytes for a single uploaded file
 const fileUploadLimit = 2 << 30
 
 // geminiFileTTL is the retention period for files uploaded via the Gemini Files API
 const geminiFileTTL = 48 * time.Hour
 
-// randomID returns prefix followed by n random characters; when lower is true, only lowercase letters and digits are used
+// randomID returns prefix followed by n random characters; when lower is true, uses only lowercase letters and digits
 func randomID(prefix string, n int, lower bool) string {
 	alphabet := "abcdefghijklmnopqrstuvwxyz0123456789"
 	if !lower {
@@ -53,7 +53,7 @@ func randomID(prefix string, n int, lower bool) string {
 	return builder.String()
 }
 
-// fileReferencePattern matches the file ID in a Gemini file name or service file URI
+// fileReferencePattern matches a file ID in a Gemini file name or service file URI
 var fileReferencePattern = regexp.MustCompile(`(?:^|/)files/([A-Za-z0-9_-]+)(?::download)?(?:[?#].*)?$`)
 
 // storedFileID extracts the stored file ID from a file_id, Gemini file name files/<ID>, or file URI
@@ -68,15 +68,15 @@ func storedFileID(reference string) (string, bool) {
 	return "", false
 }
 
-// missingFileError indicates that a file referenced by a generation request is not in file storage
+// missingFileError indicates that a file referenced by a generation request is not in the file store
 type missingFileError struct{ id string }
 
-// Error returns the missing-file error description
+// Error returns the missing file error message
 func (e missingFileError) Error() string {
 	return fmt.Sprintf("file %q was not found", e.id)
 }
 
-// storedFileData reads a file from file storage as a generation attachment
+// storedFileData reads a stored file as a generation attachment
 func storedFileData(ctx context.Context, id string) (*gemini.FileData, error) {
 	store := sharedStore.Load()
 	if store == nil {
@@ -92,7 +92,7 @@ func storedFileData(ctx context.Context, id string) (*gemini.FileData, error) {
 	return &gemini.FileData{Data: data, FileName: file.Filename, MimeType: file.MIMEType}, nil
 }
 
-// referencedFile resolves file references in a content part: Chat file.file_id, Responses file_id, and Anthropic source.file_id
+// referencedFile parses file references in a content part: Chat file.file_id, Responses file_id, and Anthropic source.file_id
 func referencedFile(ctx context.Context, part map[string]json.RawMessage) (*gemini.FileData, bool, error) {
 	var id string
 	_ = json.Unmarshal(part["file_id"], &id)
@@ -114,12 +114,12 @@ func referencedFile(ctx context.Context, part map[string]json.RawMessage) (*gemi
 // youtubePattern matches YouTube video URLs
 var youtubePattern = regexp.MustCompile(`^https?://(?:(?:www\.|m\.|music\.)?youtube\.com/|youtu\.be/)`)
 
-// isYouTubeURL reports whether a URL is a YouTube video link; Gemini Web reads video content for such URLs via extension
+// isYouTubeURL reports whether the URL is a YouTube video link, which Gemini Web reads via its YouTube extension
 func isYouTubeURL(value string) bool {
 	return youtubePattern.MatchString(strings.TrimSpace(value))
 }
 
-// fileUploadMIME returns the uploaded file's MIME type: uses the declared type, or infers from extension and content when missing or generic octet-stream
+// fileUploadMIME determines the MIME type of an uploaded file: uses the declared type, or falls back to extension and content sniffing when missing or generic binary
 func fileUploadMIME(declared string, filename string, head []byte) string {
 	declared = strings.TrimSpace(strings.Split(declared, ";")[0])
 	if declared != "" && declared != "application/octet-stream" {
@@ -131,7 +131,7 @@ func fileUploadMIME(declared string, filename string, head []byte) string {
 	return strings.Split(http.DetectContentType(head), ";")[0]
 }
 
-// saveUpload writes uploaded content to file storage
+// saveUpload writes uploaded content to the file store
 func saveUpload(ctx context.Context, store *requestdb.Store, file requestdb.StoredFile, content io.Reader) (requestdb.StoredFile, error) {
 	head := make([]byte, 512)
 	count, err := io.ReadFull(content, head)
@@ -171,7 +171,7 @@ func anthropicFileObject(file requestdb.StoredFile) gin.H {
 	}
 }
 
-// writeFileNotFound writes a file-not-found error in the request's protocol format
+// writeFileNotFound returns a file-not-found error formatted for the request protocol
 func writeFileNotFound(c *gin.Context, id string) {
 	if anthropicRequest(c) {
 		writeClaudeError(c, http.StatusNotFound, "not_found_error", fmt.Sprintf("File not found: %s", id))
@@ -180,7 +180,7 @@ func writeFileNotFound(c *gin.Context, id string) {
 	writeOpenAIError(c, http.StatusNotFound, "file_not_found", fmt.Sprintf("No such File object: %s", id))
 }
 
-// writeStoreError writes a store error in the request's protocol format
+// writeStoreError returns a ledger store error formatted for the request protocol
 func writeStoreError(c *gin.Context, err error) {
 	if anthropicRequest(c) {
 		writeClaudeError(c, http.StatusInternalServerError, "api_error", err.Error())
@@ -189,7 +189,7 @@ func writeStoreError(c *gin.Context, err error) {
 	writeOpenAIError(c, http.StatusInternalServerError, "server_error", err.Error())
 }
 
-// FileUploadHandler handles OpenAI and Anthropic file uploads, returning an Anthropic file object when anthropic-version is present
+// FileUploadHandler handles OpenAI and Anthropic file uploads, returning an Anthropic file object when the anthropic-version header is present
 func FileUploadHandler(store *requestdb.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		anthropic := anthropicRequest(c)
@@ -264,10 +264,10 @@ func FileUploadHandler(store *requestdb.Store) gin.HandlerFunc {
 	}
 }
 
-// openAIBatchFileRetention is the retention period for batch-purpose files without expires_after
+// openAIBatchFileRetention is the retention period for files with purpose="batch" and no expires_after
 const openAIBatchFileRetention = 30 * 24 * time.Hour
 
-// openAIFileRetention returns the retention duration for an uploaded file per OpenAI rules: expires_after anchored to created_at between 3600 and 2592000 seconds, 30 days for batch without expires_after, or 0 (non-expiring) otherwise
+// openAIFileRetention computes upload retention per OpenAI rules: expires_after requires anchor=created_at and seconds between 3600 and 2592000; purpose="batch" without expires_after defaults to 30 days; other files do not expire (returns 0)
 func openAIFileRetention(purpose, anchor, seconds string) (time.Duration, error) {
 	if anchor == "" && seconds == "" {
 		if purpose == "batch" {
@@ -285,7 +285,7 @@ func openAIFileRetention(purpose, anchor, seconds string) (time.Duration, error)
 	return time.Duration(value) * time.Second, nil
 }
 
-// writeFileRequestError writes an upload request error in the corresponding protocol format
+// writeFileRequestError writes an upload request error formatted for the protocol
 func writeFileRequestError(c *gin.Context, anthropic bool, message string) {
 	if anthropic {
 		writeClaudeError(c, http.StatusBadRequest, "invalid_request_error", message)
@@ -294,7 +294,7 @@ func writeFileRequestError(c *gin.Context, anthropic bool, message string) {
 	writeOpenAIError(c, http.StatusBadRequest, "invalid_request", message)
 }
 
-// FileListHandler lists files: OpenAI paginates by purpose, order, after, and limit (returning an empty page for unknown after); see listAnthropicFiles for Anthropic
+// FileListHandler lists files: OpenAI paginates by purpose, order, after, and limit (unknown after returns an empty page); Anthropic delegates to listAnthropicFiles
 func FileListHandler(store *requestdb.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if anthropicRequest(c) {
@@ -338,7 +338,7 @@ func FileListHandler(store *requestdb.Store) gin.HandlerFunc {
 // anthropicPagePrefix is the prefix for Anthropic Files list page cursors, followed by the last file ID of the previous page
 const anthropicPagePrefix = "page_"
 
-// listAnthropicFiles lists files per Anthropic Files API (ids, limit, page, after_id, before_id, newest first) with next_page, first_id, last_id, has_more; unknown cursors return an empty page
+// listAnthropicFiles lists files per Anthropic Files API using ids, limit, and page cursor (also accepting after_id and before_id), newest first, with next_page, first_id, last_id, and has_more; unknown cursors return an empty page
 func listAnthropicFiles(c *gin.Context, store *requestdb.Store) {
 	limit := 20
 	if raw := c.Query("limit"); raw != "" {
@@ -406,7 +406,7 @@ func FileRetrieveHandler(store *requestdb.Store) gin.HandlerFunc {
 	}
 }
 
-// FileContentHandler returns file content
+// FileContentHandler returns file contents
 func FileContentHandler(store *requestdb.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		id := c.Param("file")
@@ -414,7 +414,7 @@ func FileContentHandler(store *requestdb.Store) gin.HandlerFunc {
 	}
 }
 
-// serveStoredFile serves file content with its MIME type and filename
+// serveStoredFile streams file contents with Content-Type and filename headers
 func serveStoredFile(c *gin.Context, store *requestdb.Store, id string, notFound func(), failed func(error)) {
 	file, content, err := store.OpenFile(c.Request.Context(), id)
 	if errors.Is(err, requestdb.ErrNotFound) {
@@ -430,7 +430,7 @@ func serveStoredFile(c *gin.Context, store *requestdb.Store, id string, notFound
 	c.DataFromReader(http.StatusOK, file.Bytes, file.MIMEType, content, nil)
 }
 
-// FileDeleteHandler deletes a file; Anthropic returns a file_deleted object
+// FileDeleteHandler deletes a file, returning a file_deleted object for Anthropic
 func FileDeleteHandler(store *requestdb.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		id := c.Param("file")
@@ -470,7 +470,7 @@ func geminiFileObject(c *gin.Context, file requestdb.StoredFile) gin.H {
 	return object
 }
 
-// RequestBaseURL returns the scheme and host used by the client to reach this service
+// RequestBaseURL returns the scheme, host, and reverse-proxy subpath prefix (X-Forwarded-Prefix) clients use to reach this service
 func RequestBaseURL(c *gin.Context) string {
 	scheme := "http"
 	if c.Request.TLS != nil {
@@ -483,7 +483,8 @@ func RequestBaseURL(c *gin.Context) string {
 	if forwarded := strings.TrimSpace(strings.Split(c.GetHeader("X-Forwarded-Host"), ",")[0]); forwarded != "" {
 		host = forwarded
 	}
-	return scheme + "://" + host
+	prefix := strings.TrimRight(strings.TrimSpace(strings.Split(c.GetHeader("X-Forwarded-Prefix"), ",")[0]), "/")
+	return scheme + "://" + host + prefix
 }
 
 // writeGeminiFileNotFound returns 403 PERMISSION_DENIED for a missing file, matching the official API
@@ -491,15 +492,15 @@ func writeGeminiFileNotFound(c *gin.Context, id string) {
 	writeGeminiError(c, http.StatusForbidden, "PERMISSION_DENIED", geminiFileNotFound(id).Message)
 }
 
-// geminiFileNotFound returns the same file-not-found error as the official API, used when Gemini generation or countTokens references a missing file
+// geminiFileNotFound returns the official missing-file error used when Gemini generation or token counting references a missing file
 func geminiFileNotFound(id string) *gemini.ProtocolError {
 	return &gemini.ProtocolError{HTTPStatus: http.StatusForbidden, Message: fmt.Sprintf("You do not have permission to access the File %s or it may not exist.", id)}
 }
 
-// geminiFileID validates the ID in a Gemini file name: lowercase letters, digits, and hyphens, up to 40 characters
+// geminiFileID validates IDs in Gemini file names: lowercase letters, digits, and hyphens, up to 40 characters
 var geminiFileID = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$`)
 
-// pendingUpload represents a Gemini resumable upload session
+// pendingUpload represents an in-progress Gemini resumable upload session
 type pendingUpload struct {
 	file      requestdb.StoredFile
 	temporary string
@@ -514,7 +515,7 @@ var geminiUploads = struct {
 	sessions map[string]*pendingUpload
 }{sessions: make(map[string]*pendingUpload)}
 
-// geminiFileMetadata holds File metadata in an upload request
+// geminiFileMetadata holds File metadata from an upload request
 type geminiFileMetadata struct {
 	File struct {
 		Name        string `json:"name"`
@@ -523,7 +524,7 @@ type geminiFileMetadata struct {
 	} `json:"file"`
 }
 
-// GeminiFileUploadHandler handles resumable, multipart, and single-shot media uploads on /upload/v1beta/files
+// GeminiFileUploadHandler handles resumable, multipart, and single-request media uploads at /upload/v1beta/files
 func GeminiFileUploadHandler(store *requestdb.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, fileUploadLimit)
@@ -571,10 +572,10 @@ func newGeminiFile(store *requestdb.Store, c *gin.Context, metadata geminiFileMe
 	}, nil
 }
 
-// errFileExists indicates that the requested upload file name already exists
+// errFileExists indicates an upload request specified a file name that already exists
 var errFileExists = errors.New("file already exists")
 
-// removeStaleUploads removes leftover resumable-upload temporary files in the files directory from previous runs
+// removeStaleUploads removes leftover resumable upload temporary files from the files directory from a previous run
 func removeStaleUploads(store *requestdb.Store) {
 	if store == nil {
 		return
@@ -586,7 +587,7 @@ func removeStaleUploads(store *requestdb.Store) {
 	paths, _ := filepath.Glob(filepath.Join(dir, "upload-*.part"))
 	for _, path := range paths {
 		if err := os.Remove(path); err != nil {
-			logging.Warn(logging.SourceService, "Failed to remove leftover temporary upload file", "file", path, "error", err)
+			logging.Warn(logging.SourceService, "Failed to remove stale upload temporary file", "file", path, "error", err)
 		}
 	}
 }
@@ -600,7 +601,7 @@ func writeGeminiUploadError(c *gin.Context, err error) {
 	writeGeminiError(c, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
 }
 
-// startGeminiUpload starts a resumable upload session and returns the continuation URL in the X-Goog-Upload-URL header
+// startGeminiUpload starts a resumable upload session and returns the upload URL in X-Goog-Upload-URL
 func startGeminiUpload(c *gin.Context, store *requestdb.Store) {
 	var metadata geminiFileMetadata
 	if body, _ := io.ReadAll(io.LimitReader(c.Request.Body, 1<<20)); len(bytes.TrimSpace(body)) > 0 {
@@ -647,7 +648,7 @@ func startGeminiUpload(c *gin.Context, store *requestdb.Store) {
 	c.Status(http.StatusOK)
 }
 
-// geminiUploadExists reports whether id is an active resumable upload session (used to authorize continuation requests)
+// geminiUploadExists reports whether id is an active resumable upload session used to authorize continuation requests
 func geminiUploadExists(id string) bool {
 	if id == "" {
 		return false
@@ -657,7 +658,7 @@ func geminiUploadExists(id string) bool {
 	return geminiUploads.sessions[id] != nil
 }
 
-// continueGeminiUpload appends data, queries progress, or finalizes an upload according to X-Goog-Upload-Command
+// continueGeminiUpload appends data, reports upload status, or finalizes the upload per X-Goog-Upload-Command
 func continueGeminiUpload(c *gin.Context, store *requestdb.Store, uploadID string) {
 	geminiUploads.Lock()
 	session := geminiUploads.sessions[uploadID]
@@ -726,7 +727,7 @@ func continueGeminiUpload(c *gin.Context, store *requestdb.Store, uploadID strin
 	finishGeminiUpload(c, store, session.file, content)
 }
 
-// multipartGeminiUpload handles multipart/related uploads: part 1 is JSON metadata and part 2 is file content
+// multipartGeminiUpload handles multipart/related uploads: first part is JSON metadata, second part is file content
 func multipartGeminiUpload(c *gin.Context, store *requestdb.Store) {
 	_, parameters, err := mime.ParseMediaType(c.GetHeader("Content-Type"))
 	if err != nil || parameters["boundary"] == "" {
@@ -760,7 +761,7 @@ func multipartGeminiUpload(c *gin.Context, store *requestdb.Store) {
 	finishGeminiUpload(c, store, record, content)
 }
 
-// finishGeminiUpload saves the file and returns {"file": File}
+// finishGeminiUpload stores the uploaded file and returns {"file": File}
 func finishGeminiUpload(c *gin.Context, store *requestdb.Store, record requestdb.StoredFile, content io.Reader) {
 	file, err := saveUpload(c.Request.Context(), store, record, content)
 	if err != nil {
@@ -771,7 +772,7 @@ func finishGeminiUpload(c *gin.Context, store *requestdb.Store, record requestdb
 	c.JSON(http.StatusOK, gin.H{"file": geminiFileObject(c, file)})
 }
 
-// GeminiFileListHandler lists Gemini files paginated by pageSize and pageToken
+// GeminiFileListHandler lists Gemini files using pageSize and pageToken
 func GeminiFileListHandler(store *requestdb.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		limit := 10
@@ -819,7 +820,7 @@ func geminiFileName(c *gin.Context) (string, bool) {
 	return name, false
 }
 
-// GeminiFileGetHandler returns the Gemini file resource, or its contents for files/{name}:download
+// GeminiFileGetHandler returns a Gemini File resource, or file contents for files/{name}:download
 func GeminiFileGetHandler(store *requestdb.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		id, download := geminiFileName(c)

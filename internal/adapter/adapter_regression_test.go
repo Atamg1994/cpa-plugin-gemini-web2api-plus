@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -13,8 +14,8 @@ import (
 )
 
 func TestHistoryKeysNilTurnsProducesValidPrefix(t *testing.T) {
-	keysNil := historyKeys("sys", ToolBridge{}, nil, historyTurn{Role: "assistant", Text: "ok"})
-	keysEmpty := historyKeys("sys", ToolBridge{}, []historyTurn{}, historyTurn{Role: "assistant", Text: "ok"})
+	keysNil := historyKeys("", "sys", ToolBridge{}, nil, historyTurn{Role: "assistant", Text: "ok"})
+	keysEmpty := historyKeys("", "sys", ToolBridge{}, []historyTurn{}, historyTurn{Role: "assistant", Text: "ok"})
 	if len(keysNil) != 1 || len(keysEmpty) != 1 || keysNil[0] != keysEmpty[0] {
 		t.Fatalf("expected nil turns and empty turns to hash identically, got %v vs %v", keysNil, keysEmpty)
 	}
@@ -31,7 +32,7 @@ func TestContinuedHistoryAndClaudePrefillPreservation(t *testing.T) {
 	})
 	turnsBefore := []historyTurn{{Role: "user", Text: "hello"}}
 	reply := historyTurn{Role: "assistant", Text: "world"}
-	key := historyKeys("be concise", ToolBridge{}, turnsBefore, reply)[0]
+	key := historyKeys("", "be concise", ToolBridge{}, turnsBefore, reply)[0]
 	conversations.put(state, "acc1", 10, key)
 
 	// Trailing assistant prefill must still match the completed prior assistant turn.
@@ -41,7 +42,7 @@ func TestContinuedHistoryAndClaudePrefillPreservation(t *testing.T) {
 		{Role: "user", Text: "output JSON"},
 		{Role: "assistant", Text: "{"},
 	}
-	if got := continuedHistoryKey("be concise", ToolBridge{}, turnsWithPrefill); got != key {
+	if got := continuedHistoryKey(context.Background(), "be concise", ToolBridge{}, turnsWithPrefill); got != key {
 		t.Fatalf("expected continuedHistoryKey to match %q despite trailing assistant prefill, got %q", key, got)
 	}
 
@@ -76,20 +77,20 @@ func TestStopCutterMultiByteUTF8AcrossChunks(t *testing.T) {
 	if cutter == nil {
 		t.Fatal("expected non-nil stopCutter")
 	}
-	// Snapshot 1 ends with first rune "◆" of "◆◇◈◉": must hold "◆" and only emit "body content".
-	delta1, matched1 := cutter.cut("body content◆")
-	if matched1 || delta1 != "body content" {
-		t.Fatalf("chunk 1: got (%q, %v), want (%q, false)", delta1, matched1, "body content")
+	// Snapshot 1 ends with first rune "◆" of "◆◇◈◉": must hold "◆" and only emit "body-text".
+	delta1, matched1 := cutter.cut("body-text◆")
+	if matched1 || delta1 != "body-text" {
+		t.Fatalf("chunk 1: got (%q, %v), want (%q, false)", delta1, matched1, "body-text")
 	}
 	// Snapshot 2 turns out to be "◆●" (not the stop sequence): must release "◆●more".
-	delta2, matched2 := cutter.cut("body content◆●more")
+	delta2, matched2 := cutter.cut("body-text◆●more")
 	if matched2 || delta2 != "◆●more" {
 		t.Fatalf("chunk 2: got (%q, %v), want (%q, false)", delta2, matched2, "◆●more")
 	}
 	// Snapshot 3 hits full stop sequence "◆◇◈◉": must cut cleanly before it.
-	delta3, matched3 := cutter.cut("body content◆●more!◆◇◈◉discard")
-	if !matched3 || delta3 != "!" {
-		t.Fatalf("chunk 3: got (%q, %v), want (%q, true)", delta3, matched3, "!")
+	delta3, matched3 := cutter.cut("body-text◆●more-ok◆◇◈◉discarded")
+	if !matched3 || delta3 != "-ok" {
+		t.Fatalf("chunk 3: got (%q, %v), want (%q, true)", delta3, matched3, "-ok")
 	}
 }
 

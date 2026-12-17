@@ -5,70 +5,88 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
-// incrementalVacuum is the PRAGMA auto_vacuum value for incremental vacuum mode.
+// incrementalVacuum is the PRAGMA auto_vacuum value for incremental vacuuming.
 const incrementalVacuum = 2
 
-// applySchema adds any missing columns defined in schema to existing tables, applies schema, and drops tables, indexes, views, and triggers not defined in schema.
-func applySchema(db *sql.DB) error {
+// applySchema synchronizes the database with schema: drops and rebuilds derived tables whose definitions changed (returning their names), adds missing columns to other existing tables, and drops obsolete objects not in schema.
+func applySchema(db *sql.DB, derived ...string) ([]string, error) {
 	defined, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer defined.Close()
 	defined.SetMaxOpenConns(1)
 	if _, err := defined.Exec(schema); err != nil {
-		return err
+		return nil, err
 	}
-	want, err := schemaObjects(defined)
+	want, wantSQL, err := schemaObjects(defined)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	have, err := schemaObjects(db)
+	have, haveSQL, err := schemaObjects(db)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	var rebuilt []string
+	for _, name := range derived {
+		if want[name] == "table" && have[name] == "table" && normalizeSQL(wantSQL[name]) != normalizeSQL(haveSQL[name]) {
+			if _, err := db.Exec(`DROP TABLE IF EXISTS ` + quoteIdentifier(name)); err != nil {
+				return nil, err
+			}
+			delete(have, name)
+			rebuilt = append(rebuilt, name)
+		}
 	}
 	for name, kind := range want {
-		if kind == "table" && have[name] == "table" {
+		if kind == "table" && have[name] == "table" && !slices.Contains(derived, name) {
 			if err := addMissingColumns(defined, db, name); err != nil {
-				return err
+				return nil, err
 			}
 		}
 	}
 	if _, err := db.Exec(schema); err != nil {
-		return err
+		return nil, err
 	}
 	for name, kind := range have {
 		if _, ok := want[name]; !ok {
 			if _, err := db.Exec(`DROP ` + strings.ToUpper(kind) + ` IF EXISTS ` + quoteIdentifier(name)); err != nil {
-				return err
+				return nil, err
 			}
 		}
 	}
-	return nil
+	return rebuilt, nil
 }
 
-// schemaObjects returns names and types of tables, indexes, views, and triggers in the database, excluding SQLite internals.
-func schemaObjects(db *sql.DB) (map[string]string, error) {
-	rows, err := db.Query(`SELECT name, type FROM sqlite_master WHERE type IN ('table', 'index', 'view', 'trigger') AND name NOT LIKE 'sqlite_%'`)
+// normalizeSQL collapses whitespace in SQL definitions to detect structural changes.
+func normalizeSQL(text string) string {
+	return strings.Join(strings.Fields(text), " ")
+}
+
+// schemaObjects returns names, types, and SQL definitions for non-internal tables, indexes, views, and triggers.
+func schemaObjects(db *sql.DB) (map[string]string, map[string]string, error) {
+	rows, err := db.Query(`SELECT name, type, COALESCE(sql, '') FROM sqlite_master WHERE type IN ('table', 'index', 'view', 'trigger') AND name NOT LIKE 'sqlite_%'`)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
 	objects := make(map[string]string)
+	defs := make(map[string]string)
 	for rows.Next() {
-		var name, kind string
-		if err := rows.Scan(&name, &kind); err != nil {
-			return nil, err
+		var name, kind, def string
+		if err := rows.Scan(&name, &kind, &def); err != nil {
+			return nil, nil, err
 		}
 		objects[name] = kind
+		defs[name] = def
 	}
-	return objects, rows.Err()
+	return objects, defs, rows.Err()
 }
 
-// addMissingColumns adds any columns present in defined's table definition that are missing from db's table.
+// addMissingColumns alters table in db to add any columns present in the reference table in defined.
 func addMissingColumns(defined *sql.DB, db *sql.DB, table string) error {
 	existing := make(map[string]bool)
 	rows, err := db.Query(`SELECT name FROM pragma_table_info(?)`, table)
@@ -125,7 +143,7 @@ func quoteIdentifier(name string) string {
 	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }
 
-// useIncrementalVacuum switches new or non-incremental databases to incremental auto_vacuum and compacts once so reclaim can subsequently return free pages.
+// useIncrementalVacuum switches new or existing databases to INCREMENTAL auto_vacuum and vacuums once so future deletes return free pages via reclaim.
 func useIncrementalVacuum(db *sql.DB) error {
 	ctx := context.Background()
 	conn, err := db.Conn(ctx)
@@ -149,23 +167,23 @@ func useIncrementalVacuum(db *sql.DB) error {
 	return nil
 }
 
-// walTruncateFrames is the minimum WAL frame count (~16 MB) before periodic reclamation truncates the WAL file.
+// walTruncateFrames is the minimum WAL frame count (~16 MB) before truncating the WAL file.
 const walTruncateFrames = 4096
 
-// reclaim returns free pages to the filesystem and runs a non-blocking passive WAL checkpoint, truncating the WAL if it reaches walTruncateFrames and all frames are checkpointed; incremental_vacuum yields one row per reclaimed page and must be drained to free all pages.
+// reclaim returns free pages to the filesystem and runs a passive WAL checkpoint, truncating the WAL when it reaches walTruncateFrames and all frames are checkpointed; incremental_vacuum yields one row per freed page so all rows must be consumed.
 func reclaim(ctx context.Context, db *sql.DB) error {
 	rows, err := db.QueryContext(ctx, `PRAGMA incremental_vacuum`)
 	if err != nil {
-		return fmt.Errorf("reclaim free pages: %w", err)
+		return fmt.Errorf("incremental vacuum: %w", err)
 	}
 	for rows.Next() {
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return fmt.Errorf("reclaim free pages: %w", err)
+		return fmt.Errorf("incremental vacuum: %w", err)
 	}
 	var busy, frames, checkpointed int
 	if err := db.QueryRowContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`).Scan(&busy, &frames, &checkpointed); err != nil {
-		return fmt.Errorf("checkpoint WAL: %w", err)
+		return fmt.Errorf("passive WAL checkpoint: %w", err)
 	}
 	if busy != 0 || frames < walTruncateFrames || checkpointed != frames {
 		return nil

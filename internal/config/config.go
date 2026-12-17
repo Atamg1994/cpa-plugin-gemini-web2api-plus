@@ -10,24 +10,24 @@ import (
 	"time"
 )
 
-// MinLogTotalMB is the minimum log directory size cap, enough to hold the active file plus one rotated file.
+// MinLogTotalMB is the minimum total log directory size limit, holding the active file plus one rotated archive.
 const MinLogTotalMB = 20
 
-// PredefinedGemsSelector represents all Google predefined Gems (type 3 in official CNgdBe) in HIDDEN_MODELS.
+// PredefinedGemsSelector represents all Google predefined Gems (CNgdBe type 3) in HIDDEN_MODELS.
 const PredefinedGemsSelector = "predefined-gems"
 
-// Defaults holds reference default configuration values.
+// Defaults holds default reference values for configuration options.
 var Defaults = map[string]string{
 	"ACCOUNT_COOLDOWN": "2m", "SESSION_TTL": "30m", "INIT_TIMEOUT": "20s", "MODEL_MAPPING": "", "HIDDEN_MODELS": "gemini-canvas,gemini-guided-learning," + PredefinedGemsSelector,
 	"GEMINI_SAVE_HISTORY": "false", "GEMINI_CONTINUE_SESSION": "false",
 	"LOG_LEVEL": "info", "LOG_FORMAT": "text", "REQUEST_BODY_LOG": "false", "LOG_FILE": "true", "LOG_MAX_TOTAL_MB": "500",
 	"PER_ACCOUNT_CONCURRENCY": "1", "ROUTING_STRATEGY": "round-robin",
-	"FIRST_EVENT_HEDGE": "auto", "FIRST_EVENT_HEDGE_MODELS": "gemini-4-carbon",
+	"FIRST_EVENT_HEDGE": "auto", "FIRST_EVENT_HEDGE_MODELS": "gemini-4-carbon", "FIRST_EVENT_TIMEOUT": "off",
 	"NONSTREAM_KEEPALIVE": "true", "FAKE_STREAM": "false",
-	"ACCOUNT_ORDER": "", "MODEL_ACCOUNTS": "",
+	"ACCOUNT_ORDER": "", "MODEL_ACCOUNTS": "", "MAX_ACCOUNT_SWITCHES": "", "MAX_QUOTA_SWITCHES": "off", "ACCOUNT_SWITCH_INTERVAL": "off",
 }
 
-// Config holds all configuration required by the plugin at runtime.
+// Config holds runtime configuration for the plugin.
 type Config struct {
 	AuthStatePaths  []string
 	ProxyURL        string
@@ -38,11 +38,11 @@ type Config struct {
 	// HiddenModels lists model IDs or predefined-gems disabled in the public API.
 	HiddenModels []string
 	SaveHistory  bool
-	// ContinueSession continues an existing registered web session when true, or starts a new web session per request when false.
+	// ContinueSession resumes persisted web chats on follow-up requests when true, or starts a fresh chat per request when false.
 	ContinueSession bool
-	// NonstreamKeepalive writes a newline every 10 seconds while waiting for a non-streaming response when true.
+	// NonstreamKeepalive writes a periodic newline while non-streaming requests wait for upstream completion.
 	NonstreamKeepalive bool
-	// FakeStream collects the full response before streaming it out when true.
+	// FakeStream buffers a streaming request until completion and emits SSE chunks afterward.
 	FakeStream            bool
 	LogLevel              string
 	LogFormat             string
@@ -50,11 +50,24 @@ type Config struct {
 	LogFile               bool
 	LogMaxTotalMB         int
 	PerAccountConcurrency int
-	RoutingStrategy       string
-	AccountOrder          []string
-	ModelAccounts         map[string][]string
-	FirstEventHedge       string
+	// RoutingStrategy selects round-robin, fill-first, or least-used.
+	RoutingStrategy string
+	// AccountOrder defines priority order in fill-first mode.
+	AccountOrder []string
+	// ModelAccounts restricts specific models to designated account IDs.
+	ModelAccounts map[string][]string
+	// FirstEventHedge configures hedging: off, auto, or wait seconds.
+	FirstEventHedge string
+	// FirstEventHedgeModels lists model IDs eligible for first-event hedging.
 	FirstEventHedgeModels []string
+	// FirstEventTimeout caps waiting for the first upstream event per attempt: off or positive integer seconds.
+	FirstEventTimeout string
+	// MaxAccountSwitches limits non-quota failover switches per request; -1 tries every available account once.
+	MaxAccountSwitches int
+	// MaxQuotaSwitches limits quota-exhaustion failover switches per request: off, 0, or positive integer.
+	MaxQuotaSwitches string
+	// AccountSwitchInterval sets minimum wait between switches in the same request: off or positive integer seconds.
+	AccountSwitchInterval string
 }
 
 var (
@@ -71,7 +84,7 @@ func init() {
 	SetHiddenModels(NormalizeHiddenModels(Defaults["HIDDEN_MODELS"]))
 }
 
-// NormalizeHiddenModels parses a comma-separated hidden model list into a lowercase, prefix-stripped, deduplicated, and sorted slice.
+// NormalizeHiddenModels parses a comma-separated list of hidden models into a lowercase, prefix-stripped, deduplicated, and sorted slice.
 func NormalizeHiddenModels(value string) []string {
 	items := SplitList(value)
 	result := make([]string, 0, len(items))
@@ -85,7 +98,7 @@ func NormalizeHiddenModels(value string) []string {
 	return slices.Compact(result)
 }
 
-// FormatHiddenModels returns a canonical comma-separated string of hidden models for configuration storage.
+// FormatHiddenModels returns a canonical comma-separated hidden model list string for config persistence.
 func FormatHiddenModels(models []string) string {
 	return strings.Join(NormalizeHiddenModels(strings.Join(models, ",")), ",")
 }
@@ -116,7 +129,7 @@ func HiddenModels() []string {
 	return slices.Clone(hiddenModelList)
 }
 
-// IsModelHidden reports whether a model ID or Google predefined Gem is disabled in settings.
+// IsModelHidden reports whether the given model ID or predefined Google Gem is disabled in settings.
 func IsModelHidden(id string, predefinedGem bool) bool {
 	key := normalizeHiddenEntry(id)
 	hiddenMu.RLock()
@@ -127,7 +140,7 @@ func IsModelHidden(id string, predefinedGem bool) bool {
 	return key != "" && hiddenModelSet[key]
 }
 
-// normalizeHiddenEntry trims whitespace, strips models/ or google/ prefixes and [1m] suffix, and lowercases.
+// normalizeHiddenEntry trims whitespace, strips models/ or google/ prefixes and [1m] suffix, and lowercases the entry.
 func normalizeHiddenEntry(value string) string {
 	value = strings.ToLower(strings.TrimSpace(value))
 	value = strings.TrimSuffix(value, "[1m]")
@@ -150,7 +163,7 @@ func ModelAliases() map[string]string {
 	return maps.Clone(modelMapping)
 }
 
-// MapModel trims whitespace, strips models/ and google/ prefixes and the Claude Code 1M context [1m] suffix, and resolves any alias to its target model ID.
+// MapModel trims whitespace, strips models/, google/, and Claude Code 1M context [1m] suffix, and resolves any configured alias to the target model ID.
 func MapModel(model string) string {
 	model = strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(model), "models/"), "google/"), "[1m]")
 	mappingMu.RLock()
@@ -162,7 +175,53 @@ func MapModel(model string) string {
 	return model
 }
 
-// SplitList splits a comma-separated list setting, trimming whitespace and omitting empty items.
+// ParseOptionalSeconds parses "off" or positive integer seconds into a duration (0 when off/empty).
+func ParseOptionalSeconds(value string) time.Duration {
+	if seconds, err := strconv.Atoi(strings.TrimSpace(value)); err == nil && seconds > 0 {
+		return time.Duration(seconds) * time.Second
+	}
+	return 0
+}
+
+// ParseQuotaSwitches parses MAX_QUOTA_SWITCHES into a count (-1 when off/empty).
+func ParseQuotaSwitches(value string) int {
+	if value == "" || strings.EqualFold(strings.TrimSpace(value), "off") {
+		return -1
+	}
+	number, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil || number < 0 {
+		return -1
+	}
+	return number
+}
+
+// ParseAccountSwitches parses MAX_ACCOUNT_SWITCHES into a count (-1 when empty).
+func ParseAccountSwitches(value string) int {
+	if value == "" {
+		return -1
+	}
+	number, _ := strconv.Atoi(value)
+	return number
+}
+
+// FormatAccountSwitches formats a switch limit as MAX_ACCOUNT_SWITCHES (-1 becomes empty).
+func FormatAccountSwitches(limit int) string {
+	if limit < 0 {
+		return ""
+	}
+	return strconv.Itoa(limit)
+}
+
+// FormatModelMapping formats sorted alias:model pairs for MODEL_MAPPING.
+func FormatModelMapping(mapping map[string]string) string {
+	pairs := make([]string, 0, len(mapping))
+	for _, alias := range slices.Sorted(maps.Keys(mapping)) {
+		pairs = append(pairs, alias+":"+mapping[alias])
+	}
+	return strings.Join(pairs, ",")
+}
+
+// SplitList splits a comma-separated configuration string, trimming whitespace and dropping empty items.
 func SplitList(value string) []string {
 	parts := strings.Split(value, ",")
 	result := make([]string, 0, len(parts))
@@ -181,12 +240,12 @@ func ValidateFirstEventHedge(value string) error {
 		return nil
 	}
 	if seconds, err := strconv.Atoi(value); err != nil || seconds < 1 {
-		return fmt.Errorf("must be off, auto, or a positive integer number of seconds")
+		return fmt.Errorf("must be off, auto, or positive integer seconds")
 	}
 	return nil
 }
 
-// ParseModelAccounts parses comma-separated "model_id:account|account" bindings, skipping invalid or duplicate model entries and returning an error while still returning valid bindings.
+// ParseModelAccounts parses comma-separated "model_id:account|account" bindings, skipping invalid or duplicate model entries and returning an error alongside valid bindings.
 func ParseModelAccounts(value string) (map[string][]string, error) {
 	accounts := make(map[string][]string)
 	var problem error
@@ -197,7 +256,7 @@ func ParseModelAccounts(value string) (map[string][]string, error) {
 			continue
 		}
 		if _, exists := accounts[model]; exists {
-			problem = fmt.Errorf("duplicate model entry")
+			problem = fmt.Errorf("duplicate model binding")
 			continue
 		}
 		accounts[model] = ids
@@ -205,7 +264,7 @@ func ParseModelAccounts(value string) (map[string][]string, error) {
 	return accounts, problem
 }
 
-// accountBinding splits "name:account|account" at the last colon; ok is false if name or accounts are empty.
+// accountBinding splits "name:account|account" on the last colon; ok is false if name or accounts are empty.
 func accountBinding(item string) (name string, ids []string, ok bool) {
 	index := strings.LastIndexByte(item, ':')
 	if index < 0 {
@@ -232,7 +291,7 @@ func ParseModelMapping(value string) (map[string]string, error) {
 		source := strings.TrimSpace(parts[0])
 		target := strings.TrimSpace(parts[1])
 		if source == "" || target == "" {
-			return nil, fmt.Errorf("MODEL_MAPPING entry %q cannot have empty model names", pair)
+			return nil, fmt.Errorf("MODEL_MAPPING entry %q cannot have an empty model name", pair)
 		}
 		mapping[source] = target
 	}

@@ -20,7 +20,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// speechChunkBytes is the number of audio bytes carried in each speech.audio.delta when stream_format=sse
+// speechChunkBytes is the number of audio bytes carried by each speech.audio.delta event when stream_format=sse
 const speechChunkBytes = 32 << 10
 
 // speechRequest represents an OpenAI /v1/audio/speech request
@@ -34,7 +34,7 @@ type speechRequest struct {
 	StreamFormat   string          `json:"stream_format"`
 }
 
-// SpeechHandler handles OpenAI /v1/audio/speech: synthesizes audio via Gemini Web's Listen read-aloud menu, using model to select the account
+// SpeechHandler handles OpenAI /v1/audio/speech: synthesizes audio via the Gemini web Listen action, using model to select the account that executes read-aloud
 func SpeechHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var request speechRequest
@@ -84,35 +84,15 @@ func SpeechHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 		setUnsupportedParameters(c, unsupported)
 
 		modelID := config.MapModel(request.Model)
-		trace.SetStage("Waiting for account")
-		client, accountID, release, err := pool.AcquireForModel(c.Request.Context(), "", modelID, nil)
-		if err != nil {
-			err = cancelledError(c.Request.Context(), err)
-			writeOpenAIError(c, upstreamStatus(err), openAIUpstreamCode(err), err.Error())
-			return
-		}
-		if client == nil {
-			writeOpenAIError(c, http.StatusServiceUnavailable, "upstream_error", "No account is ready for the requested model")
-			return
-		}
-		c.Set("account_id", accountID)
-		trace.AccountReady(accountID, modelID)
 		upstreamFormat := gemini.SpeechMP3
 		if format == "opus" {
 			upstreamFormat = gemini.SpeechOggOpus
 		}
-		audio, err := client.Speech(c.Request.Context(), request.Input, "", upstreamFormat)
-		err = cancelledError(c.Request.Context(), err)
+		audio, err := speechWithFailover(c, pool, modelID, request.Input, upstreamFormat)
 		if err != nil {
-			if retryableAccountError(err) {
-				pool.ReportFailure(accountID, modelID, err)
-			}
-			release()
 			writeOpenAIError(c, upstreamStatus(err), openAIUpstreamCode(err), err.Error())
 			return
 		}
-		pool.ReportSuccess(accountID, modelID)
-		release()
 		contentType := audioContentTypes[format]
 		if upstreamFormat == gemini.SpeechMP3 {
 			if audio, contentType, err = transcodeMP3(audio, format); err != nil {
@@ -141,6 +121,74 @@ func SpeechHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	}
 }
 
+// speechWithFailover speaks input across available accounts in sequence; when an account fails with a retryable error, it switches to an untried account according to MAX_ACCOUNT_SWITCHES, MAX_QUOTA_SWITCHES, and ACCOUNT_SWITCH_INTERVAL, returning the last error if no candidates remain or retries are exhausted
+func speechWithFailover(c *gin.Context, pool *balancer.AccountPool, modelID string, input string, format gemini.SpeechFormat) ([]byte, error) {
+	ctx := c.Request.Context()
+	trace := logging.FromContext(ctx)
+	excluded := make(map[string]struct{})
+	poolSize := pool.Size()
+	attempts, used, quotaSwitchCount := accountAttempts(max(poolSize, 1)), 0, 0
+	var lastFailedAt time.Time
+	lastFailedAccount := ""
+	var lastErr error
+	for {
+		if !lastFailedAt.IsZero() && len(excluded) < poolSize {
+			if err := waitSwitchInterval(ctx, lastFailedAt, lastFailedAccount, ""); err != nil {
+				return nil, cancelledError(ctx, err)
+			}
+		}
+		trace.SetStage("Waiting for account")
+		client, accountID, release, err := pool.AcquireForModel(ctx, "", modelID, excluded)
+		if err != nil {
+			return nil, cancelledError(ctx, err)
+		}
+		if client == nil {
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, &gemini.ProtocolError{HTTPStatus: http.StatusServiceUnavailable, Message: "No account is ready for the requested model"}
+		}
+		if lastErr != nil {
+			trace.RetryLastAttempt()
+		}
+		c.Set("account_id", accountID)
+		trace.AccountReady(accountID, modelID)
+		started := time.Now()
+		audio, err := client.Speech(ctx, input, "", format)
+		err = cancelledError(ctx, err)
+		if err == nil {
+			pool.ReportSuccessAt(accountID, modelID, started)
+			release()
+			return audio, nil
+		}
+		retryable := retryableAccountError(err) && ctx.Err() == nil
+		if retryable {
+			pool.ReportFailureContext(ctx, accountID, modelID, err)
+		}
+		release()
+		isQuota := quotaSwitchError(err)
+		limitHit := false
+		if isQuota {
+			limit := quotaSwitches.Load()
+			limitHit = limit >= 0 && quotaSwitchCount >= int(limit)
+		} else {
+			used++
+			limitHit = used >= attempts
+		}
+		retry := retryable && !limitHit
+		trace.AttemptFailed(accountID, upstreamStatus(err), err)
+		if !retry {
+			return nil, err
+		}
+		if isQuota {
+			quotaSwitchCount++
+		}
+		excluded[accountID] = struct{}{}
+		lastErr = err
+		lastFailedAt, lastFailedAccount = time.Now(), accountID
+	}
+}
+
 // transcriptionTask distinguishes transcription from translation
 type transcriptionTask string
 
@@ -149,7 +197,7 @@ const (
 	taskTranslate  transcriptionTask = "translate"
 )
 
-// transcriptionRequest holds form fields for OpenAI transcription and translation
+// transcriptionRequest holds the multipart form fields for OpenAI transcriptions and translations
 type transcriptionRequest struct {
 	model         string
 	language      string
@@ -163,14 +211,14 @@ type transcriptionRequest struct {
 	speakers      []knownSpeaker
 }
 
-// transcriptSegment is a timestamped transcription segment
+// transcriptSegment is a single timestamped transcription segment
 type transcriptSegment struct {
 	Start float64 `json:"start"`
 	End   float64 `json:"end"`
 	Text  string  `json:"text"`
 }
 
-// transcriptWord is a timestamped word
+// transcriptWord is a single timestamped word
 type transcriptWord struct {
 	Word  string  `json:"word"`
 	Start float64 `json:"start"`
@@ -185,7 +233,7 @@ type timedTranscript struct {
 	Words    []transcriptWord    `json:"words"`
 }
 
-// timedTranscriptSchema returns the JSON Schema for timestamped transcription
+// timedTranscriptSchema returns the JSON Schema for timestamped transcriptions
 func timedTranscriptSchema(words bool) json.RawMessage {
 	timed := func(field string) gin.H {
 		return gin.H{"type": "object", "required": []string{field, "start", "end"}, "properties": gin.H{
@@ -249,7 +297,7 @@ func transcriptionPrompt(task transcriptionTask, request transcriptionRequest) s
 	return builder.String()
 }
 
-// parseTranscriptionRequest reads the multipart form for transcription and translation; srt, vtt, and verbose_json ignore stream just like official whisper-1
+// parseTranscriptionRequest parses the multipart form for transcriptions and translations; srt, vtt, and verbose_json ignore stream just like official whisper-1
 func parseTranscriptionRequest(c *gin.Context, task transcriptionTask) (transcriptionRequest, error) {
 	if err := c.Request.ParseMultipartForm(32 << 20); err != nil {
 		return transcriptionRequest{}, err
@@ -316,12 +364,12 @@ func TranscriptionHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	return transcriptionHandler(pool, taskTranscribe)
 }
 
-// TranslationHandler handles OpenAI /v1/audio/translations: translates speech in audio into English
+// TranslationHandler handles OpenAI /v1/audio/translations: translates speech in audio to English
 func TranslationHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	return transcriptionHandler(pool, taskTranslate)
 }
 
-// transcriptionHandler sends uploaded audio to a chat model for transcription or translation and formats the response according to response_format
+// transcriptionHandler sends uploaded audio to a chat model for transcription or translation and formats the output according to response_format
 func transcriptionHandler(pool *balancer.AccountPool, task transcriptionTask) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		request, err := parseTranscriptionRequest(c, task)
@@ -457,7 +505,7 @@ func streamTranscription(c *gin.Context, pool *balancer.AccountPool, request tra
 	})
 }
 
-// transcriptionUsage returns token usage in the gpt-4o-transcribe shape, counting audio tokens at Gemini's 32 tokens/sec rate
+// transcriptionUsage returns token usage shaped like gpt-4o-transcribe, counting audio tokens at 32 per second for Gemini
 func transcriptionUsage(usage *gemini.Usage, file gemini.FileData) gin.H {
 	audioTokens := mediaTokens([]gemini.FileData{file})
 	input, output := audioTokens, 0
@@ -470,7 +518,7 @@ func transcriptionUsage(usage *gemini.Usage, file gemini.FileData) gin.H {
 	}
 }
 
-// verboseTranscription returns the transcription result in Whisper verbose_json format
+// verboseTranscription returns a transcription payload shaped like whisper verbose_json
 func verboseTranscription(task transcriptionTask, request transcriptionRequest, transcript timedTranscript) gin.H {
 	duration := request.audioDuration
 	if count := len(transcript.Segments); count > 0 && transcript.Segments[count-1].End > duration {
@@ -496,7 +544,7 @@ func verboseTranscription(task transcriptionTask, request transcriptionRequest, 
 	return body
 }
 
-// subtitles formats transcription segments as SRT or WebVTT subtitles
+// subtitles formats transcript segments as SRT or WebVTT subtitles
 func subtitles(segments []transcriptSegment, vtt bool) string {
 	var builder strings.Builder
 	if vtt {
@@ -511,7 +559,7 @@ func subtitles(segments []transcriptSegment, vtt bool) string {
 	return builder.String()
 }
 
-// subtitleTime formats seconds as a subtitle timestamp; SRT uses a comma as the millisecond separator and WebVTT uses a period
+// subtitleTime formats seconds as a subtitle timestamp, using a comma millisecond separator for SRT and a period for WebVTT
 func subtitleTime(seconds float64, vtt bool) string {
 	total := time.Duration(math.Round(max(seconds, 0)*1000)) * time.Millisecond
 	separator := ","

@@ -11,13 +11,13 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/logging"
 )
 
-// turnPollInterval is the polling interval for reading background-generated turns from a conversation.
+// turnPollInterval is the polling interval for reading background generation results from a conversation.
 var turnPollInterval = 30 * time.Second
 
-// turnMissingPolls is the number of consecutive missing-turn polls before giving up.
+// turnMissingPolls is the number of consecutive polls missing the current turn before giving up.
 const turnMissingPolls = 4
 
-// deepResearch runs the web Deep Research flow: send the research plan turn, confirm using the plan card's confirm button label, then poll the conversation until the report completes; the plan, confirmation reply, and research progress are emitted as thoughts, and the final answer and report as text. If the plan turn has no plan card, its reply is the final result.
+// deepResearch follows the Gemini Web flow: sends a research plan turn, confirms using the plan card's button label, and polls the conversation until the report finishes; plan, confirmation reply, and research progress are emitted as thoughts, and the final report/reply as body text (if no plan card is returned, the plan turn itself is the answer).
 func (c *Client) deepResearch(ctx context.Context, request GenerateRequest, model Model, emit func(Event) error) error {
 	if request.Conversation == nil {
 		request.Conversation = NewConversationState()
@@ -50,10 +50,10 @@ func (c *Client) deepResearch(ctx context.Context, request GenerateRequest, mode
 	if err := c.stream(ctx, confirm, thoughts.turn, true); err != nil {
 		return err
 	}
-	return c.awaitTurn(ctx, request.Conversation, nil, model, model.thinkingLevel(request.ThinkingLevel), thoughts.progress, nil, emit)
+	return c.awaitTurn(ctx, request.Conversation, nil, model, model.thinkingLevel(request.ThinkingLevel), thoughts.progress, nil, newReportFailureTextGuard(emit).Emit)
 }
 
-// researchThoughts converts body text and research progress from Deep Research plan and confirmation turns into thought deltas.
+// researchThoughts converts body text and progress updates from Deep Research plan/confirm turns into thought deltas.
 type researchThoughts struct {
 	emit    func(Event) error
 	written bool
@@ -61,7 +61,7 @@ type researchThoughts struct {
 	seen    map[string]struct{}
 }
 
-// turn forwards session and metadata events from plan and confirmation turns, converts body text to thoughts, and separates turns with a blank line.
+// turn forwards session and metadata events from plan/confirm turns and converts body text to thoughts separated by blank lines between turns.
 func (r *researchThoughts) turn(event Event) error {
 	switch event.Kind {
 	case EventText:
@@ -83,7 +83,7 @@ func (r *researchThoughts) turn(event Event) error {
 	return nil
 }
 
-// progress emits newly appearing steps and source titles from the research card candidate[12]["58"] as thoughts.
+// progress emits newly appeared steps and source titles from research card candidate[12]["58"] as thoughts.
 func (r *researchThoughts) progress(candidate []any) error {
 	if r.seen == nil {
 		r.seen = make(map[string]struct{})
@@ -110,27 +110,40 @@ func (r *researchThoughts) progress(candidate []any) error {
 	return nil
 }
 
-// awaitTurn polls the conversation turn via hNvQHb and decodes the completed reply through the stream decoder: if the caller still holds an account request slot, the slot is yielded while polling and re-acquired before returning via the yield controller's restore hook (staying yielded if already yielded by first-event waiting); returns a retryable error after turnMissingPolls consecutive polls without the turn; decoder may be non-nil if partial text was already emitted, or nil to emit from the start; progress receives in-flight candidates, and researchConfirm receives the plan card confirm button label when non-nil.
+// awaitTurn polls the conversation's turn via hNvQHb and decodes it through the stream decoder: yields the account request slot during polling when still held by the caller (reacquiring and invoking restore before returning) or keeps it yielded if already released while waiting for the first event; returns a retryable error after turnMissingPolls consecutive missing polls; decoder may be nil to emit from the start; progress receives in-progress candidates and researchConfirm receives the plan card confirmation button label if non-nil.
 func (c *Client) awaitTurn(ctx context.Context, state *ConversationState, decoder *FrameDecoder, model Model, level ThinkingLevel, progress func([]any) error, researchConfirm *string, emit func(Event) error) error {
 	trace := logging.FromContext(ctx)
 	trace.Background(model.ID)
 	alreadyReleased := false
+	hasCtrl := false
 	restore := func() {}
 	if ctrl, ok := ctx.Value(slotYieldContextKey{}).(SlotYieldController); ok && ctrl != nil {
 		restore, alreadyReleased = ctrl()
+		hasCtrl = true
 	}
 	if alreadyReleased {
 		defer restore()
 	} else {
 		c.releaseRequest()
 		defer func() {
+			if hasCtrl {
+				if ctx.Err() != nil {
+					return
+				}
+				c.busy.Add(1)
+				if err := c.requestSlot.Acquire(ctx, 1); err != nil {
+					c.busy.Add(-1)
+					return
+				}
+				restore()
+				return
+			}
 			c.busy.Add(1)
 			_ = c.requestSlot.Acquire(context.Background(), 1)
-			restore()
 		}()
 	}
 	session := state.Snapshot()
-	request, err := json.Marshal([]any{session.CID, 10, nil, 1, []any{0}, []any{4}, nil, 1})
+	request, err := json.Marshal([]any{session.CID, 10, nil, 1, []any{0}, []any{4, 12}, nil, 1})
 	if err != nil {
 		return err
 	}
@@ -153,7 +166,7 @@ func (c *Client) awaitTurn(ctx context.Context, state *ConversationState, decode
 			language: bootstrap.Language, extension: "[0]", mode: model.Mode, variant: model.Variant, level: level,
 		})
 		if err != nil && errors.Is(err, ErrTransport) && ctx.Err() == nil {
-			trace.Stage("background generation poll network error, will retry", "attempt", polls, "reason", err)
+			trace.Stage("background generation poll network error; retrying next interval", "attempt", polls, "reason", err)
 			continue
 		}
 		if err != nil {
@@ -162,7 +175,7 @@ func (c *Client) awaitTurn(ctx context.Context, state *ConversationState, decode
 		turns, _ := arrayAt(payload, 0)
 		if !slices.ContainsFunc(turns, func(turn any) bool { rid, _ := stringAt(turn, 0, 1); return rid == session.RID }) {
 			if missing++; missing >= turnMissingPolls {
-				return retryableProtocolError("Gemini Web conversation does not contain a reply for this request", nil)
+				return retryableProtocolError("Gemini Web conversation does not contain the turn for this request", nil)
 			}
 			continue
 		}
@@ -174,7 +187,7 @@ func (c *Client) awaitTurn(ctx context.Context, state *ConversationState, decode
 			candidate, _ := valueAt(turn, 3, 0, 0)
 			values, _ := candidate.([]any)
 			if phase, _ := intAt(candidate, 8, 0); Phase(phase) != PhaseComplete {
-				trace.Stage("background generation poll", "attempt", polls, "elapsed", time.Since(started).Truncate(time.Second))
+				trace.Stage("polling background generation", "attempt", polls, "elapsed", time.Since(started).Truncate(time.Second))
 				if progress != nil {
 					if err := progress(values); err != nil {
 						return err

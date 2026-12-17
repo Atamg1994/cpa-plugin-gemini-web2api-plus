@@ -22,16 +22,19 @@ type ClaudeRequest struct {
 	OutputFormat       *OutputFormat   `json:"output_format,omitempty"`
 	ConversationID     string          `json:"conversation_id,omitempty"`
 	PreviousResponseID string          `json:"previous_response_id,omitempty"`
-	// ContextManagement is the context editing policy executed locally by this service.
+	Metadata           struct {
+		UserID string `json:"user_id"`
+	} `json:"metadata,omitempty"`
+	// ContextManagement specifies context-editing policies executed locally by this service.
 	ContextManagement *ContextManagement `json:"context_management,omitempty"`
 }
 
-// ContextManagement holds context editing strategies for context_management.
+// ContextManagement holds the context_management editing policies.
 type ContextManagement struct {
 	Edits []ContextEdit `json:"edits"`
 }
 
-// ContextEdit represents a single context edit strategy, with fields used according to type.
+// ContextEdit represents a single context-editing rule whose applicable fields depend on Type.
 type ContextEdit struct {
 	Type                 string          `json:"type"`
 	Trigger              *EditAmount     `json:"trigger"`
@@ -43,7 +46,7 @@ type ContextEdit struct {
 	Instructions         string          `json:"instructions"`
 }
 
-// EditAmount specifies the type and value for trigger, keep, and clear_at_least thresholds.
+// EditAmount specifies the unit type and value for trigger, keep, and clear_at_least thresholds.
 type EditAmount struct {
 	Type  string `json:"type"`
 	Value int    `json:"value"`
@@ -55,7 +58,7 @@ type ThinkingConfig struct {
 	Display      string `json:"display,omitempty"`
 }
 
-// OutputConfig holds Claude effort and structured output configuration.
+// OutputConfig configures Claude output effort and structured output format.
 type OutputConfig struct {
 	Effort string        `json:"effort,omitempty"`
 	Format *OutputFormat `json:"format,omitempty"`
@@ -84,7 +87,7 @@ type ContentBlock struct {
 	Content   json.RawMessage         `json:"content,omitempty"`
 	IsError   *bool                   `json:"is_error,omitempty"`
 	Citations []map[string]any        `json:"citations,omitempty"`
-	// EncryptedContent holds encrypted content for compaction blocks, written as null by this service.
+	// EncryptedContent holds the encrypted payload of a compaction block, set to null by this service.
 	EncryptedContent json.RawMessage `json:"encrypted_content,omitempty"`
 }
 
@@ -93,16 +96,16 @@ type Tool struct {
 	Name        *string         `json:"name,omitempty"`
 	Description *string         `json:"description,omitempty"`
 	InputSchema json.RawMessage `json:"input_schema,omitempty"`
-	// DisplayWidthPx, DisplayHeightPx, and EnableZoom configure screen dimensions and zoom for the computer tool.
+	// DisplayWidthPx, DisplayHeightPx, and EnableZoom configure screen dimensions and zoom support for the computer tool.
 	DisplayWidthPx  int  `json:"display_width_px,omitempty"`
 	DisplayHeightPx int  `json:"display_height_px,omitempty"`
 	EnableZoom      bool `json:"enable_zoom,omitempty"`
-	// MaxUses caps how many times a server tool can be invoked in a single request.
+	// MaxUses caps how many times a server tool may be invoked in a single request.
 	MaxUses int `json:"max_uses,omitempty"`
-	// AllowedDomains and BlockedDomains filter domains for web_search and web_fetch tools.
+	// AllowedDomains and BlockedDomains filter domains for the web_search and web_fetch tools.
 	AllowedDomains []string `json:"allowed_domains,omitempty"`
 	BlockedDomains []string `json:"blocked_domains,omitempty"`
-	// UserLocation sets the user location used by the web_search tool.
+	// UserLocation specifies the approximate user location for the web_search tool.
 	UserLocation json.RawMessage `json:"user_location,omitempty"`
 }
 
@@ -125,10 +128,10 @@ type ClaudeResponse struct {
 	StopReason   string         `json:"stop_reason"`
 	StopSequence *string        `json:"stop_sequence"`
 	Usage        *Usage         `json:"usage,omitempty"`
-	// ContextManagement holds edits applied when the request includes context_management.
+	// ContextManagement reports the edits applied when context_management was present on the request.
 	ContextManagement map[string]any `json:"context_management,omitempty"`
 	ConversationID    string         `json:"conversation_id,omitempty"`
-	// ProviderModel is the actual upstream model ID that answered.
+	// ProviderModel is the actual upstream model ID that served the response.
 	ProviderModel string `json:"provider_model,omitempty"`
 }
 
@@ -138,7 +141,7 @@ type Usage struct {
 	CacheReadInputTokens     *int           `json:"cache_read_input_tokens,omitempty"`
 	OutputTokens             int            `json:"output_tokens"`
 	ServerToolUse            *ServerToolUse `json:"server_tool_use,omitempty"`
-	// Iterations tracks per-sample usage for compaction and response when the request includes compact_20260112.
+	// Iterations records per-sampling token usage for compaction and response turns when compact_20260112 is used.
 	Iterations []map[string]any `json:"iterations,omitempty"`
 }
 

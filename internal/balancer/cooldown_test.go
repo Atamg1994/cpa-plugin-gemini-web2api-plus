@@ -8,7 +8,7 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
 )
 
-// TestCooldownRules verifies cooldown rules: concurrent failures during cooldown do not increment the counter, shorter cooldowns do not overwrite longer ones, deadlines compare against wall clock time, and consecutive 1060 errors cool down for ACCOUNT_COOLDOWN, 5, 15, 30, and 60 minutes before resetting on success.
+// TestCooldownRules verifies cooldown rules: concurrent failures during cooldown do not increment counts, shorter cooldowns do not overwrite longer ones, deadlines use wall-clock time, and consecutive 1060 errors step through ACCOUNT_COOLDOWN, 5, 15, 30, 60 minutes and reset on success.
 func TestCooldownRules(t *testing.T) {
 	rateLimited := &gemini.ProtocolError{HTTPStatus: 429, Code: 1095}
 	restricted := &gemini.ProtocolError{HTTPStatus: 403, Code: 1060}
@@ -25,10 +25,10 @@ func TestCooldownRules(t *testing.T) {
 		pool.ReportFailure("concurrent", "m", rateLimited)
 	}
 	if got := remaining("concurrent"); got != time.Minute || pool.entry("concurrent").ConsecutiveFails != 1 {
-		t.Fatalf("concurrent failures during cooldown incremented counter: cooldown %v, consecutive %d", got, pool.entry("concurrent").ConsecutiveFails)
+		t.Fatalf("concurrent failures during cooldown counted unexpectedly: cooldown %v, consecutive %d", got, pool.entry("concurrent").ConsecutiveFails)
 	}
 	if until := pool.entry("concurrent").Cooldown.until; strings.Contains(until.String(), "m=") {
-		t.Fatalf("cooldown deadline retains monotonic clock reading: %v", until)
+		t.Fatalf("cooldown deadline contains monotonic clock reading: %v", until)
 	}
 
 	pool.ReportFailure("longer", "m", restricted)
@@ -41,12 +41,87 @@ func TestCooldownRules(t *testing.T) {
 		pool.entry("ladder").Cooldown.until = time.Now().Add(-time.Second)
 		pool.ReportFailure("ladder", "m", restricted)
 		if got := remaining("ladder"); got != want {
-			t.Fatalf("consecutive 1060 #%d cooled down for %v, want %v", pool.entry("ladder").ConsecutiveFails, got, want)
+			t.Fatalf("consecutive 1060 #%d cooldown = %v, want %v", pool.entry("ladder").ConsecutiveFails, got, want)
 		}
 	}
 	pool.ReportSuccess("ladder", "m")
 	pool.ReportFailure("ladder", "m", restricted)
 	if got := remaining("ladder"); got != 2*time.Minute {
-		t.Fatalf("post-success 1060 cooled down for %v, want reset to 2m0s", got)
+		t.Fatalf("1060 cooldown after success = %v, want reset to 2m0s", got)
+	}
+}
+
+func TestModelMismatchCooldownUsesNoticeReset(t *testing.T) {
+	pool := NewAccountPool(2*time.Minute, time.Minute)
+	pool.Register("acct", AccountInfo{}, false)
+	pool.MarkReady("acct")
+
+	resetAt := time.Now().Add(2 * time.Hour).Round(time.Second)
+	err := &gemini.ProtocolError{
+		HTTPStatus: 429,
+		Code:       429,
+		Retryable:  true,
+		Cause:      &gemini.ModelMismatchError{ResetAt: resetAt},
+	}
+	pool.ReportFailure("acct", "target-model", err)
+
+	mc := pool.entry("acct").ModelCooldowns["target-model"]
+	if mc.reason != "model_mismatch" {
+		t.Fatalf("cooldown reason = %q, want model_mismatch", mc.reason)
+	}
+	if !mc.until.Equal(resetAt) {
+		t.Fatalf("model cooldown until = %v, want %v", mc.until, resetAt)
+	}
+	if !pool.entry("acct").Cooldown.until.IsZero() {
+		t.Fatalf("expected account-level cooldown to remain zero, got %v", pool.entry("acct").Cooldown.until)
+	}
+}
+
+func TestReportSuccessAtKeepsNewerCooldownsAndFailureCount(t *testing.T) {
+	p := NewAccountPool(time.Minute, time.Hour)
+	p.Register("a", AccountInfo{}, false)
+	p.MarkReady("a")
+	p.ReportFailure("a", "", &gemini.ProtocolError{HTTPStatus: 403, Code: 1060})
+	entry := p.entry("a")
+	old := entry.Cooldown
+	p.ReportFailure("a", "m", &gemini.ProtocolError{HTTPStatus: 429, Cause: &gemini.ModelMismatchError{ResetAt: time.Now().Add(time.Hour)}})
+	fresh := entry.ModelCooldowns["m"]
+	if old.gen == 0 || fresh.gen <= old.gen || fresh.setAt.IsZero() {
+		t.Fatalf("non-monotonic cooldown stamps: %+v then %+v", old, fresh)
+	}
+	started := fresh.setAt.Add(-time.Nanosecond)
+	// Keep a deterministic strict order even if two time.Now reads have equal resolution.
+	entry.Cooldown.setAt = started
+	fails := entry.ConsecutiveFails
+	p.ReportSuccessAt("a", "m", started)
+	if !entry.Cooldown.until.IsZero() || entry.ModelCooldowns["m"] != fresh || entry.ConsecutiveFails != fails {
+		t.Fatalf("stale completion cleared newer model cooldown or reset failures: %+v", entry)
+	}
+	p.ReportSuccessAt("a", "m", fresh.setAt)
+	if len(entry.ModelCooldowns) != 0 || entry.ConsecutiveFails != 0 {
+		t.Fatalf("same-generation success did not clear the old model cooldown: %+v", entry)
+	}
+}
+
+func TestRestoredAndExitCooldownsReceiveNewGenerations(t *testing.T) {
+	p := NewAccountPool(time.Minute, time.Hour)
+	p.Register("a", AccountInfo{Proxy: "fixture"}, false)
+	p.Register("b", AccountInfo{}, false)
+	p.MarkReady("a")
+	p.RestoreCooldowns([]Cooldown{
+		{Account: "a", Model: "m", Until: time.Now().Add(time.Hour)},
+		{Account: "b", Until: time.Now().Add(time.Hour)},
+	})
+	p.MarkReady("b")
+	first, second := p.entry("a").ModelCooldowns["m"], p.entry("b").Cooldown
+	p.CoolExit("fixture", time.Now().Add(time.Hour))
+	exit := p.entry("a").Cooldown
+	if first.gen == 0 || first.setAt.IsZero() || second.gen <= first.gen || second.setAt.IsZero() ||
+		exit.gen <= second.gen || exit.setAt.IsZero() {
+		t.Fatalf("restore or exit cooldown skipped its generation: %+v / %+v / %+v", first, second, exit)
+	}
+	p.ReportSuccessAt("a", "m", exit.setAt.Add(-time.Nanosecond))
+	if p.entry("a").Cooldown != exit {
+		t.Fatal("stale success cleared the newer exit cooldown")
 	}
 }

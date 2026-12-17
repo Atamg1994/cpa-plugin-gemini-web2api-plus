@@ -8,40 +8,44 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/logging"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/requestdb"
 	"golang.org/x/sync/semaphore"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
-// conversationRegistry stores immutable response snapshots and linear session locks; when the request store is configured, sessions are persisted to the sessions table and restored on restart
+// conversationRegistry stores immutable response snapshots and linear session locks; when the ledger DB is configured, sessions are persisted to the sessions table and restored on restart
 type conversationRegistry struct {
 	states map[string]conversationEntry
 	locks  map[string]*conversationLock
 	ttl    time.Duration
 	lastGC time.Time
 	store  *requestdb.Store
-	// temporary tracks regular-chat CIDs sent for accounts without history persistence; deleted from web history once no longer continued
+	// temporary holds regular chats sent by accounts that do not save to web history, keyed by CID, to be deleted from web history once no longer continued
 	temporary map[string]temporaryChat
-	// active tracks reference counts of in-flight CIDs so periodic cleanup skips active conversations
+	// active tracks reference counts of in-flight CIDs so periodic cleanup skips active sessions
 	active  map[string]int
 	pruning atomic.Bool
 	mu      sync.Mutex
 }
 
-// temporaryChat records the owning account, model info, and last completion time of a web conversation pending deletion
+// temporaryChat records the owning account, model info, and last completion time of a web chat pending deletion
 type temporaryChat struct {
 	accountID string
 	mode      int
 	variant   string
 	level     gemini.ThinkingLevel
 	touched   time.Time
+	retries   int
 }
 
 type conversationEntry struct {
 	snapshot      gemini.ConversationSnapshot
 	accountID     string
 	contextTokens int
+	hasTools      bool // effective tools associated with the history key; only used to restrict tool-less v3 continuations
 	expiresAt     time.Time
+	pendingTip    *tipClaim // only for CID entries; nil means the web chat tip is confirmed
 }
 
 type conversationLock struct {
@@ -57,15 +61,15 @@ var conversations = conversationRegistry{
 	active:    make(map[string]int),
 }
 
-// continueSession is the web conversation continuation toggle from settings; when disabled, each request starts a new web conversation
+// continueSession reflects the "Continue web session" setting; when disabled, every request starts a new web chat
 var continueSession atomic.Bool
 
-// SetContinueSession sets the web conversation continuation toggle
+// SetContinueSession sets the "Continue web session" toggle
 func SetContinueSession(enabled bool) {
 	continueSession.Store(enabled)
 }
 
-// ConfigureSessionTTL sets the TTL for explicit conversation states
+// ConfigureSessionTTL sets the TTL for explicit session states
 func ConfigureSessionTTL(ttl time.Duration) {
 	conversations.mu.Lock()
 	defer conversations.mu.Unlock()
@@ -73,43 +77,104 @@ func ConfigureSessionTTL(ttl time.Duration) {
 }
 
 func (r *conversationRegistry) get(key string) (*gemini.ConversationState, string, int, bool) {
-	if key == "" {
+	entry, ok := r.lookup(key, false)
+	if !ok {
 		return nil, "", 0, false
+	}
+	return gemini.NewConversationStateFrom(entry.snapshot), entry.accountID, entry.contextTokens, true
+}
+
+// Validating tool history and renewing TTL happen under the same lock; rejected compaction requests must not refresh the session.
+func (r *conversationRegistry) lookup(key string, rejectToolHistory bool) (conversationEntry, bool) {
+	if key == "" {
+		return conversationEntry{}, false
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	entry, ok := r.states[key]
-	if !ok || time.Now().After(entry.expiresAt) {
+	now := time.Now()
+	if !ok || now.After(entry.expiresAt) {
 		delete(r.states, key)
-		return nil, "", 0, false
+		return conversationEntry{}, false
 	}
-	entry.expiresAt = time.Now().Add(r.ttl)
+	if rejectToolHistory && entry.hasTools {
+		return conversationEntry{}, false
+	}
+	entry.expiresAt = now.Add(r.ttl)
 	r.states[key] = entry
-	return gemini.NewConversationStateFrom(entry.snapshot), entry.accountID, entry.contextTokens, true
+	return entry, true
 }
 
-// isLatest reports whether snapshot is the latest turn reply in its web conversation
-func (r *conversationRegistry) isLatest(snapshot gemini.ConversationSnapshot) bool {
+// tipClaim is also the sole proof of send ordering; with overlapping requests, a single success cannot prove final web ordering.
+type tipClaim struct{ solo bool }
+
+var uncertainTip = &tipClaim{}
+
+// beginContinuation continues linearly only from a confirmed web chat tip. After sending, upstream may have advanced even if the client cancels; only the next successfully registered reply can re-confirm the tip.
+func (r *conversationRegistry) beginContinuation(parent gemini.ConversationSnapshot) (branch bool, claim *tipClaim, err error) {
+	if parent.CID == "" {
+		return false, nil, nil
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	latest, ok := r.states[snapshot.CID]
-	return !ok || latest.snapshot.RCID == snapshot.RCID
+	tip, known := r.states[parent.CID]
+	solo := r.active[parent.CID] <= 1
+	linear := known && tip.pendingTip == nil && time.Now().Before(tip.expiresAt) && solo &&
+		tip.snapshot.RID == parent.RID && tip.snapshot.RCID == parent.RCID
+	if !linear && (parent.RID == "" || parent.RCID == "") {
+		return false, nil, &gemini.ProtocolError{HTTPStatus: 409, Message: "Unable to confirm the previous reply; send the full conversation to rebuild the session", Cause: gemini.ErrConversationLost}
+	}
+	claim = &tipClaim{solo: solo}
+	if known {
+		tip.pendingTip = claim
+		r.states[parent.CID] = tip
+	}
+	return !linear, claim, nil
+}
+
+// rememberWinner registers the accepted reply after a successful request. Explicit linear session aliases advance every turn while history keys and previous response IDs keep pointing to their original snapshots.
+func (r *conversationRegistry) rememberWinner(pool *balancer.AccountPool, result generationResult, accountID, alias string) {
+	if result.ConversationID == "" { // continuation disabled, guest, or upstream omitted conversation ID
+		return
+	}
+	keys := []string{result.ResponseID, result.ConversationID}
+	if alias != "" {
+		keys = append(keys, alias)
+	}
+	usage := result.Accumulator.Usage
+	r.putClaim(gemini.NewConversationStateFrom(result.Accumulator.Session), accountID, usage.PromptTokens+usage.CompletionTokens+1, result.claim, keys...)
+	for _, key := range keys {
+		pool.BindSession(key, accountID)
+	}
 }
 
 func (r *conversationRegistry) put(state *gemini.ConversationState, accountID string, contextTokens int, keys ...string) {
+	r.putClaim(state, accountID, contextTokens, nil, keys...)
+}
+
+func (r *conversationRegistry) putClaim(state *gemini.ConversationState, accountID string, contextTokens int, claim *tipClaim, keys ...string) {
 	if state == nil {
 		return
 	}
+	r.putEntry(conversationEntry{snapshot: state.Snapshot(), accountID: accountID, contextTokens: contextTokens}, claim, keys...)
+}
+
+func (r *conversationRegistry) putEntry(entry conversationEntry, claim *tipClaim, keys ...string) {
 	r.mu.Lock()
 	now := time.Now()
 	r.cleanupLocked(now)
-	entry := conversationEntry{
-		snapshot: state.Snapshot(), accountID: accountID, contextTokens: contextTokens, expiresAt: now.Add(r.ttl),
-	}
+	entry.expiresAt = now.Add(r.ttl)
 	for _, key := range keys {
 		if key != "" {
-			r.states[key] = entry
+			v := entry
+			if key == entry.snapshot.CID {
+				current := r.states[key].pendingTip
+				if claim != current || claim != nil && !claim.solo {
+					v.pendingTip = uncertainTip
+				}
+			}
+			r.states[key] = v
 		}
 	}
 	store := r.store
@@ -125,19 +190,19 @@ func (r *conversationRegistry) put(state *gemini.ConversationState, accountID st
 		if key != "" {
 			sessions = append(sessions, requestdb.StoredSession{
 				Key: key, CID: entry.snapshot.CID, RID: entry.snapshot.RID, RCID: entry.snapshot.RCID, Token: entry.snapshot.Token,
-				ModelMode: entry.snapshot.ModelMode, Turns: entry.snapshot.Turns, Account: accountID, ContextTokens: contextTokens, ExpiresAt: entry.expiresAt,
+				ModelMode: entry.snapshot.ModelMode, Turns: entry.snapshot.Turns, Account: entry.accountID, ContextTokens: entry.contextTokens, ExpiresAt: entry.expiresAt,
 			})
 		}
 	}
 	store.SaveSessions(sessions)
 }
 
-// markTemporary registers a conversation to be deleted from web history after generation completes
+// markTemporary registers a chat to be deleted from web history once generation finishes
 func (r *conversationRegistry) markTemporary(snapshot gemini.ConversationSnapshot, accountID string) {
 	r.markTemporaryChat(snapshot, accountID, "", 0)
 }
 
-// markTemporaryChat registers a conversation for web-history deletion, preserving existing non-zero model info when re-registered for the same CID
+// markTemporaryChat registers a chat to be deleted from web history once generation finishes, preserving non-zero model info on re-registration of the same CID
 func (r *conversationRegistry) markTemporaryChat(snapshot gemini.ConversationSnapshot, accountID string, variant string, level gemini.ThinkingLevel) {
 	if snapshot.CID == "" {
 		return
@@ -164,7 +229,7 @@ func (r *conversationRegistry) markTemporaryChat(snapshot gemini.ConversationSna
 	}
 }
 
-// isTemporary reports whether a conversation is registered as a temporary regular chat pending deletion
+// isTemporary reports whether the session is registered as a temporary regular chat pending deletion
 func (r *conversationRegistry) isTemporary(cid string) bool {
 	if cid == "" {
 		return false
@@ -175,7 +240,7 @@ func (r *conversationRegistry) isTemporary(cid string) bool {
 	return ok
 }
 
-// hold marks CID as currently in use by a generation request and returns a release function that decrements the reference count on exit
+// hold marks a CID as in use by an active generation request and returns a release function that decrements the reference count on exit
 func (r *conversationRegistry) hold(cid string) func() {
 	if cid == "" {
 		return func() {}
@@ -197,7 +262,7 @@ func (r *conversationRegistry) hold(cid string) func() {
 	}
 }
 
-// takeTemporary extracts conversations pending deletion that are no longer continued (finished >1m ago, no active requests, and no unexpired continuation entries), or all if all is true
+// takeTemporary removes and returns chats pending deletion that are no longer continued (finished over 1 minute ago, no active requests, and no unexpired continuation entries pointing to them); when all is true, returns all of them
 func (r *conversationRegistry) takeTemporary(now time.Time, all bool) map[string]temporaryChat {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -217,22 +282,31 @@ func (r *conversationRegistry) takeTemporary(now time.Time, all bool) map[string
 	return taken
 }
 
-// deleteChats deletes conversations from each owning account's web history via the sidebar deletion flow (GzXR5e, qWymEb, and Q4Gw3c for associated async tasks)
-func deleteChats(ctx context.Context, pool *balancer.AccountPool, chats map[string]temporaryChat) {
+// deleteChats deletes chats from their owning accounts' web history following the web sidebar flow (GzXR5e, qWymEb, and Q4Gw3c for associated async tasks), retrying up to three times on transient errors unless shutting down
+func deleteChats(ctx context.Context, pool *balancer.AccountPool, chats map[string]temporaryChat, retryOnFailure bool) {
 	for cid, chat := range chats {
 		client := pool.Client(chat.accountID)
 		if client == nil {
 			continue
 		}
 		if err := client.DeleteConversation(ctx, cid, chat.mode, chat.variant, chat.level); err != nil {
-			logging.Warn(chat.accountID, "Failed to delete web conversation", "conversation", cid, "error", err)
+			logging.Warn(chat.accountID, "Failed to delete web chat", "conversation", cid, "error", err)
+			if retryOnFailure && ctx.Err() == nil && chat.retries < 3 {
+				conversations.mu.Lock()
+				if _, exists := conversations.temporary[cid]; !exists {
+					chat.retries++
+					chat.touched = time.Now()
+					conversations.temporary[cid] = chat
+				}
+				conversations.mu.Unlock()
+			}
 			continue
 		}
-		logging.Info(chat.accountID, "Deleted web conversation", "conversation", cid)
+		logging.Info(chat.accountID, "Deleted web chat", "conversation", cid)
 	}
 }
 
-// CleanupTemporaryChats deletes uncontinued temporary conversations from web history every minute until ctx is done
+// CleanupTemporaryChats deletes uncontinued temporary chats from web history every minute until ctx is done
 func CleanupTemporaryChats(ctx context.Context, pool *balancer.AccountPool) {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
@@ -241,17 +315,17 @@ func CleanupTemporaryChats(ctx context.Context, pool *balancer.AccountPool) {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
-			deleteChats(ctx, pool, conversations.takeTemporary(now, false))
+			deleteChats(ctx, pool, conversations.takeTemporary(now, false), true)
 		}
 	}
 }
 
-// DeleteTemporaryChats deletes all temporary conversations from web history; called on service shutdown
+// DeleteTemporaryChats deletes all temporary chats from web history on service shutdown
 func DeleteTemporaryChats(ctx context.Context, pool *balancer.AccountPool) {
-	deleteChats(ctx, pool, conversations.takeTemporary(time.Now(), true))
+	deleteChats(ctx, pool, conversations.takeTemporary(time.Now(), true), false)
 }
 
-// configureCooldownStore persists account and model cooldowns to the store and restores any active cooldowns from the previous run
+// configureCooldownStore persists account and model cooldowns to the ledger DB and restores active cooldowns from the previous run
 func configureCooldownStore(pool *balancer.AccountPool, store *requestdb.Store) {
 	if store == nil {
 		return
@@ -279,7 +353,7 @@ func configureCooldownStore(pool *balancer.AccountPool, store *requestdb.Store) 
 	}
 }
 
-// configureSessionStore persists session registrations to the store and restores unexpired sessions from the previous run
+// configureSessionStore persists session registrations to the ledger DB and restores unexpired sessions from the previous run
 func configureSessionStore(pool *balancer.AccountPool, store *requestdb.Store) {
 	if store == nil {
 		return
@@ -302,6 +376,9 @@ func configureSessionStore(pool *balancer.AccountPool, store *requestdb.Store) {
 				CID: session.CID, RID: session.RID, RCID: session.RCID, Token: session.Token, ModelMode: session.ModelMode, Turns: session.Turns,
 			},
 			accountID: session.Account, contextTokens: session.ContextTokens, expiresAt: session.ExpiresAt,
+			// The ledger does not store tool info. After restart, tool-less requests must match v2/v4 rather than continuing via v3 alone.
+			hasTools:   isHistoryKey(session.Key),
+			pendingTip: uncertainTip, // For CID entries, disk state cannot prove upstream has no cancelled turns.
 		}
 	}
 	conversations.mu.Unlock()
@@ -311,7 +388,7 @@ func configureSessionStore(pool *balancer.AccountPool, store *requestdb.Store) {
 	}
 }
 
-// DetachStorage detaches session registry and shared store references before closing store, preventing in-process runtime rebuilds from writing to a closed store
+// DetachStorage clears references from the session registry and global store before closing store, preventing in-process runtime rebuilds from writing to a closed store
 func DetachStorage(store *requestdb.Store) {
 	if store == nil {
 		return
@@ -324,7 +401,7 @@ func DetachStorage(store *requestdb.Store) {
 	conversations.mu.Unlock()
 }
 
-// bindRestoredSessions binds restored sessions back to their owning account once its client is created, stopping once the session expires
+// bindRestoredSessions binds restored sessions back to their owning accounts once those accounts' clients are created, stopping when sessions expire
 func bindRestoredSessions(pool *balancer.AccountPool, sessions []requestdb.StoredSession) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -347,7 +424,7 @@ func bindRestoredSessions(pool *balancer.AccountPool, sessions []requestdb.Store
 	}
 }
 
-// acquire acquires exclusive access to a linear conversation for the lifetime of a request
+// acquire obtains exclusive ownership of a linear session for the duration of a request
 func (r *conversationRegistry) acquire(ctx context.Context, key string) (func(), error) {
 	if key == "" {
 		return func() {}, nil
@@ -406,20 +483,43 @@ func (r *conversationRegistry) cleanupLocked(now time.Time) {
 	}
 }
 
-// continuationInputError returns an error if the request carries extended continuation inputs while web conversation continuation is disabled; fields are name/value pairs, returning nil if enabled or all values are empty
+// continuationInputError returns an error for extended continuation inputs supplied while "Continue web session" is disabled; fields alternates input names and values, returning nil if enabled or all inputs are empty
 func continuationInputError(fields ...string) error {
 	if continueSession.Load() {
 		return nil
 	}
 	for index := 0; index+1 < len(fields); index += 2 {
 		if fields[index+1] != "" {
-			return fmt.Errorf("%s requires web conversation continuation: enable \"Continue web conversation\" (GEMINI_CONTINUE_SESSION=true) in settings, or send the full conversation on each turn", fields[index])
+			return fmt.Errorf("%s requires web session continuation: enable \"Continue web session\" in settings (GEMINI_CONTINUE_SESSION=true), or send the full conversation on each turn", fields[index])
 		}
 	}
 	return nil
 }
 
-// conversationKey returns the web conversation key requested for continuation, or empty when web conversation continuation is disabled
+// Uses an internal namespace so mutable aliases of the same name do not overwrite immutable response snapshots.
+const sessionAliasPrefix = "\x1falias:"
+
+// resolveAlias returns the key to read for this turn and the alias to update on success. Bare keys from older versions serve only as migration starting points; real CIDs always read and write under their raw key.
+func (r *conversationRegistry) resolveAlias(key string) (lookup, alias string) {
+	raw, isAlias := strings.CutPrefix(key, sessionAliasPrefix)
+	if !isAlias {
+		return key, ""
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := time.Now()
+	if old, ok := r.states[raw]; ok && now.Before(old.expiresAt) && !strings.HasPrefix(raw, sessionAliasPrefix) {
+		if old.snapshot.CID == raw {
+			return raw, ""
+		}
+		if current, ok := r.states[key]; !ok || !now.Before(current.expiresAt) {
+			return raw, key
+		}
+	}
+	return key, key
+}
+
+// conversationKey returns the web chat continuation key for the request, or empty when web session continuation is disabled
 func conversationKey(previousResponseID string, conversationID string, headerValue string) string {
 	if !continueSession.Load() {
 		return ""
@@ -428,7 +528,10 @@ func conversationKey(previousResponseID string, conversationID string, headerVal
 		return previousResponseID
 	}
 	if conversationID != "" {
-		return conversationID
+		return sessionAliasPrefix + conversationID
 	}
-	return headerValue
+	if headerValue != "" {
+		return sessionAliasPrefix + headerValue
+	}
+	return ""
 }

@@ -16,21 +16,26 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/pricing"
 )
 
-// stackLimit is the maximum number of dimension values shown individually in stacked trends; remaining values are merged into Other.
+// stackLimit is the number of top dimension values shown individually in stacked trends; the rest merge into Other.
 const stackLimit = 8
 
-// recentWindow is the time window used for current throughput stats.
+// recentWindow is the time window for current throughput calculation.
 const recentWindow = 5 * time.Minute
 
-// entry represents a single raw request record or a keyed rollup aggregate.
+// entry represents a single raw record or a pre-aggregated rollup row for the same key.
 type entry struct {
 	time            int64
 	model           string
 	account         string
 	protocol        string
+	apiKey          string
 	state           string
 	status          int
 	requests        int64
+	newRequests     int64
+	deltaRequests   int64
+	branchRequests  int64
+	rebuildRequests int64
 	inputTokens     int64
 	reasoningTokens int64
 	replyTokens     int64
@@ -44,31 +49,50 @@ type entry struct {
 	lastTime        int64
 }
 
-// rowEntry converts a completed request into an aggregation entry.
+func setEntryContinuation(value *entry, mode string) {
+	value.newRequests, value.deltaRequests, value.branchRequests, value.rebuildRequests = 0, 0, 0, 0
+	switch mode {
+	case "new":
+		value.newRequests = 1
+	case "delta":
+		value.deltaRequests = 1
+	case "branch":
+		value.branchRequests = 1
+	case "rebuild":
+		value.rebuildRequests = 1
+	}
+}
+
+// rowEntry converts a finished RequestInfo into a rollup entry.
 func rowEntry(info *logging.RequestInfo) *entry {
 	at, usage := finishedAt(info).UnixMilli(), usageOf(info)
 	value := &entry{
-		time: at, model: info.Model, account: info.Account, protocol: info.Protocol, state: info.State, status: info.Status,
+		time: at, model: info.Model, account: info.Account, protocol: info.Protocol, apiKey: info.APIKey, state: info.State, status: info.Status,
 		requests: 1, inputTokens: int64(usage.InputTokens), reasoningTokens: int64(usage.ReasoningTokens),
 		replyTokens: int64(usage.ReplyTokens), totalTokens: int64(usage.TotalTokens), durationMS: info.DurationMS,
 		queueMS: info.QueueMS, duration: single(info.DurationMS), lastTime: at,
 	}
+	setEntryContinuation(value, info.ContinuationMode)
 	if first := info.FirstEventMS; first > 0 {
 		value.firstEventMS, value.firstEvents, value.firstEvent = first, 1, single(first)
 	}
 	return value
 }
 
-// clone returns a copy whose latency distributions do not share slices with the scan buffer.
+// clone returns a copy that does not share histogram slices with scan buffers.
 func (value *entry) clone() *entry {
 	copied := *value
 	copied.duration, copied.firstEvent = slices.Clone(value.duration), slices.Clone(value.firstEvent)
 	return &copied
 }
 
-// combine merges another entry with the same rollup key into this entry.
+// combine merges another entry with the same rollup key into value.
 func (value *entry) combine(other *entry) {
 	value.requests += other.requests
+	value.newRequests += other.newRequests
+	value.deltaRequests += other.deltaRequests
+	value.branchRequests += other.branchRequests
+	value.rebuildRequests += other.rebuildRequests
 	value.inputTokens += other.inputTokens
 	value.reasoningTokens += other.reasoningTokens
 	value.replyTokens += other.replyTokens
@@ -82,13 +106,15 @@ func (value *entry) combine(other *entry) {
 	value.lastTime = max(value.lastTime, other.lastTime)
 }
 
-// dimension returns the entry's value along the specified dimension.
+// dimension returns the entry's value for the named dimension.
 func (value *entry) dimension(name string) string {
 	switch name {
 	case "model":
 		return value.model
 	case "account":
 		return value.account
+	case "api_key":
+		return value.apiKey
 	case "protocol":
 		return value.protocol
 	case "state":
@@ -99,9 +125,13 @@ func (value *entry) dimension(name string) string {
 	return ""
 }
 
-// aggregate accumulates a set of entries; duration and first-event latencies include only successful requests (tool_calls counts as succeeded).
+// aggregate accumulates entries; duration and first-event stats count only succeeded requests (including tool_calls).
 type aggregate struct {
 	requests        int64
+	newRequests     int64
+	deltaRequests   int64
+	branchRequests  int64
+	rebuildRequests int64
 	succeeded       int64
 	failed          int64
 	canceled        int64
@@ -119,9 +149,13 @@ type aggregate struct {
 	lastTime        int64
 }
 
-// add accumulates a single entry.
+// add accumulates one entry.
 func (total *aggregate) add(value *entry) {
 	total.requests += value.requests
+	total.newRequests += value.newRequests
+	total.deltaRequests += value.deltaRequests
+	total.branchRequests += value.branchRequests
+	total.rebuildRequests += value.rebuildRequests
 	switch value.state {
 	case logging.StateFailed:
 		total.failed += value.requests
@@ -146,12 +180,14 @@ func (total *aggregate) add(value *entry) {
 	total.lastTime = max(total.lastTime, value.lastTime)
 }
 
-// stats builds the public UsageStats summary.
+// stats converts the aggregate into the public UsageStats struct.
 func (total *aggregate) stats() UsageStats {
 	stats := UsageStats{
 		Requests: total.requests, Succeeded: total.succeeded, Failed: total.failed, Canceled: total.canceled,
 		RateLimited: total.rateLimited, InputTokens: total.inputTokens, ReasoningTokens: total.reasoningTokens,
 		ReplyTokens: total.replyTokens, TotalTokens: total.totalTokens,
+		NewRequests: total.newRequests, DeltaRequests: total.deltaRequests,
+		BranchRequests: total.branchRequests, RebuildRequests: total.rebuildRequests,
 	}
 	if total.succeeded > 0 {
 		stats.Duration = latency(total.durationMS, total.succeeded, &total.duration)
@@ -169,13 +205,13 @@ func (total *aggregate) stats() UsageStats {
 	return stats
 }
 
-// latency computes mean and percentiles from sum, count, and distribution.
+// latency computes mean and quantile latencies from sum, count, and histogram.
 func latency(sum int64, count int64, distribution *dense) UsageLatency {
 	values := distribution.quantiles(0.5, 0.95, 0.99)
 	return UsageLatency{AvgMS: float64(sum) / float64(count), P50MS: values[0], P95MS: values[1], P99MS: values[2]}
 }
 
-// source identifies which table a scan segment reads from.
+// source identifies which table a segment reads from.
 type source int
 
 const (
@@ -184,7 +220,7 @@ const (
 	fromDays
 )
 
-// table returns the SQL table name and time column for a source.
+// table returns the SQL table name and time column for source.
 func (from source) table() (string, string) {
 	switch from {
 	case fromHours:
@@ -195,14 +231,14 @@ func (from source) table() (string, string) {
 	return "requests", "time"
 }
 
-// segment is a contiguous time range read from a single source.
+// segment is a contiguous time range read from a single source table.
 type segment struct {
 	from   int64
 	to     int64
 	source source
 }
 
-// localDay returns the server-local day start and end milliseconds containing at; on DST transitions skipping midnight, uses the time normalized by time.Date as the boundary.
+// localDay returns the start and end milliseconds of the server-local day containing at, aligning on normalized time.Date boundaries if DST skips midnight.
 func localDay(at int64) (int64, int64) {
 	year, month, day := time.UnixMilli(at).In(time.Local).Date()
 	midnight := func(offset int) int64 { return time.Date(year, month, day+offset, 0, 0, 0, 0, time.Local).UnixMilli() }
@@ -212,7 +248,7 @@ func localDay(at int64) (int64, int64) {
 	return midnight(0), midnight(1)
 }
 
-// bucketStarts returns aligned bucket start timestamps covering [from, to); daily buckets align to calendar days in location, while others align to the timezone offset at from.
+// bucketStarts returns aligned bucket start timestamps covering [from, to), aligned to calendar days in location for daily buckets or query start offset otherwise.
 func bucketStarts(from, to time.Time, size time.Duration, location *time.Location) []int64 {
 	var starts []int64
 	if size >= 24*time.Hour {
@@ -233,17 +269,17 @@ func bucketStarts(from, to time.Time, size time.Duration, location *time.Locatio
 	return starts
 }
 
-// bucketIndex returns the bucket index containing the timestamp.
+// bucketIndex returns the index of the bucket containing at.
 func bucketIndex(starts []int64, at int64) int {
 	return sort.Search(len(starts), func(index int) bool { return starts[index] > at }) - 1
 }
 
-// sameBucket reports whether [from, to) falls entirely within a single bucket, or always true when starts is nil.
+// sameBucket reports whether [from, to) falls entirely within a single bucket (always true when starts is nil).
 func sameBucket(starts []int64, from, to int64) bool {
 	return starts == nil || bucketIndex(starts, from) == bucketIndex(starts, to-1)
 }
 
-// appendSegment appends a segment, merging with the previous one if adjacent and from the same source.
+// appendSegment appends part, coalescing with the previous segment if contiguous and from the same source.
 func appendSegment(segments []segment, part segment) []segment {
 	if count := len(segments); count > 0 && segments[count-1].source == part.source && segments[count-1].to == part.from {
 		segments[count-1].to = part.to
@@ -252,7 +288,7 @@ func appendSegment(segments []segment, part segment) []segment {
 	return append(segments, part)
 }
 
-// plan splits [from, to) into contiguous segments: full server-local days falling within a single bucket use daily rollups, and the rest are split via planHours.
+// plan splits [from, to) into contiguous segments: full server-local days within range and a single bucket read from days, with the remainder delegated to planHours.
 func plan(from, to int64, starts []int64) []segment {
 	var segments []segment
 	for start, end := localDay(from); start < to; start, end = localDay(end) {
@@ -267,7 +303,7 @@ func plan(from, to int64, starts []int64) []segment {
 	return segments
 }
 
-// planHours splits [from, to) into contiguous segments: full hours falling within a single bucket use hourly rollups, and the rest read raw request records.
+// planHours splits [from, to) into contiguous segments: full hours within range and a single bucket read from hours, and the remainder from raw requests.
 func planHours(from, to int64, starts []int64) []segment {
 	var segments []segment
 	for hour := floorDiv(from, hourMS) * hourMS; hour < to; hour += hourMS {
@@ -280,7 +316,7 @@ func planHours(from, to int64, starts []int64) []segment {
 	return segments
 }
 
-// filterSQL builds SQL WHERE conditions and args for dimension filters; dimension names match columns on all three tables.
+// filterSQL builds the SQL condition and args for dimension filters; dimension names match columns across all three tables.
 func filterSQL(filters UsageFilters) (string, []any) {
 	var clause strings.Builder
 	var args []any
@@ -304,7 +340,8 @@ func (store *Store) scan(ctx context.Context, part segment, filters UsageFilters
 	table, column := part.source.table()
 	value := &entry{}
 	if part.source != fromRequests {
-		rows, err := store.reads.QueryContext(ctx, `SELECT start, model, account, protocol, state, status, requests,
+		rows, err := store.reads.QueryContext(ctx, `SELECT start, model, account, protocol, api_key, state, status, requests,
+ new_requests, delta_requests, branch_requests, rebuild_requests,
  input_tokens, reasoning_tokens, reply_tokens, total_tokens, duration_ms, first_event_ms, first_events, queue_ms,
  duration_hist, first_event_hist, last_time FROM `+table+` WHERE `+column+` >= ? AND `+column+` < ?`+clause, args...)
 		if err != nil {
@@ -312,8 +349,9 @@ func (store *Store) scan(ctx context.Context, part segment, filters UsageFilters
 		}
 		var durations, firstEvents []byte
 		for rows.Next() {
-			if err := rows.Scan(&value.time, &value.model, &value.account, &value.protocol, &value.state,
-				&value.status, &value.requests, &value.inputTokens, &value.reasoningTokens, &value.replyTokens, &value.totalTokens,
+			if err := rows.Scan(&value.time, &value.model, &value.account, &value.protocol, &value.apiKey, &value.state,
+				&value.status, &value.requests, &value.newRequests, &value.deltaRequests, &value.branchRequests, &value.rebuildRequests,
+				&value.inputTokens, &value.reasoningTokens, &value.replyTokens, &value.totalTokens,
 				&value.durationMS, &value.firstEventMS, &value.firstEvents, &value.queueMS, &durations, &firstEvents,
 				&value.lastTime); err != nil {
 				return errors.Join(err, rows.Close())
@@ -328,20 +366,22 @@ func (store *Store) scan(ctx context.Context, part segment, filters UsageFilters
 		}
 		return errors.Join(rows.Err(), rows.Close())
 	}
-	rows, err := store.reads.QueryContext(ctx, `SELECT time, model, account, protocol, state, status,
- duration_ms, first_event_ms, queue_ms, input_tokens, reasoning_tokens, reply_tokens, total_tokens
+	rows, err := store.reads.QueryContext(ctx, `SELECT time, model, account, protocol, api_key, state, status,
+ duration_ms, first_event_ms, queue_ms, input_tokens, reasoning_tokens, reply_tokens, total_tokens, continuation_mode
  FROM requests WHERE time >= ? AND time < ?`+clause, args...)
 	if err != nil {
 		return err
 	}
 	var duration, firstEvent [1]bucketCount
+	var contMode string
 	value.requests = 1
 	for rows.Next() {
-		if err := rows.Scan(&value.time, &value.model, &value.account, &value.protocol, &value.state, &value.status,
+		if err := rows.Scan(&value.time, &value.model, &value.account, &value.protocol, &value.apiKey, &value.state, &value.status,
 			&value.durationMS, &value.firstEventMS, &value.queueMS, &value.inputTokens, &value.reasoningTokens, &value.replyTokens,
-			&value.totalTokens); err != nil {
+			&value.totalTokens, &contMode); err != nil {
 			return errors.Join(err, rows.Close())
 		}
+		setEntryContinuation(value, contMode)
 		value.lastTime = value.time
 		duration[0] = bucketCount{bucket: histogramBucket(value.durationMS), count: 1}
 		value.duration, value.firstEvent, value.firstEvents = duration[:], nil, 0
@@ -356,19 +396,19 @@ func (store *Store) scan(ctx context.Context, part segment, filters UsageFilters
 	return errors.Join(rows.Err(), rows.Close())
 }
 
-// spend holds estimated USD cost at Gemini API unit prices and the count of priced requests.
+// spend holds estimated Gemini API USD cost and priced request count.
 type spend struct {
 	cost   float64
 	priced int64
 }
 
-// costs holds total and per-bucket cost over a time span.
+// costs holds total cost and per-bucket costs for a time span.
 type costs struct {
 	total   spend
 	buckets []spend
 }
 
-// scanCost accumulates estimated unit-price cost across raw records in [from, to) matching filters, and into buckets when starts is non-nil.
+// scanCost sums per-request estimated Gemini API cost over [from, to) matching filters, also accumulating per-bucket when starts is non-nil.
 func (store *Store) scanCost(ctx context.Context, from, to int64, starts []int64, filters UsageFilters) (costs, error) {
 	clause, filterArgs := filterSQL(filters)
 	rows, err := store.reads.QueryContext(ctx, `SELECT time, model, provider_model, input_tokens, reasoning_tokens, reply_tokens, status
@@ -404,10 +444,10 @@ func (store *Store) scanCost(ctx context.Context, from, to int64, starts []int64
 	return result, errors.Join(rows.Err(), rows.Close())
 }
 
-// usageDimensions lists dimensions included in report breakdowns, adding HTTP status code to the filter dimensions.
+// usageDimensions includes all filter dimensions plus HTTP status code for report breakdowns.
 var usageDimensions = append(slices.Clone(UsageDimensions), "status")
 
-// Usage returns totals, previous period, equivalent cost, bucketed trends, stacked series, breakdowns, and filter options over the time range.
+// Usage returns usage totals, previous period, equivalent cost, bucket trends, stacked series, breakdowns, and filter options for the query range.
 func (store *Store) Usage(ctx context.Context, query UsageQuery) (UsageReport, error) {
 	store.flush()
 	location := query.Location
@@ -508,6 +548,11 @@ func (store *Store) Usage(ctx context.Context, query UsageQuery) (UsageReport, e
 		at := time.UnixMilli(latest.Int64).UTC()
 		report.LatestAt = &at
 	}
+	if labels, err := store.apiKeyLabels(ctx); err != nil {
+		return UsageReport{}, err
+	} else if len(labels) > 0 {
+		report.APIKeyLabels = labels
+	}
 	if clause, _ := filterSQL(query.Filters); clause != "" {
 		options, err := store.options(ctx, segments)
 		if err != nil {
@@ -523,7 +568,24 @@ func (store *Store) Usage(ctx context.Context, query UsageQuery) (UsageReport, e
 	return report, nil
 }
 
-// rankGroups sorts dimension groups by request count descending, then key ascending.
+// apiKeyLabels loads the mapping from irreversible API key IDs to display masks stored in the ledger.
+func (store *Store) apiKeyLabels(ctx context.Context) (map[string]string, error) {
+	rows, err := store.reads.QueryContext(ctx, `SELECT id, mask FROM api_keys`)
+	if err != nil {
+		return nil, err
+	}
+	labels := map[string]string{}
+	for rows.Next() {
+		var id, mask string
+		if err := rows.Scan(&id, &mask); err != nil {
+			return nil, errors.Join(err, rows.Close())
+		}
+		labels[id] = mask
+	}
+	return labels, errors.Join(rows.Err(), rows.Close())
+}
+
+// rankGroups sorts dimension groups by descending request count and ascending key.
 func rankGroups(values map[string]*aggregate) []UsageGroup {
 	groups := make([]UsageGroup, 0, len(values))
 	for key, total := range values {
@@ -535,7 +597,7 @@ func rankGroups(values map[string]*aggregate) []UsageGroup {
 	return groups
 }
 
-// stackSeries builds per-bucket series for the top values by request count and merges remaining values into Other.
+// stackSeries builds per-bucket series for the top values by request count, merging the rest into Other.
 func stackSeries(ranked []UsageGroup, values map[string][][2]int64, buckets int) []UsageSeries {
 	series := []UsageSeries{}
 	for index, group := range ranked {
@@ -553,7 +615,7 @@ func stackSeries(ranked []UsageGroup, values map[string][][2]int64, buckets int)
 	return series
 }
 
-// options returns all dimension values seen across segments so filtered queries still list unfiltered filter candidates.
+// options returns distinct dimension values across segments so filtered queries list unfiltered filter candidates.
 func (store *Store) options(ctx context.Context, segments []segment) (map[string][]string, error) {
 	seen := map[string]map[string]struct{}{}
 	for _, dimension := range UsageDimensions {
@@ -590,7 +652,7 @@ func (store *Store) options(ctx context.Context, segments []segment) (map[string
 	return options, nil
 }
 
-// optionValues returns a sorted ascending slice of dimension values, or an empty slice if none exist.
+// optionValues returns sorted ascending dimension values, or an empty slice if none.
 func optionValues[V any](values map[string]V) []string {
 	return append([]string{}, slices.Sorted(maps.Keys(values))...)
 }

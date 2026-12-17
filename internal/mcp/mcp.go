@@ -1,4 +1,4 @@
-// Package mcp exposes web search, image, music, video, and Deep Research tools over MCP Streamable HTTP at /mcp, translating tool calls into in-process requests to the public API.
+// Package mcp serves web search, image, music, video, and Deep Research tools over MCP Streamable HTTP at /mcp, dispatching tool calls in-process to the public API.
 package mcp
 
 import (
@@ -15,10 +15,10 @@ import (
 // protocolVersions lists supported MCP protocol versions, newest first.
 var protocolVersions = []string{"2025-06-18", "2025-03-26", "2024-11-05"}
 
-// bodyLimit is the maximum byte size of a single JSON-RPC request body.
+// bodyLimit is the maximum JSON-RPC request body size in bytes.
 const bodyLimit = 64 << 20
 
-// request is a JSON-RPC 2.0 request or notification.
+// request represents a JSON-RPC 2.0 request or notification.
 type request struct {
 	JSONRPC string          `json:"jsonrpc"`
 	ID      json.RawMessage `json:"id,omitempty"`
@@ -26,7 +26,7 @@ type request struct {
 	Params  json.RawMessage `json:"params,omitempty"`
 }
 
-// response is a JSON-RPC 2.0 response.
+// response represents a JSON-RPC 2.0 response.
 type response struct {
 	JSONRPC string          `json:"jsonrpc"`
 	ID      json.RawMessage `json:"id"`
@@ -34,20 +34,20 @@ type response struct {
 	Error   *rpcError       `json:"error,omitempty"`
 }
 
-// rpcError is a JSON-RPC error object.
+// rpcError represents a JSON-RPC error object.
 type rpcError struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
 }
 
-// server handles MCP requests, dispatching tool calls to the public API via api.
+// server handles MCP requests, invoking the service's public API via api.
 type server struct {
 	api     http.Handler
 	pool    *balancer.AccountPool
 	version string
 }
 
-// Handler returns the /mcp handler: POST accepts single or batch JSON-RPC messages and replies with application/json (or 202 when only notifications/responses are sent); GET and DELETE return 405 (no server-push streams or sessions).
+// Handler returns the /mcp handler: POST accepts single or batched JSON-RPC messages and replies with application/json (or text/event-stream for Deep Research calls carrying a progressToken), returning 202 for notification/response-only payloads and 405 for GET/DELETE (no standalone server push stream or session).
 func Handler(api http.Handler, pool *balancer.AccountPool, version string) gin.HandlerFunc {
 	s := &server{api: api, pool: pool, version: version}
 	return func(c *gin.Context) {
@@ -86,6 +86,9 @@ func Handler(api http.Handler, pool *balancer.AccountPool, version string) gin.H
 			c.JSON(http.StatusBadRequest, response{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: "invalid JSON-RPC message"}})
 			return
 		}
+		if s.streamResearch(c, &message) {
+			return
+		}
 		reply := s.dispatch(c, &message)
 		if reply == nil {
 			c.Status(http.StatusAccepted)
@@ -95,7 +98,7 @@ func Handler(api http.Handler, pool *balancer.AccountPool, version string) gin.H
 	}
 }
 
-// dispatch processes a single message, returning nil for notifications and client responses.
+// dispatch handles one message, returning nil for notifications and client-sent responses.
 func (s *server) dispatch(c *gin.Context, message *request) *response {
 	if len(message.ID) == 0 || message.Method == "" {
 		return nil

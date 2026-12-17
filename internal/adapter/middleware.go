@@ -16,7 +16,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-// DecompressMiddleware decompresses gzip and zstd request bodies per Content-Encoding on read, enforces the body size limit on decompressed bytes, and closes the decompressor on request completion
+// DecompressMiddleware decompresses gzip and zstd request bodies per Content-Encoding; decompression runs synchronously as the handler reads the body, body size limits apply to the decompressed bytes, and the decompressor closes when the request ends.
 func DecompressMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		encoding := strings.ToLower(strings.TrimSpace(c.GetHeader("Content-Encoding")))
@@ -43,7 +43,7 @@ func DecompressMiddleware() gin.HandlerFunc {
 			}
 			body = decoder.IOReadCloser()
 		default:
-			writeProtocolError(c, http.StatusUnsupportedMediaType, fmt.Sprintf("unsupported Content-Encoding %q; supported encodings are gzip and zstd", encoding))
+			writeProtocolError(c, http.StatusUnsupportedMediaType, fmt.Sprintf("unsupported request body compression %q; supported encodings are gzip and zstd", encoding))
 			c.Abort()
 			return
 		}
@@ -55,7 +55,7 @@ func DecompressMiddleware() gin.HandlerFunc {
 	}
 }
 
-// writeProtocolError writes an error formatted for the request's protocol
+// writeProtocolError writes an error response formatted for the request's protocol
 func writeProtocolError(c *gin.Context, status int, message string) {
 	switch {
 	case IsGeminiRequest(c):
@@ -67,7 +67,7 @@ func writeProtocolError(c *gin.Context, status int, message string) {
 	}
 }
 
-// RequestMiddleware assigns IDs to public API requests, tracks generation stages, and logs/records completed generation requests to the ledger
+// RequestMiddleware assigns an ID to public API requests, tracks generation stages, logs the outcome on completion, and records generation requests in the ledger
 func RequestMiddleware(store *requestdb.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		started := time.Now()
@@ -97,14 +97,14 @@ func RequestMiddleware(store *requestdb.Store) gin.HandlerFunc {
 	}
 }
 
-// bodyCapture captures the first requestdb.BodyLimit bytes and total byte counts of request and response bodies
+// bodyCapture records the first requestdb.BodyLimit bytes and raw byte counts of the request and response bodies
 type bodyCapture struct {
 	gin.ResponseWriter
 	request  limitedBuffer
 	response limitedBuffer
 }
 
-// limitedBuffer retains only the first requestdb.BodyLimit bytes while counting total bytes written
+// limitedBuffer retains only the first requestdb.BodyLimit bytes while counting total bytes
 type limitedBuffer struct {
 	data  bytes.Buffer
 	total int64
@@ -118,7 +118,7 @@ func (buffer *limitedBuffer) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
-// captureBodies tees request body reads and response body writes to capture bodies synchronously
+// captureBodies tees request body reads and response writes to record bodies simultaneously
 func captureBodies(c *gin.Context) *bodyCapture {
 	capture := &bodyCapture{ResponseWriter: c.Writer}
 	if c.Request.Body != nil {
@@ -141,7 +141,7 @@ func (capture *bodyCapture) WriteString(data string) (int, error) {
 	return capture.ResponseWriter.WriteString(data)
 }
 
-// body returns the captured request and response bodies, or nil if capture was not enabled
+// body returns the captured bodies, or nil if body capture was not enabled
 func (capture *bodyCapture) body() *requestdb.Body {
 	if capture == nil {
 		return nil
@@ -152,7 +152,7 @@ func (capture *bodyCapture) body() *requestdb.Body {
 	}
 }
 
-// thinkingLevelNames returns lowercase names of a model's available thinking levels
+// thinkingLevelNames returns the lowercase names of a model's supported thinking levels
 func thinkingLevelNames(levels []gemini.ThinkingLevel) []string {
 	names := make([]string, 0, len(levels))
 	for _, level := range levels {
@@ -161,7 +161,7 @@ func thinkingLevelNames(levels []gemini.ThinkingLevel) []string {
 	return names
 }
 
-// IsGeminiRequest reports whether the request targets the Gemini protocol: /v1 model action paths or x-goog-api-key header, plus key query param without Authorization or anthropic-version on routes shared with OpenAI
+// IsGeminiRequest reports whether the request belongs to the Gemini protocol; requests under /v1 are identified by model method paths or the x-goog-api-key header, and on shared model/file query routes also by a key query parameter without Authorization or anthropic-version headers
 func IsGeminiRequest(c *gin.Context) bool {
 	path := c.Request.URL.Path
 	return strings.HasPrefix(path, "/v1beta/") || strings.HasPrefix(path, "/upload/") || strings.HasPrefix(path, "/ws/google.ai.generativelanguage.") ||
@@ -169,7 +169,7 @@ func IsGeminiRequest(c *gin.Context) bool {
 		c.GetHeader("x-goog-api-key") != "" || c.Query("key") != "" && c.GetHeader("Authorization") == "" && c.GetHeader("anthropic-version") == "" && sharedGeminiRoute(c)
 }
 
-// sharedGeminiRoute reports whether the request targets a route shared by Gemini and OpenAI: GET /v1/models, /v1/models/{id}, /v1/files, /v1/files/{id}, and DELETE /v1/files/{id}
+// sharedGeminiRoute reports whether the request hits a route shared between Gemini and OpenAI: GET /v1/models, /v1/models/{id}, /v1/files, /v1/files/{id}, and DELETE /v1/files/{id}
 func sharedGeminiRoute(c *gin.Context) bool {
 	path := c.Request.URL.Path
 	switch c.Request.Method {
@@ -181,7 +181,7 @@ func sharedGeminiRoute(c *gin.Context) bool {
 	return false
 }
 
-// GeminiOr dispatches between Gemini and OpenAI handlers on shared routes based on request protocol
+// GeminiOr dispatches between Gemini and OpenAI handlers on routes shared by both protocols
 func GeminiOr(gemini, openAI gin.HandlerFunc) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if IsGeminiRequest(c) {

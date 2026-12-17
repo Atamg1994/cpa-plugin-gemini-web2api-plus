@@ -18,22 +18,22 @@ import (
 )
 
 const (
-	// endpointRotateCookies is the cookie rotation API called by the rotation page script.
+	// endpointRotateCookies is the cookie rotation endpoint invoked by the rotation page script.
 	endpointRotateCookies = "https://accounts.google.com/RotateCookies"
-	// endpointRotateCookiesPage is the cookie rotation page embedded in the Gemini Web home page.
+	// endpointRotateCookiesPage is the cookie rotation iframe embedded on the Gemini Web home page.
 	endpointRotateCookiesPage = "https://accounts.google.com/RotateCookiesPage?og_pid=658&rot=3&origin=https%3A%2F%2Fgemini.google.com&exp_id=0"
 	// defaultRotationInterval is the rotation interval used before parameters are fetched from the rotation page.
 	defaultRotationInterval = 600 * time.Second
 	// minRotationInterval is the minimum rotation interval accepted from the rotation page.
 	minRotationInterval = 60 * time.Second
-	// endpointListAccounts is the endpoint used by Chrome to read account sign-in state from cookies.
+	// endpointListAccounts is the endpoint Chrome uses to check signed-in account states in cookies.
 	endpointListAccounts = "https://accounts.google.com/ListAccounts?gpsia=1&source=ChromiumBrowser&json=standard&laf=b64bin"
 )
 
 // rotationInitPattern matches init(sessionValue, og_pid, field3, field4, intervalSeconds) in the rotation page script.
 var rotationInitPattern = regexp.MustCompile(`init\('(-?\d+)',\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*\)`)
 
-// rotationPageHeaderOrder is the header order used by Chrome stable to load the rotation page iframe.
+// rotationPageHeaderOrder is the header order used by Chrome stable when loading the rotation iframe.
 var rotationPageHeaderOrder = []string{
 	"sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-full-version", "sec-ch-ua-arch",
 	"sec-ch-ua-platform", "sec-ch-ua-platform-version", "sec-ch-ua-model", "sec-ch-ua-bitness",
@@ -61,27 +61,27 @@ var listAccountsHeaderOrder = []string{
 	"user-agent", "accept-encoding", "accept-language", "cookie", "priority",
 }
 
-// cookieRotation holds the RotateCookies request body and current rotation interval from rotation page init().
+// cookieRotation holds the RotateCookies request body and current rotation interval from the rotation page init call.
 type cookieRotation struct {
 	body     string
 	interval time.Duration
 }
 
-// CookieRotator rotates cookies for an account using the Gemini Web rotation page; intended for single-caller use at a time.
+// CookieRotator rotates cookies for a single account using the Gemini Web rotation page flow; must not be used concurrently.
 type CookieRotator struct {
 	client       *Client
 	rotation     *cookieRotation
 	nextRotateAt time.Time
-	// rotated indicates at least one rotation has run; the first cycle immediately follows startup/recovery initialization, so account state is not reloaded if the session is valid.
+	// rotated tracks whether an initial rotation has run; the first round immediately follows startup/restore init, so account state is not reloaded when valid.
 	rotated bool
 }
 
-// NewCookieRotator creates a CookieRotator for an account.
+// NewCookieRotator creates a cookie rotator for client.
 func NewCookieRotator(client *Client) *CookieRotator {
 	return &CookieRotator{client: client}
 }
 
-// Rotate rotates __Secure-1PSIDTS, verifies session validity via ListAccounts, reloads account state after releasing the request slot, and returns the wait duration until the next rotation; if the session expired and refresh materials exist, it refreshes and reloads within the request slot.
+// Rotate rotates __Secure-1PSIDTS and verifies session validity via ListAccounts, reloads account state after releasing the request slot, and returns the wait duration until the next rotation; if signed out and refresh credentials exist, refreshes and reloads under the request slot.
 func (r *CookieRotator) Rotate(ctx context.Context) (time.Duration, error) {
 	reload, wait, err := r.rotateSession(ctx)
 	if err == nil && reload {
@@ -90,7 +90,7 @@ func (r *CookieRotator) Rotate(ctx context.Context) (time.Duration, error) {
 	return wait, err
 }
 
-// rotateSession refreshes device-bound and rotation-page cookies according to their respective expirations inside the account request slot, renewing and reloading if the session expired, and returns whether account state should be reloaded plus the next wait duration.
+// rotateSession refreshes device-bound and rotation-page cookies according to their respective expirations under the request slot, refreshing and reloading on sign-out, and returns whether state reload is needed plus the next wait duration.
 func (r *CookieRotator) rotateSession(ctx context.Context) (bool, time.Duration, error) {
 	c := r.client
 	release, err := c.AcquireRequest(ctx)
@@ -140,7 +140,7 @@ func (r *CookieRotator) rotateSession(ctx context.Context) (bool, time.Duration,
 	return false, r.scheduleNext(time.Now(), boundWait), c.reload(ctx)
 }
 
-// scheduleNext returns the wait duration before the next rotation; when the device-bound cookie expires before the rotation-page interval, it records the rotation-page due time and returns the bound-cookie wait.
+// scheduleNext returns the wait duration until the next rotation, recording nextRotateAt when device-bound cookies expire before the rotation page interval.
 func (r *CookieRotator) scheduleNext(now time.Time, boundWait time.Duration) time.Duration {
 	interval := r.interval()
 	if boundWait > 0 && boundWait < interval {
@@ -151,7 +151,7 @@ func (r *CookieRotator) scheduleNext(now time.Time, boundWait time.Duration) tim
 	return interval
 }
 
-// reload refreshes the home page, model catalog, preferences, and usage so catalog, preferences, and context window track account changes, preserving the previous bootstrap on failure.
+// reload refreshes home page bootstrap, model catalog, preferences, and usage to keep catalog, preferences, and context window current, preserving prior bootstrap on failure.
 func (c *Client) reload(ctx context.Context) error {
 	if err := c.init(ctx, false); err != nil {
 		return err
@@ -162,7 +162,7 @@ func (c *Client) reload(ctx context.Context) error {
 	return nil
 }
 
-// interval returns the current rotation interval, or the default interval before rotation page parameters have been loaded.
+// interval returns the current rotation interval, or defaultRotationInterval before rotation parameters are fetched.
 func (r *CookieRotator) interval() time.Duration {
 	if r.rotation == nil {
 		return defaultRotationInterval
@@ -170,7 +170,7 @@ func (r *CookieRotator) interval() time.Duration {
 	return r.rotation.interval
 }
 
-// rotate loads the rotation page on the first rotation or after renewal, then sends RotateCookies and updates the interval from the response.
+// rotate loads the rotation page on the first run or after refresh, sends RotateCookies, and updates the interval from the response.
 func (r *CookieRotator) rotate(ctx context.Context) error {
 	c := r.client
 	if r.rotation == nil {
@@ -198,7 +198,7 @@ func (r *CookieRotator) rotate(ctx context.Context) error {
 	req.Header.Set("priority", "u=1, i")
 	req.Header[http.HeaderOrderKey] = rotateHeaderOrder
 	req.Header[http.PHeaderOrderKey] = pseudoHeaderOrder
-	body, err := c.doRotationRequest(req, "refreshing sign-in cookies")
+	body, err := c.doRotationRequest(req, "rotating login cookies")
 	if err != nil {
 		return err
 	}
@@ -208,7 +208,7 @@ func (r *CookieRotator) rotate(ctx context.Context) error {
 	return nil
 }
 
-// loadRotationPage loads the rotation page as an iframe navigation and parses init parameters.
+// loadRotationPage loads the rotation page via iframe navigation and extracts the init parameters.
 func (c *Client) loadRotationPage(ctx context.Context) (cookieRotation, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpointRotateCookiesPage, nil)
 	if err != nil {
@@ -231,7 +231,7 @@ func (c *Client) loadRotationPage(ctx context.Context) (cookieRotation, error) {
 	}
 	match := rotationInitPattern.FindSubmatch(body)
 	if match == nil {
-		return cookieRotation{}, retryableProtocolError("cookie rotation page is missing init parameters", nil)
+		return cookieRotation{}, retryableProtocolError("cookie rotation page missing initialization parameters", nil)
 	}
 	fields := make([]any, 4)
 	fields[1] = string(match[1])
@@ -272,7 +272,7 @@ func (c *Client) doRotationRequest(req *http.Request, operation string) ([]byte,
 	return body, nil
 }
 
-// sendBound sends a device-bound session refresh request using the account's client, persists response cookies, and returns status code and headers; returns ErrCaptcha on captcha redirect.
+// sendBound sends a device-bound session refresh request using the account's client, absorbs response cookies, and returns status code and headers (or ErrCaptcha on CAPTCHA redirect).
 func (c *Client) sendBound(req *http.Request) (int, http.Header, error) {
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -293,7 +293,7 @@ func (c *Client) sendBound(req *http.Request) (int, http.Header, error) {
 	return resp.StatusCode, resp.Header, nil
 }
 
-// listAccountsSignedIn queries ListAccounts like Chrome to report whether accounts are listed and whether the target account's cookie session is valid.
+// listAccountsSignedIn queries ListAccounts like a Chrome browser process and returns whether accounts were listed and whether the target account is signed in.
 func (c *Client) listAccountsSignedIn(ctx context.Context) (bool, bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointListAccounts, strings.NewReader(" "))
 	if err != nil {
@@ -310,29 +310,30 @@ func (c *Client) listAccountsSignedIn(ctx context.Context) (bool, bool, error) {
 	req.Header.Set("priority", "u=4, i")
 	req.Header[http.HeaderOrderKey] = listAccountsHeaderOrder
 	req.Header[http.PHeaderOrderKey] = pseudoHeaderOrder
-	body, err := c.doRotationRequest(req, "listing accounts from cookies")
+	body, err := c.doRotationRequest(req, "reading cookie account list")
 	if err != nil {
 		return false, false, err
 	}
 	return parseListAccounts(body, c.authUser)
 }
 
-// parseListAccounts decodes the b64bin ListAccounts response and reports whether any account is listed and whether the index-th account session is valid (field 9 == 1 and field 14 != 1).
+// parseListAccounts parses a b64bin ListAccounts response, returning whether any account was listed and whether account at index is signed in (field 9 == 1 and field 14 != 1).
 func parseListAccounts(body []byte, index int) (bool, bool, error) {
 	data, err := base64.StdEncoding.DecodeString(string(bytes.TrimSpace(body)))
 	if err != nil {
-		return false, false, fmt.Errorf("parse account list from cookies: %w", err)
+		return false, false, fmt.Errorf("parse cookie account list: %w", err)
 	}
 	var account []byte
-	for position := 0; len(data) > 0; {
+	position := 0
+	for len(data) > 0 {
 		number, kind, size := protowire.ConsumeTag(data)
 		if size < 0 {
-			return false, false, fmt.Errorf("parse account list from cookies: %w", protowire.ParseError(size))
+			return false, false, fmt.Errorf("parse cookie account list: %w", protowire.ParseError(size))
 		}
 		data = data[size:]
 		size = protowire.ConsumeFieldValue(number, kind, data)
 		if size < 0 {
-			return false, false, fmt.Errorf("parse account list from cookies: %w", protowire.ParseError(size))
+			return false, false, fmt.Errorf("parse cookie account list: %w", protowire.ParseError(size))
 		}
 		if number == 1 && kind == protowire.BytesType {
 			if position == index {
@@ -344,16 +345,16 @@ func parseListAccounts(body []byte, index int) (bool, bool, error) {
 		data = data[size:]
 	}
 	if account == nil {
-		return false, false, nil
+		return position > 0, false, nil
 	}
 	fields, err := protoFields(account)
 	if err != nil {
-		return false, false, fmt.Errorf("parse account from cookies: %w", err)
+		return false, false, fmt.Errorf("parse account in cookie list: %w", err)
 	}
 	return true, fields[9] == uint64(1) && fields[14] != uint64(1), nil
 }
 
-// protoFields returns the first value for each protobuf field number (uint64 for varints, raw bytes for length-delimited fields).
+// protoFields returns the first value for each field number in a protobuf message (uint64 for varints, raw bytes for length-delimited fields).
 func protoFields(data []byte) (map[protowire.Number]any, error) {
 	fields := map[protowire.Number]any{}
 	for len(data) > 0 {
@@ -379,7 +380,7 @@ func protoFields(data []byte) (map[protowire.Number]any, error) {
 	return fields, nil
 }
 
-// rotationInterval extracts the identity.hfcr seconds value from the RotateCookies response.
+// rotationInterval reads the identity.hfcr seconds value from a RotateCookies response.
 func rotationInterval(body []byte) (time.Duration, bool) {
 	body = bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(body), []byte(")]}'")))
 	var entries [][]any

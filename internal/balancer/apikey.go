@@ -3,6 +3,8 @@ package balancer
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"maps"
 	"slices"
 	"sync/atomic"
@@ -11,23 +13,35 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
 )
 
-// apiKeyContextKey is the context key for the API key used by the request.
+// apiKeyContextKey is the context key for the request's API key.
 type apiKeyContextKey struct{}
 
-// ContextWithAPIKey returns a context carrying the request's API key so the pool only selects accounts bound to that key.
+// ContextWithAPIKey attaches the request's API key to ctx so the pool selects only from accounts bound to that key.
 func ContextWithAPIKey(ctx context.Context, key string) context.Context {
 	return context.WithValue(ctx, apiKeyContextKey{}, key)
+}
+
+// HistoryPrincipal isolates implicit history lookup by authenticated API key.
+// It never returns the credential itself; requests without key auth share the
+// default local namespace.
+func HistoryPrincipal(ctx context.Context) string {
+	key, _ := ctx.Value(apiKeyContextKey{}).(string)
+	if key == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("gemini-web2api/history/v1:" + key))
+	return hex.EncodeToString(sum[:])
 }
 
 // promptTokensContextKey is the context key for the request's input token count.
 type promptTokensContextKey struct{}
 
-// ContextWithPromptTokens returns a context carrying the request's input token count; when positive, the pool excludes accounts and the guest session whose context window cannot fit it.
+// ContextWithPromptTokens attaches the input token count to ctx so the pool excludes accounts and guest sessions whose context window cannot fit it.
 func ContextWithPromptTokens(ctx context.Context, tokens *atomic.Int64) context.Context {
 	return context.WithValue(ctx, promptTokensContextKey{}, tokens)
 }
 
-// SetAPIKeyAccounts sets the allowed account IDs per API key; unlisted keys may use all accounts.
+// SetAPIKeyAccounts configures allowed account IDs per API key; unlisted keys may use all accounts.
 func (p *AccountPool) SetAPIKeyAccounts(accounts map[string][]string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -35,7 +49,7 @@ func (p *AccountPool) SetAPIKeyAccounts(accounts map[string][]string) {
 	p.notifyLocked()
 }
 
-// scopeExcluded returns excluded combined with accounts and the guest session outside the request's scope: if the request pins an account, only that account remains; otherwise filters by API key binding, model binding, and context window capacity, returning excluded unchanged if none apply.
+// scopeExcluded returns excluded combined with accounts outside the request scope (pinned request account, or API key, model bindings, and context window capacity).
 func (p *AccountPool) scopeExcluded(ctx context.Context, modelID string, excluded map[string]struct{}) map[string]struct{} {
 	key, _ := ctx.Value(apiKeyContextKey{}).(string)
 	p.mu.Lock()
@@ -75,7 +89,7 @@ func (p *AccountPool) scopeExcluded(ctx context.Context, modelID string, exclude
 	return result
 }
 
-// AllowsAccountForModel reports whether accountID is within the request context's API key scope and target model binding.
+// AllowsAccountForModel reports whether accountID is permitted by the request context and target model bindings.
 func (p *AccountPool) AllowsAccountForModel(ctx context.Context, accountID string, modelID string) bool {
 	var key string
 	if ctx != nil {
@@ -92,7 +106,7 @@ func (p *AccountPool) AllowsAccountForModel(ctx context.Context, accountID strin
 	return true
 }
 
-// SetModelAccounts sets the allowed account IDs per model; unlisted models may use all accounts.
+// SetModelAccounts configures allowed account IDs per model; unlisted models may use all accounts.
 func (p *AccountPool) SetModelAccounts(accounts map[string][]string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -103,7 +117,7 @@ func (p *AccountPool) SetModelAccounts(accounts map[string][]string) {
 	p.notifyLocked()
 }
 
-// modelBinding returns the accounts bound to a model, comparing both bound model IDs and modelID after resolving renames to canonical IDs; caller holds p.mu.
+// modelBinding returns the accounts bound to modelID after canonicalizing both configured and requested model IDs; caller holds p.mu.
 func (p *AccountPool) modelBinding(modelID string) ([]string, bool) {
 	current := gemini.CanonicalModelID(modelID)
 	for model, ids := range p.modelAccounts {
@@ -114,7 +128,7 @@ func (p *AccountPool) modelBinding(modelID string) ([]string, bool) {
 	return nil, false
 }
 
-// SetAccountOrder sets the account ID preference order for fill-first; unlisted accounts follow in registration order.
+// SetAccountOrder sets the priority order of account IDs for fill-first routing; unlisted accounts follow in registration order.
 func (p *AccountPool) SetAccountOrder(accountIDs []string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -123,7 +137,7 @@ func (p *AccountPool) SetAccountOrder(accountIDs []string) {
 	p.notifyLocked()
 }
 
-// sortLocked sorts accounts according to p.order, with unlisted accounts following in registration order; caller holds p.mu.
+// sortLocked sorts entries by p.order and then registration order; caller holds p.mu.
 func (p *AccountPool) sortLocked() {
 	rank := func(entry *accountEntry) int {
 		if index := slices.Index(p.order, entry.AccountID); index >= 0 {
@@ -136,8 +150,8 @@ func (p *AccountPool) sortLocked() {
 	})
 }
 
-// TryAcquireIdle immediately acquires a request slot on an idle, schedulable, non-excluded account for the model, falling back to remaining slots on fallback if none are idle; returns nil client if no slot is available.
-func (p *AccountPool) TryAcquireIdle(ctx context.Context, modelID string, excludedAccountIDs map[string]struct{}, fallback string) (*gemini.Client, string, func()) {
+// TryAcquireIdle immediately acquires a request slot on an unexcluded, schedulable account with no in-flight requests, returning nil if none is available.
+func (p *AccountPool) TryAcquireIdle(ctx context.Context, modelID string, excludedAccountIDs map[string]struct{}) (*gemini.Client, string, func()) {
 	outside := p.scopeExcluded(ctx, modelID, nil)
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -150,14 +164,9 @@ func (p *AccountPool) TryAcquireIdle(ctx context.Context, modelID string, exclud
 		}
 		if release, ok := entry.Client.TryAcquireRequest(); ok {
 			entry.LastUsed = now
+			syncUsageDispatches(entry)
+			entry.dispatches++
 			return entry.Client, entry.AccountID, release
-		}
-	}
-	if _, out := outside[fallback]; !out {
-		if entry := p.entry(fallback); entry != nil && p.schedulable(entry, now, modelID) {
-			if release, ok := entry.Client.TryAcquireRequest(); ok {
-				return entry.Client, entry.AccountID, release
-			}
 		}
 	}
 	return nil, "", nil

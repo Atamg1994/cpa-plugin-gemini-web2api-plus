@@ -46,8 +46,8 @@ func TestPluginLifecycleAndCapabilities(t *testing.T) {
 	if !strings.Contains(string(regJSON), `"Name":"gemini-web2api"`) {
 		t.Fatalf("unexpected registration metadata: %s", string(regJSON))
 	}
-	if !strings.Contains(string(regJSON), `"Version":"1.0.12"`) || !strings.Contains(string(regJSON), `"continue_session"`) || !strings.Contains(string(regJSON), `"hidden_models"`) {
-		t.Fatalf("expected version 1.0.12, continue_session and hidden_models config fields: %s", string(regJSON))
+	if !strings.Contains(string(regJSON), `"Version":"1.0.12"`) || !strings.Contains(string(regJSON), `"continue_session"`) || !strings.Contains(string(regJSON), `"hidden_models"`) || !strings.Contains(string(regJSON), `"least-used"`) || !strings.Contains(string(regJSON), `"first_event_timeout"`) {
+		t.Fatalf("expected version 1.0.12, continue_session, hidden_models, least-used, and first_event_timeout config fields: %s", string(regJSON))
 	}
 	if !strings.Contains(string(regJSON), `"executor":true`) || !strings.Contains(string(regJSON), `"auth_provider":true`) {
 		t.Fatalf("missing expected capabilities: %s", string(regJSON))
@@ -483,6 +483,19 @@ func TestPluginReloadAndSchedulerFiltering(t *testing.T) {
 	second := pickModel("gemini-3.8-flash")
 	if first == second {
 		t.Fatalf("expected round-robin to alternate between acc1 and acc2, got %s twice", first)
+	}
+
+	// Reconfigure to least-used and verify it accepts the new upstream strategy cleanly.
+	cfg3 := []byte("data_dir: " + filepath.ToSlash(tmpDir) + "\nauto_start: false\nguest_enabled: false\nrouting_strategy: least-used\nfirst_event_timeout: 30s\nmax_account_switches: 2\nmax_quota_switches: auto\naccount_switch_interval: 1s\n")
+	reconfLeastReq, _ := json.Marshal(map[string]any{
+		"config_yaml":    cfg3,
+		"schema_version": pluginabi.SchemaVersion,
+	})
+	if _, err := p.HandleMethod(pluginabi.MethodPluginReconfigure, reconfLeastReq); err != nil {
+		t.Fatalf("plugin.reconfigure least-used failed: %v", err)
+	}
+	if got := pickModel("gemini-3.8-flash"); got == "" {
+		t.Fatalf("expected non-empty pick under least-used")
 	}
 }
 

@@ -22,13 +22,13 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// GeminiInlineData represents a Gemini inline file
+// GeminiInlineData represents an inline Gemini file
 type GeminiInlineData struct {
 	MimeType string `json:"mimeType"`
 	Data     string `json:"data"`
 }
 
-// GeminiFileData represents a Gemini remote file
+// GeminiFileData represents a remote Gemini file
 type GeminiFileData struct {
 	MimeType string `json:"mimeType"`
 	FileURI  string `json:"fileUri"`
@@ -49,7 +49,7 @@ type GeminiFunctionResponse struct {
 	Parts    []GeminiPart    `json:"parts,omitempty"`
 }
 
-// GeminiExecutableCode represents Gemini executable code
+// GeminiExecutableCode represents Gemini executed code
 type GeminiExecutableCode struct {
 	ID       string `json:"id,omitempty"`
 	Language string `json:"language"`
@@ -93,11 +93,11 @@ type GeminiGenerateContentRequest struct {
 	PreviousResponseID string          `json:"previousResponseId,omitempty"`
 	// CachedContent is the referenced explicit cache resource name
 	CachedContent string `json:"cachedContent,omitempty"`
-	// GenerateContentRequest is the full generate request wrapped by a countTokens request
+	// GenerateContentRequest is the wrapped full generation request for countTokens
 	GenerateContentRequest *GeminiGenerateContentRequest `json:"generateContentRequest,omitempty"`
 }
 
-// GeminiRouterHandler handles native Gemini models/{model}:{method}; methods other than generate, streamGenerate, countTokens, and video long-running operations return 404
+// GeminiRouterHandler handles native Gemini models/{model}:{method}; methods other than generateContent, streamGenerateContent, countTokens, and predictLongRunning return 404
 func GeminiRouterHandler(pool *balancer.AccountPool, store *requestdb.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		action := strings.TrimPrefix(c.Param("action"), "/")
@@ -151,7 +151,7 @@ func GeminiRouterHandler(pool *balancer.AccountPool, store *requestdb.Store) gin
 			request.Contents = []GeminiContent{{Role: "user", Parts: request.SystemInstruction.Parts}}
 			request.SystemInstruction = nil
 		}
-		if err := modelKnown(pool, model); err != nil {
+		if err := modelKnown(c.Request.Context(), pool, model); err != nil {
 			writeGeminiError(c, upstreamStatus(err), geminiUpstreamStatus(err), err.Error())
 			return
 		}
@@ -186,7 +186,7 @@ func GeminiRouterHandler(pool *balancer.AccountPool, store *requestdb.Store) gin
 		if sessionKey == "" {
 			system = geminiSystemText(request.SystemInstruction)
 			turns = geminiHistoryTurns(request.Contents)
-			sessionKey = continuedHistoryKey(system, bridge, turns)
+			sessionKey = continuedHistoryKey(c.Request.Context(), system, bridge, turns)
 		}
 		responseID := fmt.Sprintf("resp_%d", time.Now().UnixNano())
 		streaming := method == "streamGenerateContent"
@@ -247,7 +247,7 @@ func GeminiRouterHandler(pool *balancer.AccountPool, store *requestdb.Store) gin
 					return
 				}
 				if index == 0 {
-					rememberHistory(pool, result, system, bridge, turns, projection)
+					rememberHistory(c.Request.Context(), pool, result, system, bridge, turns, projection)
 				}
 				response["candidates"].([]gin.H)[0]["index"] = index
 				if pages := requestPages(c); len(pages) > 0 {
@@ -286,7 +286,7 @@ func GeminiRouterHandler(pool *balancer.AccountPool, store *requestdb.Store) gin
 				return
 			}
 			if index == 0 {
-				rememberHistory(pool, result, system, bridge, turns, nil)
+				rememberHistory(c.Request.Context(), pool, result, system, bridge, turns, nil)
 			}
 			usage = addUsage(usage, result.Accumulator.Usage)
 			if index == 0 {
@@ -311,7 +311,7 @@ func GeminiRouterHandler(pool *balancer.AccountPool, store *requestdb.Store) gin
 	}
 }
 
-// geminiPromptFeedback returns Gemini API input rejection on upstream input block: no candidates, blockReason OTHER (Gemini Web does not report categories), blockReasonMessage from upstream filter notice, and records the notice in request trace
+// geminiPromptFeedback returns a Gemini API prompt rejection when upstream blocks input: no candidates, blockReason=OTHER (Gemini Web does not expose block categories), blockReasonMessage set to the upstream filter notice, and records the notice in the request trace
 func geminiPromptFeedback(c *gin.Context, err error, model string, responseID string) (gin.H, bool) {
 	if !errors.Is(err, gemini.ErrInputBlocked) {
 		return nil, false
@@ -320,7 +320,7 @@ func geminiPromptFeedback(c *gin.Context, err error, model string, responseID st
 	return gin.H{"promptFeedback": gin.H{"blockReason": "OTHER", "blockReasonMessage": err.Error()}, "modelVersion": model, "responseId": responseID}, true
 }
 
-// geminiCandidateCount returns the candidate count requested by generationConfig.candidateCount, defaulting to 1 if omitted or < 1
+// geminiCandidateCount returns the requested candidate count from generationConfig.candidateCount, defaulting to 1 when omitted or < 1
 func geminiCandidateCount(request GeminiGenerateContentRequest) int {
 	var config struct {
 		CandidateCount protoInt `json:"candidateCount"`
@@ -329,12 +329,12 @@ func geminiCandidateCount(request GeminiGenerateContentRequest) int {
 	return max(int(config.CandidateCount), 1)
 }
 
-// geminiUnsupportedMethod returns an official-style unsupported method message stating the capability Gemini Web lacks
+// geminiUnsupportedMethod returns the official unavailable-method message detailing the capability Gemini Web does not provide
 func geminiUnsupportedMethod(model string, method string, capability string) string {
 	return fmt.Sprintf("models/%s is not found for API version v1beta, or is not supported for %s. Call ListModels to see the list of available models and their supported methods. %s.", model, method, unavailableCapability(capability))
 }
 
-// geminiMethodCapability returns the human-readable capability name for a Gemini method
+// geminiMethodCapability returns the human-readable capability name corresponding to a Gemini method
 func geminiMethodCapability(method string) string {
 	switch method {
 	case "embedContent", "batchEmbedContents", "asyncBatchEmbedContent", "embedText", "batchEmbedText":
@@ -352,7 +352,7 @@ func geminiMethodCapability(method string) string {
 	}
 }
 
-// countGeminiTokens counts text tokens using the generation prompt encoding, estimates attachments per official counting rules by modality, and includes cached token count when referencing an explicit cache
+// countGeminiTokens counts text tokens using the generation prompt encoding, estimates attachments per official rules by modality, and includes cached token counts when referencing an explicit cache
 func countGeminiTokens(c *gin.Context, pool *balancer.AccountPool, request GeminiGenerateContentRequest, cache *geminiCache) {
 	bridge, unsupported, err := geminiToolBridge(request)
 	if err != nil {
@@ -380,7 +380,7 @@ func countGeminiTokens(c *gin.Context, pool *balancer.AccountPool, request Gemin
 	c.JSON(http.StatusOK, fieldorder.Official("gemini", response))
 }
 
-// geminiTokenCounts returns per-modality input token counts using the generation prompt encoding without fetching web pages; requests with only systemInstruction count it as the first user turn
+// geminiTokenCounts computes per-modality input token counts using the generation prompt encoding without fetching webpages; requests with only systemInstruction count it as the first user turn
 func geminiTokenCounts(c *gin.Context, pool *balancer.AccountPool, request GeminiGenerateContentRequest, bridge ToolBridge) (map[mediaModality]int, error) {
 	if len(request.Contents) == 0 && request.SystemInstruction != nil {
 		request.Contents = []GeminiContent{{Role: "user", Parts: request.SystemInstruction.Parts}}
@@ -400,7 +400,7 @@ func geminiTokenCounts(c *gin.Context, pool *balancer.AccountPool, request Gemin
 	return counts, nil
 }
 
-// geminiPromptTokens returns total input tokens calculated with the generation prompt encoding
+// geminiPromptTokens returns the total input token count computed using the generation prompt encoding
 func geminiPromptTokens(c *gin.Context, pool *balancer.AccountPool, request GeminiGenerateContentRequest) (int, error) {
 	bridge, _, err := geminiToolBridge(request)
 	if err != nil {
@@ -414,7 +414,7 @@ func geminiPromptTokens(c *gin.Context, pool *balancer.AccountPool, request Gemi
 	return total, err
 }
 
-// geminiToolNames returns a map from functionCall ID to result label for calls that have an ID
+// geminiToolNames returns a map from functionCall call IDs to result labels
 func geminiToolNames(contents []GeminiContent) map[string]string {
 	names := map[string]string{}
 	for _, content := range contents {
@@ -477,7 +477,7 @@ func buildGeminiPrompt(c *gin.Context, client *gemini.Client, request GeminiGene
 	return prompt, files, nil
 }
 
-// functionResponseText returns raw function result text per Gemini conventions: output and error fields hold function output and error details, or the whole response is used when neither is present
+// functionResponseText returns the raw function result text per Gemini convention: output and error fields hold function output and error details respectively; when neither is present, the whole response is the output
 func functionResponseText(response json.RawMessage) string {
 	var fields map[string]json.RawMessage
 	_ = json.Unmarshal(response, &fields)
@@ -496,7 +496,7 @@ func functionResponseText(response json.RawMessage) string {
 	return strings.Join(parts, "\n")
 }
 
-// jsonValueText returns raw JSON text for prompt insertion: strings unquoted, other values compacted while preserving client key order
+// jsonValueText returns the raw text of a JSON value for the prompt: strings are unquoted, other values are minified JSON preserving client key order
 func jsonValueText(value json.RawMessage) string {
 	var text string
 	if json.Unmarshal(value, &text) == nil {
@@ -784,7 +784,7 @@ func geminiToolBridge(request GeminiGenerateContentRequest) (ToolBridge, []strin
 				}
 			}
 			if len(allowed) != 0 {
-				return bridge, nil, fmt.Errorf("allowedFunctionNames contains undeclared tools")
+				return bridge, nil, fmt.Errorf("allowedFunctionNames includes undeclared tools")
 			}
 			bridge.Definitions = filtered
 		}
@@ -843,7 +843,7 @@ func buildGeminiResponse(result generationResult, bridge ToolBridge, includeThou
 	return response, nil
 }
 
-// geminiStructuredParts returns ordered content parts for a candidate: text split at code and media insertion points, executableCode for code, merged codeExecutionResult per index, and inlineData for media downloaded as data URLs
+// geminiStructuredParts returns the ordered content parts of a candidate output: body text is split at code and media insertion points, code becomes executableCode, execution outputs sharing an index merge into one codeExecutionResult, and media downloaded as data URLs become inlineData
 func geminiStructuredParts(text string, output CandidateOutput) []GeminiPart {
 	if hasGeneratedImage(output) && strings.TrimSpace(text) == "" {
 		text = ""
@@ -881,7 +881,7 @@ func geminiStructuredParts(text string, output CandidateOutput) []GeminiPart {
 	return parts
 }
 
-// geminiOutputPart converts a text, code, code result, or inline media part into its Gemini response object
+// geminiOutputPart returns the Gemini response object for a text, code, code result, or inline media part
 func geminiOutputPart(part GeminiPart) gin.H {
 	switch {
 	case part.ExecutableCode != nil:
@@ -894,7 +894,7 @@ func geminiOutputPart(part GeminiPart) gin.H {
 	return gin.H{"text": part.Text}
 }
 
-// geminiCodeResult merges code execution outputs sharing the same index, setting OUTCOME_FAILED if stderr is present
+// geminiCodeResult merges code execution outputs sharing an index into one result, setting outcome to OUTCOME_FAILED when stderr is present
 func geminiCodeResult(codes []CodeOutput, index int) *GeminiCodeExecutionResult {
 	outcome := "OUTCOME_OK"
 	var output strings.Builder
@@ -914,7 +914,7 @@ func geminiCodeResult(codes []CodeOutput, index int) *GeminiCodeExecutionResult 
 	return &GeminiCodeExecutionResult{Outcome: outcome, Output: output.String()}
 }
 
-// geminiExecutableCode builds an executableCode part from a code block, using LANGUAGE_UNSPECIFIED for non-Python languages
+// geminiExecutableCode returns the executableCode object for a code block, mapping languages other than Python to LANGUAGE_UNSPECIFIED
 func geminiExecutableCode(code CodeOutput) *GeminiExecutableCode {
 	language := strings.ToUpper(strings.TrimSpace(code.Language))
 	if language != "PYTHON" {
@@ -923,7 +923,7 @@ func geminiExecutableCode(code CodeOutput) *GeminiExecutableCode {
 	return &GeminiExecutableCode{Language: language, Code: code.Content}
 }
 
-// geminiStreamWriter writes SSE events when alt=sse, or a streaming JSON array of objects otherwise, matching the official API
+// geminiStreamWriter writes SSE events when alt=sse, or a streaming JSON array of objects otherwise matching the official API
 type geminiStreamWriter struct {
 	c       *gin.Context
 	w       http.ResponseWriter
@@ -932,7 +932,7 @@ type geminiStreamWriter struct {
 	closed  bool
 }
 
-// newGeminiStreamWriter writes the streaming response headers
+// newGeminiStreamWriter writes streaming response headers
 func newGeminiStreamWriter(c *gin.Context, sse bool) *geminiStreamWriter {
 	if sse {
 		setSSEHeaders(c)
@@ -943,7 +943,7 @@ func newGeminiStreamWriter(c *gin.Context, sse bool) *geminiStreamWriter {
 	return &geminiStreamWriter{c: c, w: c.Writer, sse: sse}
 }
 
-// write writes a single GenerateContentResponse
+// write emits one GenerateContentResponse
 func (w *geminiStreamWriter) write(payload interface{}) error {
 	payload = fieldorder.Official("gemini", payload)
 	if w.sse {
@@ -964,7 +964,7 @@ func (w *geminiStreamWriter) write(payload interface{}) error {
 	return streamio.Flush(w.w)
 }
 
-// close closes the streaming JSON array
+// close terminates the JSON array
 func (w *geminiStreamWriter) close() {
 	if w.sse || w.closed {
 		return
@@ -979,7 +979,7 @@ func (w *geminiStreamWriter) close() {
 	}
 }
 
-// delta writes a text or thought delta for candidate index
+// delta emits a text or thought delta for candidate at index
 func (w *geminiStreamWriter) delta(responseID string, model string, index int, event gemini.Event) error {
 	part := gin.H{"text": event.Delta}
 	if event.Kind == gemini.EventThought {
@@ -991,12 +991,12 @@ func (w *geminiStreamWriter) delta(responseID string, model string, index int, e
 	})
 }
 
-// fail writes a Google error object
+// fail emits a Google error object
 func (w *geminiStreamWriter) fail(status int, statusName string, err error) error {
 	return w.write(gin.H{"error": geminiErrorObject(status, statusName, err.Error(), retryAfterFor(w.c, status))})
 }
 
-// projectGeminiStreamTail rewrites the full reply into the final stream chunk: strips already-streamed text and thought, keeps thoughtSignature parts as empty text, and emits a single empty text part if nothing remains because google-genai chat history skips chunks without parts
+// projectGeminiStreamTail rewrites the full response as the final stream chunk: removes text and thoughts already emitted in the stream, preserves signed thought parts as empty text, and emits an empty text part if nothing remains because google-genai chat history skips chunks without parts
 func projectGeminiStreamTail(response gin.H, projection *streamProjection) gin.H {
 	candidates, _ := response["candidates"].([]gin.H)
 	for _, candidate := range candidates {
@@ -1057,7 +1057,7 @@ func geminiUsage(usage *gemini.Usage) gin.H {
 	}
 }
 
-// mimeTypeToExt returns the filename extension for an attachment MIME type, defaulting to .bin outside images, PDFs, text, Office docs, and audio/video
+// mimeTypeToExt returns the file extension for an attachment filename, falling back to .bin outside images, PDFs, text, Office documents, and audio/video
 func mimeTypeToExt(mimeType string) string {
 	switch strings.ToLower(strings.TrimSpace(strings.Split(mimeType, ";")[0])) {
 	case "image/png":
@@ -1119,6 +1119,7 @@ func mimeTypeToExt(mimeType string) string {
 	}
 }
 
+// splitDataURL splits a base64 data URL into its MIME type (without parameters like charset) and base64 payload
 func splitDataURL(value string) (string, string, bool) {
 	if !strings.HasPrefix(value, "data:") {
 		return "", "", false
@@ -1131,5 +1132,6 @@ func splitDataURL(value string) (string, string, bool) {
 	if mimeType == metadata {
 		return "", "", false
 	}
+	mimeType, _, _ = strings.Cut(mimeType, ";")
 	return mimeType, data, true
 }

@@ -43,7 +43,9 @@ type FrameDecoder struct {
 	sawEnd          bool
 	// background indicates the stream ended as a background generation record or running Task state; the final output is fetched via hNvQHb.
 	background bool
-	// awaitIncomplete treats a stream with no completed candidates as background generation (used for the Deep Research plan turn).
+	// videoBackground indicates video_generation background progress was observed in the stream, requiring hNvQHb polling until media arrives even if the primary candidate finishes early with refusal text.
+	videoBackground bool
+	// awaitIncomplete treats streams without a completed candidate as background generation (used for Deep Research plan turns).
 	awaitIncomplete bool
 	// continuedCID is the web conversation ID being continued in this turn, or empty for a new conversation.
 	continuedCID string
@@ -102,7 +104,7 @@ func (d *FrameDecoder) Decode(records func(yield func(streamRecord) error) error
 			return emit(Event{Kind: EventError, Err: protocolErr, FinishReason: FinishError})
 		case record.end:
 			d.sawEnd = true
-			if (d.background || d.awaitIncomplete) && !d.sawComplete && !d.sawError {
+			if ((d.background || d.awaitIncomplete) && !d.sawComplete || d.videoBackground && len(d.media) == 0) && !d.sawError {
 				d.background = true
 				return nil
 			}
@@ -176,6 +178,20 @@ func (d *FrameDecoder) finish(state *ConversationState, emit func(Event) error) 
 func bardProtocolError(code int) *ProtocolError {
 	err := &ProtocolError{HTTPStatus: 502, Code: code, Retryable: true}
 	switch code {
+	case 1030:
+		err.HTTPStatus = 429
+		err.Message = "Gemini Web is experiencing high traffic or service overload (1030)"
+	case 1031:
+		err.HTTPStatus = 400
+		err.Retryable = false
+		err.Message = "Google account storage is full; cannot process request (1031)"
+	case 1033:
+		err.HTTPStatus = 503
+		err.Cause = ErrAccountRestricted
+		err.Message = "Gemini Web account failed trust verification (1033)"
+	case 1036:
+		err.HTTPStatus = 429
+		err.Message = "Gemini Web file chat quota reached (1036)"
 	case 1037:
 		err.HTTPStatus = 429
 		err.Message = "Gemini Web account has reached the usage limit for this model (1037)"
@@ -185,7 +201,13 @@ func bardProtocolError(code int) *ProtocolError {
 		err.Message = "Gemini Web model is incompatible with conversation history (1050)"
 	case 1052:
 		err.Retryable = false
-		err.Message = "Gemini Web rejected the model request header; model temporarily unavailable or protocol changed (1052)"
+		err.Message = "Gemini Web rejected model request header; model unavailable or protocol changed (1052)"
+	case 1061:
+		err.HTTPStatus = 403
+		err.Message = "Gemini Web account does not support this feature or model (1061)"
+	case 1068:
+		err.HTTPStatus = 429
+		err.Message = "Gemini Web dynamic view quota reached (1068)"
 	case 1095:
 		err.HTTPStatus = 429
 		err.Message = "Gemini Web temporarily rate-limited this account (1095)"
@@ -219,6 +241,7 @@ func (d *FrameDecoder) reset() {
 	d.sawError = false
 	d.sawEnd = false
 	d.background = false
+	d.videoBackground = false
 }
 
 // conversationLostError returns a 409 error indicating the continued web conversation has expired.
@@ -265,7 +288,7 @@ func (d *FrameDecoder) decodePayload(payload []any, state *ConversationState, em
 		}
 
 		thought, _ := stringAt(candidate, 37, 0, 0)
-		thought = normalizeSnapshot(thought)
+		thought = dedupeThoughtSnapshot(normalizeSnapshot(thought))
 		if event, changed := diffSnapshot(EventThought, candidateIndex, d.thoughts[candidateIndex], thought); changed {
 			d.thoughts[candidateIndex] = thought
 			if err := emit(event); err != nil {
@@ -311,6 +334,7 @@ func (d *FrameDecoder) decodeImageProgress(payload []any, emit func(Event) error
 	status, _ := intAt(raw, 1, 2)
 	if tool == "video_generation" {
 		d.background = true
+		d.videoBackground = true
 	}
 	if task, ok := intAt(raw, 12, 4, 0); ok {
 		d.background = task == 4
@@ -422,7 +446,7 @@ func (d *FrameDecoder) decodeContent(candidate []any, candidateIndex int, emit f
 		}
 	}
 	d.texts[candidateIndex] = text
-	text = text[:pendingLinkStart(text)]
+	text = text[:pendingTailStart(text)]
 	if event, changed := diffSnapshot(EventText, candidateIndex, d.emittedText[candidateIndex], text); changed {
 		d.emittedText[candidateIndex] = text
 		if err := emit(event); err != nil {
@@ -449,7 +473,8 @@ func trimTranscriptEnd(text string) string {
 func visibleContent(candidate []any, raw string) (string, []codeSnapshot, []Citation) {
 	raw = stripFollowUps(expandImageResults(candidate, renderWidgets(candidate, stripContentCards(candidate, raw))))
 	tables := citationTables(candidate)
-	text, codes := parseStructuredContent(markCitations(restoreAutolinks(expandDocuments(candidate, stripChameleon(raw))), tables))
+	prepared := stripOfficialMarkers(markCitations(restoreAutolinks(expandDocuments(candidate, stripChameleon(raw))), tables))
+	text, codes := parseStructuredContent(prepared)
 	text = trimTranscriptEnd(text)
 	for index, code := range codes {
 		prefix, _ := takeCitations(string([]rune(text)[:code.Offset]), tables)
@@ -522,6 +547,9 @@ func (d *FrameDecoder) decodeMedia(candidate []any, candidateIndex int, session 
 		if err := d.emitGeneratedFile(candidate, candidateIndex, MediaGeneratedVideo, file, placeholder, emit); err != nil {
 			return err
 		}
+		if err := d.decodeAnimatedImages(candidate, candidateIndex, raw, emit); err != nil {
+			return err
+		}
 	}
 	if raw, ok := richContentField(candidate, 86); ok {
 		audio, _ := valueAt(raw, 0, 1)
@@ -575,9 +603,65 @@ var (
 	structuredCodePattern = regexp.MustCompile("(?m)^```([^?`\\r\\n]*)\\?(code_reference|code_stdout|code_stderr)&code_event_index=(\\d+)\\r?\\n")
 	// generatedImageTagPattern matches generated image tags in text; group 1 is the placeholder path after stripping http://googleusercontent.com/.
 	generatedImageTagPattern = regexp.MustCompile(`<Image alt="[^"]*" src="(image_generation_content/\d+)"/>`)
-	artifactPattern          = regexp.MustCompile("(?m)^(?:https?://googleusercontent\\.com/(?:image_generation_content|generated_video_content|generated_music_content)/\\S+|" + generatedImageTagPattern.String() + ")\\s*")
+	artifactPattern          = regexp.MustCompile("(?m)^(?:https?://googleusercontent\\.com/(?:image_generation_content|generated_video_content|generated_music_content|generated_animated_image)/\\S+|" + generatedImageTagPattern.String() + ")\\s*")
 	generatedVideoPattern    = regexp.MustCompile(`https?://googleusercontent\.com/generated_video_content/\S+`)
 )
+
+// fullSizeImageAssetURL appends =s0 to generated image/GIF lh3 URLs so prepareGeneratedMediaURL does not append =s1024-rj and flatten animated GIFs into static JPEGs.
+func fullSizeImageAssetURL(mediaURL, mimeType string) string {
+	if !strings.HasPrefix(strings.ToLower(mimeType), "image/") || !strings.Contains(mediaURL, "lh3.googleusercontent.com/") {
+		return mediaURL
+	}
+	slash := strings.LastIndexByte(mediaURL, '/')
+	if slash >= 0 && !strings.Contains(mediaURL[slash+1:], "=") {
+		return mediaURL + "=s0"
+	}
+	return mediaURL
+}
+
+// decodeAnimatedImages extracts looping GIF animations emitted by video models (models/omni_1p5_gif) under rich-content slot 60 [0][0][9].
+func (d *FrameDecoder) decodeAnimatedImages(candidate []any, candidateIndex int, raw any, emit func(Event) error) error {
+	itemsValue, ok := valueAt(raw, 0, 0, 9)
+	if !ok {
+		return nil
+	}
+	items, ok := itemsValue.([]any)
+	if !ok {
+		return nil
+	}
+	generator, _ := stringAt(raw, 0, 0, 1, 2, 2)
+	placeholder, _ := stringAt(raw, 0, 0, 2, 0)
+	for _, entry := range items {
+		mediaURL, _ := stringAt(entry, 3)
+		mimeType, _ := stringAt(entry, 11)
+		if !strings.Contains(mediaURL, "lh3.googleusercontent.com/gg/") || !strings.HasPrefix(strings.ToLower(mimeType), "image/") {
+			continue
+		}
+		fileName, _ := stringAt(entry, 2)
+		if fileName == "" {
+			fileName = "animated_image.gif"
+		}
+		width, _ := intAt(entry, 15, 0)
+		height, _ := intAt(entry, 15, 1)
+		sizeBytes, _ := intAt(entry, 15, 2)
+		if err := d.emitMedia(candidateIndex, &Media{
+			Type:        MediaGeneratedImage,
+			URL:         fullSizeImageAssetURL(mediaURL, mimeType),
+			Title:       fileName,
+			FileName:    fileName,
+			MIMEType:    mimeType,
+			Generator:   generator,
+			Placeholder: placeholder,
+			Width:       width,
+			Height:      height,
+			SizeBytes:   sizeBytes,
+			Offset:      mediaPlaceholderOffset(candidate, placeholder),
+		}, emit); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 func parseStructuredContent(raw string) (string, []codeSnapshot) {
 	if !strings.Contains(raw, "&code_event_index=") {
@@ -1011,7 +1095,186 @@ func autolinked(label, target string) bool {
 	return false
 }
 
-// pendingLinkStart returns the start index of an incomplete Markdown link at the end of text outside code (which might restore to plain text once finished), or len(text) if none.
+// officialMarkerPattern matches hidden Gemini Web rendering markers not consumed by the citation table ([cite_start], [cite: N], and <StyleElicitation />).
+var officialMarkerPattern = regexp.MustCompile(`\[cite_start\]|\[cite:\s*\d+(?:\s*,\s*\d+)*\]|(?:\r?\n[ \t]*)?<StyleElicitation\s*/>`)
+
+var (
+	pendingCitePattern    = regexp.MustCompile(`\[cite:\s*(?:\d+(?:\s*,\s*\d*)*)?$`)
+	pendingMarkerPrefixes = []string{"[cite_start]", "[cite:", "<StyleElicitation />", "<StyleElicitation/>"}
+)
+
+// pendingMarkerOffset returns the start offset of an incomplete trailing official rendering marker in seg, or len(seg) if none.
+func pendingMarkerOffset(seg string) int {
+	pos := len(seg)
+	if loc := pendingCitePattern.FindStringIndex(seg); loc != nil && loc[0] < pos {
+		pos = loc[0]
+	}
+	for _, marker := range pendingMarkerPrefixes {
+		for size := min(len(seg), len(marker)-1); size >= 2; size-- {
+			if strings.HasSuffix(seg, marker[:size]) {
+				if idx := len(seg) - size; idx < pos {
+					pos = idx
+				}
+				break
+			}
+		}
+	}
+	return pos
+}
+
+// stripOfficialMarkers removes unmapped official rendering markers outside code blocks, blockquotes, and quotes while preserving code, quoted text, and tool arguments.
+func stripOfficialMarkers(text string) string {
+	if !strings.Contains(text, "[cite") && !strings.Contains(text, "<StyleElicitation") {
+		return text
+	}
+	return outsideCode(text, func(prose string) string {
+		var result strings.Builder
+		for start := 0; start < len(prose); {
+			end := strings.IndexByte(prose[start:], '\n')
+			next := len(prose)
+			if end >= 0 {
+				end += start
+				next = end + 1
+			} else {
+				end = len(prose)
+			}
+			line := prose[start:end]
+			if strings.HasPrefix(strings.TrimLeft(line, " \t"), ">") {
+				result.WriteString(prose[start:next])
+				start = next
+				continue
+			}
+			cleaned := stripUnquotedMarkers(line)
+			if strings.TrimSpace(cleaned) == "" && strings.Contains(line, "<StyleElicitation") {
+				if next == len(prose) {
+					trimmed := strings.TrimRight(result.String(), "\r\n")
+					result.Reset()
+					result.WriteString(trimmed)
+					break
+				}
+				start = next
+				continue
+			}
+			result.WriteString(cleaned)
+			if next > end {
+				result.WriteByte('\n')
+			}
+			start = next
+		}
+		return result.String()
+	})
+}
+
+// unquotedSpans returns byte intervals in a single line outside quotes ("...", “...”, 「...」, 『...』, and standalone '...').
+func unquotedSpans(line string) [][2]int {
+	var spans [][2]int
+	open := 0
+	var quote rune
+	var prev rune
+	escaped := false
+	for index, ch := range line {
+		if quote != 0 {
+			if quote == '"' && escaped {
+				escaped = false
+				prev = ch
+				continue
+			}
+			if quote == '"' && ch == '\\' {
+				escaped = true
+				prev = ch
+				continue
+			}
+			if ch == quote {
+				quote = 0
+				open = index + utf8.RuneLen(ch)
+			}
+			prev = ch
+			continue
+		}
+		var closer rune
+		switch ch {
+		case '"':
+			if !unicode.IsDigit(prev) && !unicode.IsLetter(prev) {
+				closer = '"'
+			}
+		case '“':
+			closer = '”'
+		case '「':
+			closer = '」'
+		case '『':
+			closer = '』'
+		case '\'':
+			if prev == 0 || unicode.IsSpace(prev) || strings.ContainsRune("([{:,-=", prev) {
+				if rest := line[index+1:]; strings.IndexByte(rest, '\'') >= 0 {
+					closer = '\''
+				}
+			}
+		}
+		if closer != 0 {
+			if index > open {
+				spans = append(spans, [2]int{open, index})
+			}
+			quote = closer
+			escaped = false
+		}
+		prev = ch
+	}
+	if quote == 0 && open < len(line) {
+		spans = append(spans, [2]int{open, len(line)})
+	}
+	return spans
+}
+
+// stripUnquotedMarkers strips official rendering markers outside quotes in a single line.
+func stripUnquotedMarkers(line string) string {
+	if !strings.Contains(line, "[cite") && !strings.Contains(line, "<StyleElicitation") {
+		return line
+	}
+	return transformRanges(line, unquotedSpans(line), func(seg string) string {
+		return officialMarkerPattern.ReplaceAllString(seg, "")
+	})
+}
+
+// pendingTailStart returns the start index of an incomplete trailing Markdown link or official rendering marker outside code blocks, or len(text) if none.
+func pendingTailStart(text string) int {
+	pos := pendingLinkStart(text)
+	if marker := pendingMarkerStart(text); marker < pos {
+		pos = marker
+	}
+	return pos
+}
+
+// pendingMarkerStart returns the start index of an incomplete trailing [cite_start], [cite: N], or <StyleElicitation /> outside code blocks and quotes.
+func pendingMarkerStart(text string) int {
+	for _, span := range proseRanges(text) {
+		if span[1] != len(text) {
+			continue
+		}
+		seg := text[span[0]:]
+		lineOffset := strings.LastIndexByte(seg, '\n') + 1
+		line := seg[lineOffset:]
+		if strings.HasPrefix(strings.TrimLeft(line, " \t"), ">") {
+			return len(text)
+		}
+		for _, u := range unquotedSpans(line) {
+			if u[1] != len(line) {
+				continue
+			}
+			if offset := pendingMarkerOffset(line[u[0]:]); offset < len(line[u[0]:]) {
+				pos := span[0] + lineOffset + u[0] + offset
+				if strings.HasPrefix(text[pos:], "<S") {
+					for pos > span[0] && (text[pos-1] == '\n' || text[pos-1] == '\r') {
+						pos--
+					}
+				}
+				return pos
+			}
+		}
+	}
+	return len(text)
+}
+
+// pendingLinkStart returns the start index of an incomplete trailing Markdown link outside code blocks (which may collapse back to plain text once complete), or len(text) if none.
 func pendingLinkStart(text string) int {
 	tail := strings.LastIndexAny(text, " \t\n\f\r") + 1
 	if strings.IndexByte(text[tail:], '[') < 0 {
@@ -1266,4 +1529,49 @@ func normalizeSnapshot(value string) string {
 		return value
 	}
 	return outsideCode(value, snapshotReplacer.Replace)
+}
+
+var thoughtBlankLinePattern = regexp.MustCompile(`\r?\n[ \t]*\r?\n+`)
+
+// dedupeThoughtSnapshot removes repeated paragraphs appended in Gemini Web -task thought snapshots while preserving first-seen order.
+func dedupeThoughtSnapshot(value string) string {
+	if value == "" {
+		return ""
+	}
+	trailingBlank := thoughtBlankLinePattern.FindStringIndex(value) != nil &&
+		strings.HasSuffix(value, "\n\n") || strings.HasSuffix(value, "\r\n\r\n")
+	rawParts := thoughtBlankLinePattern.Split(value, -1)
+	parts := make([]string, 0, len(rawParts))
+	for _, part := range rawParts {
+		trimmed := strings.TrimSpace(part)
+		if trimmed != "" {
+			parts = append(parts, trimmed)
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	seen := make(map[string]struct{}, len(parts))
+	kept := make([]string, 0, len(parts))
+	for i, part := range parts {
+		if _, dup := seen[part]; dup {
+			continue
+		}
+		// Hold a trailing paragraph not yet terminated by a blank line if it is a prefix of an already-seen paragraph, preserving monotonic prefixes across duplicated chunks.
+		if i == len(parts)-1 && !trailingBlank && hasSeenPrefix(kept, part) {
+			continue
+		}
+		seen[part] = struct{}{}
+		kept = append(kept, part)
+	}
+	return strings.Join(kept, "\n\n")
+}
+
+func hasSeenPrefix(kept []string, candidate string) bool {
+	for _, prev := range kept {
+		if strings.HasPrefix(prev, candidate) {
+			return true
+		}
+	}
+	return false
 }

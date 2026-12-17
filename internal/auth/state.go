@@ -24,35 +24,34 @@ type StateCookie struct {
 	SameSite string  `json:"sameSite,omitempty"`
 }
 
-// ImportSource records the browser origin of the auth state.
+// ImportSource records the browser origin of an auth state.
 type ImportSource struct {
 	Browser string `json:"browser,omitempty"`
 	Profile string `json:"profile,omitempty"`
 }
 
-// OAuthMaterial holds renewal material that avoids re-reading the browser.
+// OAuthMaterial holds token renewal material so the browser does not need to be read again.
 type OAuthMaterial struct {
 	GaiaID            string `json:"gaiaId"`
 	RefreshToken      string `json:"refreshToken"`
 	WrappedBindingKey []byte `json:"wrappedBindingKey,omitempty"`
 }
 
-// BoundSession stores Google DBSC session parameters registered via OAuthMultilogin.
+// BoundSession holds Google DBSC session parameters registered via OAuthMultilogin.
 type BoundSession struct {
 	ID          string   `json:"id"`
 	RefreshURL  string   `json:"refreshUrl"`
 	Credentials []string `json:"credentials"`
 }
 
-// Metadata holds the account's fixed identity.
+// Metadata holds the fixed identity and settings for an account.
 type Metadata struct {
-	ID       string       `json:"id"`
-	Proxy    string       `json:"proxy,omitempty"`
-	Source   ImportSource `json:"source,omitempty"`
-	Language string       `json:"language,omitempty"`
-	AuthUser int          `json:"authUser,omitempty"`
-	// Chrome is the Chrome major version bound to the account; generate, rotate, and renewal requests impersonate this version.
-	Chrome         int            `json:"chrome,omitempty"`
+	ID             string         `json:"id"`
+	Email          string         `json:"email,omitempty"`
+	Proxy          string         `json:"proxy,omitempty"`
+	Source         ImportSource   `json:"source,omitempty"`
+	Language       string         `json:"language,omitempty"`
+	AuthUser       int            `json:"authUser,omitempty"`
 	OAuth          *OAuthMaterial `json:"oauth,omitempty"`
 	BoundSession   *BoundSession  `json:"boundSession,omitempty"`
 	PairingRenewal string         `json:"pairingRenewal,omitempty"`
@@ -66,27 +65,28 @@ type StorageState struct {
 	Metadata Metadata          `json:"geminiWeb2api"`
 }
 
-// LoadedAccount is the account configuration used at service startup.
+// LoadedAccount is the account configuration loaded at service startup.
 type LoadedAccount struct {
 	ID           string
 	ProxyURL     string
 	Source       gemini.AccountSource
 	OAuth        *OAuthMaterial
 	BoundSession *BoundSession
-	// Profile is the Chrome profile directory name for Chrome imports, or empty for Cookie header imports.
+	// Profile is the Chrome profile directory name when imported from Chrome, or empty for cookie-header imports.
 	Profile  string
 	Disabled bool
 	File     *File
 }
 
-// File manages an auth state file that can be atomically written back.
+// File manages an auth state file with atomic write-back.
 type File struct {
-	path  string
-	state StorageState
-	mu    sync.Mutex
+	path     string
+	state    StorageState
+	detached bool
+	mu       sync.Mutex
 }
 
-// LoadFiles loads all auth state files.
+// LoadFiles loads all auth state files from the given paths.
 func LoadFiles(paths []string) ([]LoadedAccount, error) {
 	expanded, err := expandPaths(paths)
 	if err != nil {
@@ -128,7 +128,7 @@ func expandPaths(paths []string) ([]string, error) {
 		}
 		entries, err := os.ReadDir(path)
 		if err != nil {
-			return nil, fmt.Errorf("read auth state dir %s: %w", path, err)
+			return nil, fmt.Errorf("read auth state directory %s: %w", path, err)
 		}
 		for _, entry := range entries {
 			if !entry.IsDir() {
@@ -143,7 +143,7 @@ func expandPaths(paths []string) ([]string, error) {
 	return result, nil
 }
 
-// Load reads an auth state file; if the account lacks a Chrome version from the pool, assigns one proportionally and writes it back.
+// Load reads an auth state file from disk.
 func Load(path string) (*File, error) {
 	absPath, err := filepath.Abs(strings.TrimSpace(path))
 	if err != nil {
@@ -167,14 +167,7 @@ func Load(path string) (*File, error) {
 	if strings.TrimSpace(state.Metadata.ID) == "" {
 		state.Metadata.ID = accountIDFromPath(absPath)
 	}
-	file := &File{path: absPath, state: state}
-	if !gemini.IsChromeVersion(state.Metadata.Chrome) {
-		file.state.Metadata.Chrome = gemini.PickChromeVersion()
-		if err := file.Write(); err != nil {
-			return nil, err
-		}
-	}
-	return file, nil
+	return &File{path: absPath, state: state}, nil
 }
 
 func accountIDFromPath(path string) string {
@@ -185,18 +178,18 @@ func accountIDFromPath(path string) string {
 	return name
 }
 
-// Inherit copies the disabled flag, Chrome version, pairing renewal digest, and unset fixed proxy from an existing account at path into metadata.
+// Inherit carries over email, disabled flag, pairing renewal digest, and existing fixed proxy from path if already imported.
 func Inherit(path string, metadata Metadata) Metadata {
 	if previous, err := Load(path); err == nil {
+		metadata.Email = cmp.Or(metadata.Email, previous.state.Metadata.Email)
 		metadata.Disabled = previous.state.Metadata.Disabled
-		metadata.Chrome = previous.state.Metadata.Chrome
 		metadata.PairingRenewal = previous.state.Metadata.PairingRenewal
 		metadata.Proxy = cmp.Or(metadata.Proxy, previous.state.Metadata.Proxy)
 	}
 	return metadata
 }
 
-// New creates a pending auth state file ready to be written.
+// New creates a new auth state File ready to be written to path.
 func New(path string, state StorageState) (*File, error) {
 	absPath, err := filepath.Abs(strings.TrimSpace(path))
 	if err != nil {
@@ -221,7 +214,7 @@ func (f *File) Write() error {
 	return f.writeLocked()
 }
 
-// Account returns the account source used by the protocol client.
+// Account returns the LoadedAccount configuration used by the protocol client.
 func (f *File) Account() LoadedAccount {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -232,7 +225,7 @@ func (f *File) Account() LoadedAccount {
 		Cookies:  GeminiCookies(f.state.Cookies),
 		Language: f.state.Metadata.Language,
 		AuthUser: f.state.Metadata.AuthUser,
-		Chrome:   f.state.Metadata.Chrome,
+		Chrome:   gemini.ChromeVersion(f.state.Metadata.ID),
 	}
 	source.Save = f.SaveCookies
 	return LoadedAccount{
@@ -247,14 +240,14 @@ func (f *File) Path() string {
 	return f.path
 }
 
-// Metadata returns the account's fixed identity.
+// Metadata returns the fixed identity metadata for the account.
 func (f *File) Metadata() Metadata {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.state.Metadata
 }
 
-// SetDisabled updates the account's disabled flag and writes it back.
+// SetDisabled updates the account's disabled flag and writes it back to disk.
 func (f *File) SetDisabled(disabled bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -262,7 +255,7 @@ func (f *File) SetDisabled(disabled bool) error {
 	return f.writeLocked()
 }
 
-// SetProxy updates the account's fixed proxy and writes it back; empty string assigns from the pool, and "direct" uses a direct connection.
+// SetProxy updates the account's fixed proxy and writes it back to disk; empty assigns from the proxy pool, "direct" connects directly.
 func (f *File) SetProxy(proxy string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -270,7 +263,7 @@ func (f *File) SetProxy(proxy string) error {
 	return f.writeLocked()
 }
 
-// SetOAuthAndBound updates the renewal material, DBSC session registration, and source profile, and writes them back.
+// SetOAuthAndBound updates OAuth renewal material, DBSC bound session, and source profile, then writes them back.
 func (f *File) SetOAuthAndBound(material OAuthMaterial, bound *BoundSession, profile string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -280,7 +273,7 @@ func (f *File) SetOAuthAndBound(material OAuthMaterial, bound *BoundSession, pro
 	return f.writeLocked()
 }
 
-// SetBoundSession updates the DBSC session registration and writes it back.
+// SetBoundSession updates the DBSC bound session and writes it back.
 func (f *File) SetBoundSession(bound *BoundSession) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -296,7 +289,7 @@ func (f *File) SetPairingRenewal(digest string) error {
 	return f.writeLocked()
 }
 
-// SaveCookies updates the cookies and atomically writes the auth state back.
+// SaveCookies updates the stored cookies and atomically writes the auth state back to disk.
 func (f *File) SaveCookies(cookies []gemini.Cookie) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -304,9 +297,19 @@ func (f *File) SaveCookies(cookies []gemini.Cookie) error {
 	return f.writeLocked()
 }
 
+// Detach prevents this File instance from writing back to disk after deletion or replacement.
+func (f *File) Detach() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.detached = true
+}
+
 func (f *File) writeLocked() error {
+	if f.detached {
+		return nil
+	}
 	if err := os.MkdirAll(filepath.Dir(f.path), 0o700); err != nil {
-		return fmt.Errorf("create auth state dir: %w", err)
+		return fmt.Errorf("create auth state directory: %w", err)
 	}
 	data, err := json.MarshalIndent(f.state, "", "  ")
 	if err != nil {
@@ -321,7 +324,7 @@ func (f *File) writeLocked() error {
 	defer os.Remove(tempPath)
 	if err := temp.Chmod(0o600); err != nil {
 		temp.Close()
-		return fmt.Errorf("set auth state permissions: %w", err)
+		return fmt.Errorf("chmod auth state file: %w", err)
 	}
 	if _, err := temp.Write(data); err != nil {
 		temp.Close()

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"runtime/debug"
 	"slices"
 	"sync"
@@ -17,63 +18,95 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/requestdb"
 )
 
-// firstEventSampleLimit is the number of recent primary-request first-event samples kept per model
+// firstEventSampleLimit is the number of recent primary first-event latency samples retained per model
 const firstEventSampleLimit = 200
 
 // firstEventSampleAge is the maximum age of first-event samples included in statistics
 const firstEventSampleAge = 24 * time.Hour
 
-// firstEventMinSamples is the minimum sample count required before adaptive hedging triggers
+// firstEventMinSamples is the minimum number of samples required for adaptive hedging; hedging does not trigger below this threshold
 const firstEventMinSamples = 20
 
-// hedgeLimit is the maximum number of concurrent hedge requests
+// hedgeLimit is the maximum number of concurrent hedged requests
 const hedgeLimit = 4
 
-// hedgeRecheck is the retry interval for launching a hedge request when no idle account is available
+// hedgeRecheck is the retry interval before attempting to launch a hedge again when no idle account is available
 const hedgeRecheck = 2 * time.Second
 
-// slotYieldAfter is how long to wait without a first event before yielding the account request slot, matching upstream rate-limit recovery duration
+// slotYieldAfter is how long to wait without a first event before yielding the account's request slot, matching upstream rate-limit recovery time
 var slotYieldAfter = time.Minute
 
-// FirstEventHedge configures first-event hedging: Auto uses each model's 24h primary-request first-event p95, otherwise After > 0 sets a fixed delay and 0 disables hedging; Models lists eligible model IDs
+// FirstEventHedge configures first-event request hedging: Auto uses each model's 24h primary first-event p95 wait; otherwise After > 0 sets a fixed delay threshold (0 disables); Models lists the model IDs eligible for hedging
 type FirstEventHedge struct {
 	Auto   bool
 	After  time.Duration
 	Models []string
 }
 
-// hedgeSettings holds the current first-event hedge configuration
+// hedgeSettings holds the active first-event hedging configuration
 var hedgeSettings atomic.Pointer[FirstEventHedge]
 
 func init() {
-	hedgeSettings.Store(&FirstEventHedge{Auto: true, Models: config.SplitList(config.Defaults["FIRST_EVENT_HEDGE_MODELS"])})
+	hedgeSettings.Store(&FirstEventHedge{Models: config.SplitList(config.Defaults["FIRST_EVENT_HEDGE_MODELS"])})
 }
 
-// SetFirstEventHedge replaces the first-event hedge configuration, taking effect on the next request
+// firstEventTimeout is the maximum duration (ns) a single attempt waits for the first upstream event (0 means unlimited)
+var firstEventTimeout atomic.Int64
+
+// SetFirstEventTimeout sets the maximum duration a single attempt waits for the first upstream event (0 disables), taking effect on the next request
+func SetFirstEventTimeout(timeout time.Duration) {
+	firstEventTimeout.Store(int64(max(timeout, 0)))
+}
+
+// backgroundJobKey marks a request as running in the background, exempt from FIRST_EVENT_TIMEOUT
+type backgroundJobKey struct{}
+
+// withBackgroundJob marks ctx as belonging to a background generation job
+func withBackgroundJob(ctx context.Context) context.Context {
+	return context.WithValue(ctx, backgroundJobKey{}, true)
+}
+
+// isBackgroundJob reports whether ctx belongs to a background generation job
+func isBackgroundJob(ctx context.Context) bool {
+	background, _ := ctx.Value(backgroundJobKey{}).(bool)
+	return background
+}
+
+// firstEventTimeoutError is the timeout reason when an attempt receives no upstream content event within FIRST_EVENT_TIMEOUT
+type firstEventTimeoutError struct {
+	timeout time.Duration
+}
+
+// Error returns the timeout description
+func (e *firstEventTimeoutError) Error() string {
+	return fmt.Sprintf("upstream did not return first event within %s (FIRST_EVENT_TIMEOUT)", e.timeout)
+}
+
+// SetFirstEventHedge replaces the first-event hedging configuration, taking effect on the next request
 func SetFirstEventHedge(value FirstEventHedge) {
 	value.Models = slices.Clone(value.Models)
 	hedgeSettings.Store(&value)
 }
 
-// activeHedges tracks the number of in-flight hedge requests
+// activeHedges tracks the number of currently running hedged requests
 var activeHedges atomic.Int32
 
-// firstEventSample records how long a primary request waited from send until its first event or supersession by a hedge
+// firstEventSample records how long a primary request waited from send until first event or replacement by a hedge
 type firstEventSample struct {
 	at   time.Time
 	wait time.Duration
 }
 
-// firstEventStats stores recent primary-request first-event wait times per model (hedge requests excluded)
+// firstEventStats stores recent primary first-event wait durations per model; hedged attempts are excluded
 type firstEventStats struct {
 	mu      sync.Mutex
 	samples map[string][]firstEventSample
 }
 
-// firstEvents holds shared first-event samples across all requests
+// firstEvents holds the shared first-event latency samples across all requests
 var firstEvents = &firstEventStats{samples: make(map[string][]firstEventSample)}
 
-// observe records a primary-request sample under the model's current canonical ID, keeping only the latest firstEventSampleLimit samples per model
+// observe records one primary request sample under the model's canonical ID, retaining the latest firstEventSampleLimit samples per model
 func (stats *firstEventStats) observe(model string, at time.Time, wait time.Duration) {
 	model = gemini.CanonicalModelID(model)
 	stats.mu.Lock()
@@ -82,7 +115,7 @@ func (stats *firstEventStats) observe(model string, at time.Time, wait time.Dura
 	stats.samples[model] = samples[max(0, len(samples)-firstEventSampleLimit):]
 }
 
-// p95 returns the nearest-rank p95 wait time and sample count within firstEventSampleAge for the model's current canonical ID
+// p95 returns the nearest-rank p95 wait and sample count within firstEventSampleAge for the model's canonical ID
 func (stats *firstEventStats) p95(model string, now time.Time) (time.Duration, int) {
 	model = gemini.CanonicalModelID(model)
 	stats.mu.Lock()
@@ -100,7 +133,7 @@ func (stats *firstEventStats) p95(model string, now time.Time) (time.Duration, i
 	return waits[(len(waits)*95+99)/100-1], len(waits)
 }
 
-// seed backfills primary-request samples within firstEventSampleAge from the request ledger: superseded primary attempts use their waited duration, and entries with only failed hedges or no attempt records use first-event minus queue time
+// seed populates primary request samples within firstEventSampleAge from the request ledger: superseded primaries use their waited duration; otherwise records with only lost hedges or no attempt entries use FirstEventMS minus QueueMS
 func (stats *firstEventStats) seed(store *requestdb.Store) {
 	now := time.Now()
 	page, err := store.Records(context.Background(), requestdb.UsageRecordQuery{From: now.Add(-firstEventSampleAge), To: now, Limit: firstEventSampleLimit * 50})
@@ -121,13 +154,13 @@ func (stats *firstEventStats) seed(store *requestdb.Store) {
 	}
 }
 
-// FirstEventP95 returns the 24h primary-request first-event p95 wait time and sample count for a model; ready indicates enough samples exist for auto mode
+// FirstEventP95 returns the 24h primary first-event p95 latency and sample count for model; ready is true when enough samples exist for auto hedging
 func FirstEventP95(model string) (p95 time.Duration, samples int, ready bool) {
 	p95, samples = firstEvents.p95(model, time.Now())
 	return p95, samples, samples >= firstEventMinSamples
 }
 
-// hedgeDelay returns how long a primary request should wait before launching a hedge request, or false when hedging is disabled
+// hedgeDelay returns how long a primary request for model waits before launching a hedge, or false if hedging is disabled
 func hedgeDelay(model string) (time.Duration, bool) {
 	settings := hedgeSettings.Load()
 	model = gemini.CanonicalModelID(model)
@@ -141,13 +174,13 @@ func hedgeDelay(model string) (time.Duration, bool) {
 	return p95, samples >= firstEventMinSamples
 }
 
-// errSuperseded indicates the other attempt returned the first event first and this attempt was cancelled
+// errSuperseded indicates that the other attempt returned the first event sooner and this attempt was cancelled
 var errSuperseded = errors.New("other attempt returned first event first")
 
-// attemptRunner executes a generation attempt on the specified account, passing events to emit
+// attemptRunner runs a single generation attempt on the given account, passing events to emit
 type attemptRunner func(ctx context.Context, client *gemini.Client, accountID string, emit func(gemini.Event) error) (generationResult, error)
 
-// generationAttempt represents an in-flight upstream generation attempt
+// generationAttempt tracks an in-flight upstream generation attempt
 type generationAttempt struct {
 	accountID string
 	hedge     bool
@@ -159,27 +192,27 @@ type generationAttempt struct {
 	done    chan struct{}
 	result  generationResult
 	err     error
-	// panicked holds any recovered panic value and stack trace, to be rethrown on the caller goroutine
+	// panicked stores the panic value and stack trace when an attempt panics, to be rethrown on the caller goroutine
 	panicked any
 }
 
-// rethrow re-raises any panic captured during the attempt on the caller goroutine for gin Recovery to return 500
+// rethrow rethrows any panic captured during the attempt on the caller goroutine so gin Recovery returns 500
 func (attempt *generationAttempt) rethrow() {
 	if attempt.panicked != nil {
 		panic(attempt.panicked)
 	}
 }
 
-// outputGate ensures whichever of the primary or hedge attempt emits the first content event exclusively owns client output
+// outputGate grants exclusive client output ownership to whichever of the primary or hedged attempt produces the first content event
 type outputGate struct {
 	mu     sync.Mutex
 	racing bool
 	winner *generationAttempt
-	// usageSent records that initial prompt usage has been emitted so duplicate events from the other attempt are suppressed
+	// usageSent tracks whether initial input usage has been emitted so the other attempt does not duplicate it
 	usageSent bool
 }
 
-// contentEvent reports whether an event represents actual reply content starting from candidate 0
+// contentEvent reports whether an event represents upstream beginning to output answer content
 func contentEvent(event gemini.Event) bool {
 	switch event.Kind {
 	case gemini.EventText, gemini.EventThought, gemini.EventCode, gemini.EventMedia, gemini.EventImageProgress:
@@ -188,7 +221,7 @@ func contentEvent(event gemini.Event) bool {
 	return false
 }
 
-// emitter returns the event sink for an attempt: claims client output on the first content event and flushes buffered events, cancels on loss, or forwards primary events directly when not racing
+// emitter returns the event callback for an attempt: competes for output ownership on the first content event, flushes buffered events on win, cancels on loss, and passes primary events directly when not racing
 func (g *outputGate) emitter(attempt *generationAttempt, onEvent func(gemini.Event) error) func(gemini.Event) error {
 	var pending []gemini.Event
 	forward := func(event gemini.Event) error {
@@ -234,7 +267,7 @@ func (g *outputGate) emitter(attempt *generationAttempt, onEvent func(gemini.Eve
 	}
 }
 
-// yieldingRelease returns the finish release func, first-content notification func, and background-poll yield controller, releasing the request slot early if waiting past slotYieldAfter so other requests can use the account
+// yieldingRelease returns the cleanup release function, the first-content notification callback, and the background polling yield coordinator: releases the request slot early if first-event wait exceeds slotYieldAfter so other requests can use the account
 func yieldingRelease(client *gemini.Client, release func()) (func(), func(), gemini.SlotYieldController) {
 	var mu sync.Mutex
 	var endYield func()
@@ -285,18 +318,40 @@ func yieldingRelease(client *gemini.Client, release func()) (func(), func(), gem
 	return finish, func() { timer.Stop() }, suspend
 }
 
-// startAttempt runs a generation attempt in the background on client, releasing the slot and reporting account status on completion (superseded or panicked attempts do not report)
+// startAttempt runs a generation attempt asynchronously on client, releasing the slot and reporting account status on completion; superseded, first-event-timed-out, or panicked attempts do not report account failures
 func startAttempt(ctx context.Context, pool *balancer.AccountPool, gate *outputGate, client *gemini.Client, accountID string, release func(), hedge bool, run attemptRunner, onEvent func(gemini.Event) error, model string) *generationAttempt {
-	attemptCtx, cancel := context.WithCancel(ctx)
+	attemptCtx, cancelCause := context.WithCancelCause(ctx)
+	cancel := func() { cancelCause(context.Canceled) }
 	attempt := &generationAttempt{
 		accountID: accountID, hedge: hedge, trace: logging.FromContext(ctx), started: time.Now(), cancel: cancel,
 		claimed: make(chan struct{}), done: make(chan struct{}),
+	}
+	var late *firstEventTimeoutError
+	stopTimeout := func() {}
+	if timeout := time.Duration(firstEventTimeout.Load()); timeout > 0 && !isBackgroundJob(ctx) {
+		late = &firstEventTimeoutError{timeout: timeout}
+		var mu sync.Mutex
+		stopped := false
+		timer := time.AfterFunc(timeout, func() {
+			mu.Lock()
+			defer mu.Unlock()
+			if !stopped {
+				cancelCause(late)
+			}
+		})
+		stopTimeout = func() {
+			mu.Lock()
+			stopped = true
+			mu.Unlock()
+			timer.Stop()
+		}
 	}
 	emit := gate.emitter(attempt, onEvent)
 	finish, firstContent, suspend := yieldingRelease(client, release)
 	attemptCtx = gemini.WithSlotYieldController(attemptCtx, suspend)
 	go func() {
 		defer close(attempt.done)
+		defer stopTimeout()
 		defer cancel()
 		defer finish()
 		defer func() {
@@ -304,33 +359,49 @@ func startAttempt(ctx context.Context, pool *balancer.AccountPool, gate *outputG
 				attempt.panicked = fmt.Sprintf("%v\n%s", recovered, debug.Stack())
 			}
 		}()
+		firstContentSeen := false
 		attempt.result, attempt.err = run(attemptCtx, client, accountID, func(event gemini.Event) error {
 			if contentEvent(event) {
+				firstContentSeen = true
 				firstContent()
+				stopTimeout()
 			}
 			return emit(event)
 		})
+		stopTimeout()
+		if late != nil && !firstContentSeen && ctx.Err() == nil && errors.Is(context.Cause(attemptCtx), late) {
+			var protocolErr *gemini.ProtocolError
+			if attempt.err == nil || !errors.As(attempt.err, &protocolErr) {
+				attempt.err = &gemini.ProtocolError{
+					HTTPStatus: http.StatusGatewayTimeout,
+					Code:       http.StatusGatewayTimeout,
+					Message:    late.Error(),
+					Retryable:  true,
+					Cause:      late,
+				}
+			}
+		}
 		switch {
 		case attempt.err == nil:
-			pool.ReportSuccess(accountID, model)
+			pool.ReportSuccessAt(accountID, model, attempt.started)
 		case attemptCtx.Err() == nil && retryableAccountError(attempt.err) && !isOutputMismatchError(attempt.err):
 			if usageLimitError(attempt.err) {
 				_, _ = client.FetchUsage(attemptCtx)
 			}
-			pool.ReportFailure(accountID, model, attempt.err)
+			pool.ReportFailureContext(ctx, accountID, model, attempt.err)
 		}
 	}()
 	return attempt
 }
 
-// hedgeTarget describes the hedge plan for a primary request: wait threshold, excluded accounts (including primary on race failure), and the hedge runner
+// hedgeTarget specifies the hedge plan for a primary request: wait threshold, excluded accounts (joined by the primary account if it fails mid-race), and hedge runner
 type hedgeTarget struct {
 	delay    time.Duration
 	excluded map[string]struct{}
 	run      attemptRunner
 }
 
-// raceFirstEvent runs the primary attempt on client; when target is non-nil and waiting exceeds the threshold, it launches a hedge on an idle account, lets the first to emit content continue, cancels the loser, and returns the winner or last failure
+// raceFirstEvent runs the primary request on client; when target is non-nil and the first-event wait exceeds target.delay, it starts a hedge on an idle account; whichever emits the first content event continues outputting while the other is cancelled; returns the winning or last-failing result and accountID
 func raceFirstEvent(ctx context.Context, pool *balancer.AccountPool, model string, client *gemini.Client, accountID string, release func(), run attemptRunner, onEvent func(gemini.Event) error, target *hedgeTarget) (generationResult, string, error) {
 	trace := logging.FromContext(ctx)
 	gate := &outputGate{}
@@ -352,8 +423,8 @@ func raceFirstEvent(ctx context.Context, pool *balancer.AccountPool, model strin
 	primaryWins := func() (generationResult, string, error) {
 		if hedgeDone != nil {
 			hedge.cancel()
-			trace.HedgeSuperseded(hedge.accountID, time.Since(hedge.started), "Primary request returned first event first")
-			trace.Progress("INFO", primary.accountID, "Primary request won; cancelling hedge request", "hedge_account", hedge.accountID)
+			trace.HedgeSuperseded(hedge.accountID, time.Since(hedge.started), "primary returned first event sooner")
+			trace.Progress("INFO", primary.accountID, "Primary request won; cancelling hedge", "hedge_account", hedge.accountID)
 		}
 		<-primary.done
 		primary.rethrow()
@@ -365,7 +436,7 @@ func raceFirstEvent(ctx context.Context, pool *balancer.AccountPool, model strin
 		if primaryDone != nil {
 			primary.cancel()
 			firstEvents.observe(model, time.Now(), waited)
-			reason = "Superseded by hedge request after waiting " + waited.Round(time.Second).String() + " for first event"
+			reason = "superseded by hedge after waiting " + waited.Round(time.Second).String() + " for first event"
 		}
 		trace.AdoptHedge(hedge.trace, reason)
 		trace.Progress("INFO", hedge.accountID, "Hedge request won", "primary_waited", waited.Round(time.Millisecond))
@@ -390,8 +461,8 @@ func raceFirstEvent(ctx context.Context, pool *balancer.AccountPool, model strin
 			}
 			primaryClaimed, primaryDone, check = nil, nil, nil
 			target.excluded[primary.accountID] = struct{}{}
-			trace.AttemptFailed(primary.accountID, upstreamStatus(primary.err), primary.err, false)
-			trace.Progress("WARN", primary.accountID, "Primary request failed; waiting for hedge request", "hedge_account", hedge.accountID, "reason", logging.SanitizeError(primary.err.Error()))
+			trace.AttemptFailed(primary.accountID, upstreamStatus(primary.err), primary.err)
+			trace.Progress("WARN", primary.accountID, "Primary request failed; waiting for hedge", "hedge_account", hedge.accountID, "reason", logging.SanitizeError(primary.err.Error()))
 		case <-hedgeDone:
 			hedge.rethrow()
 			if hedge.err == nil {
@@ -401,7 +472,7 @@ func raceFirstEvent(ctx context.Context, pool *balancer.AccountPool, model strin
 				return hedge.result, hedge.accountID, hedge.err
 			}
 			hedgeClaimed, hedgeDone = nil, nil
-			trace.HedgeSuperseded(hedge.accountID, time.Since(hedge.started), "Hedge request failed: "+logging.SanitizeError(hedge.err.Error()))
+			trace.HedgeSuperseded(hedge.accountID, time.Since(hedge.started), "hedge failed: "+logging.SanitizeError(hedge.err.Error()))
 		case <-check:
 			check = nil
 			if activeHedges.Add(1) > hedgeLimit {
@@ -413,7 +484,7 @@ func raceFirstEvent(ctx context.Context, pool *balancer.AccountPool, model strin
 			for id := range target.excluded {
 				excluded[id] = struct{}{}
 			}
-			hedgeClient, hedgeAccountID, hedgeRelease := pool.TryAcquireIdle(ctx, model, excluded, accountID)
+			hedgeClient, hedgeAccountID, hedgeRelease := pool.TryAcquireIdle(ctx, model, excluded)
 			if hedgeClient == nil {
 				activeHedges.Add(-1)
 				check = time.After(hedgeRecheck)
@@ -422,7 +493,7 @@ func raceFirstEvent(ctx context.Context, pool *balancer.AccountPool, model strin
 			gate.mu.Lock()
 			gate.racing = true
 			gate.mu.Unlock()
-			trace.Progress("WARN", hedgeAccountID, "Hedge request started", "primary_waited", time.Since(primary.started).Round(time.Millisecond), "threshold", target.delay.Round(time.Millisecond), "primary_account", accountID)
+			trace.Progress("WARN", hedgeAccountID, "Launching hedge request", "primary_waited", time.Since(primary.started).Round(time.Millisecond), "threshold", target.delay.Round(time.Millisecond), "primary_account", accountID)
 			hedge = startAttempt(logging.WithRequest(ctx, trace.Hedge()), pool, gate, hedgeClient, hedgeAccountID, hedgeRelease, true, target.run, onEvent, model)
 			hedgeClaimed, hedgeDone = hedge.claimed, hedge.done
 		}

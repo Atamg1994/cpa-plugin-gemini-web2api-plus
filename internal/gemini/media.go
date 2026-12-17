@@ -21,14 +21,17 @@ import (
 
 const (
 	maxMediaRedirects = 5
-	// mediaPartialMaxAttempts is the maximum number of requests when media download keeps returning HTTP 206 (still transcoding), including the first attempt.
+	// mediaPartialMaxAttempts is the maximum number of requests (including the initial attempt) when media downloads repeatedly return 206 (still transcoding).
 	mediaPartialMaxAttempts = 12
 )
 
-// mediaPartialPollInterval is the polling wait interval when media download returns HTTP 206.
+// mediaPartialPollInterval is the polling wait interval when a media download returns 206.
 var mediaPartialPollInterval = 10 * time.Second
 
-// FetchMedia downloads media using the account's fixed identity and cookies, appending authuser for multi-account cookies on the first hop of generated media; on HTTP 206 (transcoding), it polls at intervals until HTTP 200 or the attempt limit.
+// remoteMediaHeaderTimeout is the timeout waiting for response headers when fetching client-supplied media URLs; body reads afterward use the idle timeout.
+var remoteMediaHeaderTimeout = 30 * time.Second
+
+// FetchMedia downloads media content using the account's fixed identity and cookies, attaching authuser on the initial generated-media hop when set; polls on HTTP 206 transcoding until 200 or max attempts.
 func (c *Client) FetchMedia(ctx context.Context, mediaURL string) ([]byte, error) {
 	initialURL, err := url.Parse(mediaURL)
 	if err != nil {
@@ -44,9 +47,9 @@ func (c *Client) FetchMedia(ctx context.Context, mediaURL string) ([]byte, error
 			return body, err
 		}
 		if attempt >= mediaPartialMaxAttempts {
-			return nil, retryableProtocolError(fmt.Sprintf("generated media is still transcoding (HTTP 206 %d times in a row); cannot download yet, please retry later", mediaPartialMaxAttempts), nil)
+			return nil, retryableProtocolError(fmt.Sprintf("Gemini Web generated media is still transcoding (received HTTP 206 %d times in a row); please retry later", mediaPartialMaxAttempts), nil)
 		}
-		logging.FromContext(ctx).Stage("generated media still transcoding, waiting to retry download", "attempt", attempt)
+		logging.FromContext(ctx).Stage("generated media still transcoding; waiting to retry download", "attempt", attempt)
 		timer := time.NewTimer(mediaPartialPollInterval)
 		select {
 		case <-ctx.Done():
@@ -57,7 +60,7 @@ func (c *Client) FetchMedia(ctx context.Context, mediaURL string) ([]byte, error
 	}
 }
 
-// fetchMediaOnce downloads media across redirects and relay hops once; on HTTP 206 it closes the connection and returns partial=true.
+// fetchMediaOnce downloads media across redirects and relay hops, closing the connection and returning partial=true on HTTP 206.
 func (c *Client) fetchMediaOnce(ctx context.Context, initialURL *url.URL, generatedMedia bool) ([]byte, bool, error) {
 	currentURL := initialURL
 	for redirects := 0; redirects <= maxMediaRedirects; redirects++ {
@@ -101,7 +104,7 @@ func (c *Client) fetchMediaOnce(ctx context.Context, initialURL *url.URL, genera
 			location := resp.Header.Get("Location")
 			resp.Body.Close()
 			if location == "" {
-				return nil, false, fmt.Errorf("media redirect missing Location header")
+				return nil, false, fmt.Errorf("media download redirect missing Location header")
 			}
 			nextURL, err := currentURL.Parse(location)
 			if err != nil {
@@ -121,7 +124,7 @@ func (c *Client) fetchMediaOnce(ctx context.Context, initialURL *url.URL, genera
 		body, err := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		if err != nil {
-			return nil, false, retryableProtocolError("failed to read media response body", err)
+			return nil, false, retryableProtocolError("failed to read response body while downloading media", err)
 		}
 		contentType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 		if generatedMedia && contentType == "text/plain" {
@@ -137,14 +140,16 @@ func (c *Client) fetchMediaOnce(ctx context.Context, initialURL *url.URL, genera
 	return nil, false, fmt.Errorf("too many redirects while downloading media")
 }
 
-// FetchRemoteMedia downloads a client-supplied media URL using the account's browser identity and egress proxy without account cookies, resolving and validating public IPs before each connection and rejecting declared or read sizes exceeding limit.
+// FetchRemoteMedia downloads a client-supplied media URL using the account's browser identity and egress without account cookies, connecting only to verified public IPs and erroring if declared or read size exceeds limit.
 func (c *Client) FetchRemoteMedia(ctx context.Context, mediaURL string, limit int64) ([]byte, error) {
 	currentURL, err := url.Parse(mediaURL)
 	if err != nil {
 		return nil, err
 	}
 	for redirects := 0; redirects <= maxMediaRedirects; redirects++ {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, currentURL.String(), nil)
+		requestCtx, cancel := context.WithCancelCause(ctx)
+		defer cancel(nil)
+		req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, currentURL.String(), nil)
 		if err != nil {
 			return nil, err
 		}
@@ -153,8 +158,15 @@ func (c *Client) FetchRemoteMedia(ctx context.Context, mediaURL string, limit in
 		req.Header.Set("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
 		req.Header[http.HeaderOrderKey] = xhrHeaderOrder
 		req.Header[http.PHeaderOrderKey] = pseudoHeaderOrder
+		headerTimer := time.AfterFunc(remoteMediaHeaderTimeout, func() {
+			cancel(fmt.Errorf("no response headers from %s within %s", currentURL.Host, remoteMediaHeaderTimeout))
+		})
 		resp, err := c.mediaClient.Do(req)
+		headerTimer.Stop()
 		if err != nil {
+			if cause := context.Cause(requestCtx); cause != nil && ctx.Err() == nil {
+				return nil, cause
+			}
 			return nil, err
 		}
 		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
@@ -184,7 +196,7 @@ func (c *Client) FetchRemoteMedia(ctx context.Context, mediaURL string, limit in
 	return nil, fmt.Errorf("exceeded %d redirects", maxMediaRedirects)
 }
 
-// newMediaClient creates an HTTP client for fetching client-supplied media URLs: shares the account's request identity and proxy without cookies, resolves target hosts before connecting, only connects to validated public IPs, and tunnels via proxy to the resolved IP.
+// newMediaClient creates an HTTP client for fetching client-supplied media URLs: shares the account's request identity and proxy without cookies, resolves hosts before dialing, allows only public IPs, and tunnels verified IPs through the proxy.
 func newMediaClient(idle time.Duration, proxyURL string, major int) (tls_client.HttpClient, error) {
 	tunnel, err := NewHTTPClient(idle, proxyURL, major)
 	if err != nil {
@@ -219,7 +231,7 @@ func newMediaClient(idle time.Duration, proxyURL string, major int) (tls_client.
 	return &idleClient{HttpClient: client, idle: idle}, nil
 }
 
-// idleClient wraps a tls-client HttpClient to cancel requests after continuous idle with no I/O.
+// idleClient is a tls-client wrapper that cancels requests after idle duration without I/O.
 type idleClient struct {
 	tls_client.HttpClient
 	idle time.Duration
@@ -229,7 +241,7 @@ func (c *idleClient) Do(req *http.Request) (*http.Response, error) {
 	return doIdle(c.HttpClient.Do, req, c.idle)
 }
 
-// publicAddress resolves host and returns the first IP, failing if any resolved address is loopback, private, CGNAT, link-local, multicast, or unspecified.
+// publicAddress resolves host and returns its first IP, failing if any resolved IP is loopback, private, CGNAT, link-local, multicast, or unspecified.
 func publicAddress(ctx context.Context, host string) (netip.Addr, error) {
 	addresses, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 	if err != nil {
@@ -243,7 +255,7 @@ func publicAddress(ctx context.Context, host string) (netip.Addr, error) {
 	return addresses[0].Unmap(), nil
 }
 
-// generatedMediaHeaderOrder is the Chrome stable header order for fetching hops in the generated image download chain.
+// generatedMediaHeaderOrder is the header order used by Chrome stable for generated media fetch hops.
 var generatedMediaHeaderOrder = []string{
 	"sec-ch-ua-full-version-list", "sec-ch-ua-platform", "sec-ch-ua", "sec-ch-ua-bitness",
 	"sec-ch-ua-model", "sec-ch-ua-mobile", "sec-ch-ua-form-factors", "sec-ch-ua-wow64",
@@ -253,7 +265,7 @@ var generatedMediaHeaderOrder = []string{
 	"accept-encoding", "accept-language", "cookie", "priority",
 }
 
-// prepareGeneratedMediaURL aligns generated media URLs with Gemini Web's fetch request, appending =s1024-rj size parameter for generated image preview links.
+// prepareGeneratedMediaURL aligns generated media URLs with Gemini Web's fetch parameters, adding =s1024-rj for generated image previews.
 func prepareGeneratedMediaURL(mediaURL *url.URL) bool {
 	if mediaURL.Scheme != "https" {
 		return false
@@ -273,11 +285,11 @@ func prepareGeneratedMediaURL(mediaURL *url.URL) bool {
 	return true
 }
 
-// parseGeneratedMediaRelay parses the next-hop URL returned by the generated image download chain.
+// parseGeneratedMediaRelay parses the next hop URL returned by a generated image download relay.
 func parseGeneratedMediaRelay(body []byte) (*url.URL, error) {
 	nextURL, err := url.Parse(strings.TrimSpace(string(body)))
 	if err != nil {
-		return nil, fmt.Errorf("parse generated media URL: %w", err)
+		return nil, fmt.Errorf("parse generated media relay URL: %w", err)
 	}
 	host := nextURL.Hostname()
 	allowedHost := host == "lh3.googleusercontent.com" || host == "lh3.google.com" || strings.HasSuffix(host, ".usercontent.google.com")
@@ -287,7 +299,7 @@ func parseGeneratedMediaRelay(body []byte) (*url.URL, error) {
 	return nextURL, nil
 }
 
-// imageDownload holds the generated image entry, conversation IDs, and page state needed for the c8o8Fe "download original image" RPC.
+// imageDownload holds the generated image entry, session identifiers, and page state needed for the Gemini Web c8o8Fe original-image download RPC.
 type imageDownload struct {
 	entry         []any
 	cid           string
@@ -300,7 +312,7 @@ type imageDownload struct {
 	temporaryChat bool
 }
 
-// FetchMediaContent downloads media content, using the web "download original image" flow to fetch the recommended-size original for generated images.
+// FetchMediaContent downloads media content, fetching full-size original images via the Gemini Web c8o8Fe RPC when available.
 func (c *Client) FetchMediaContent(ctx context.Context, media Media) ([]byte, error) {
 	if media.download == nil {
 		return c.FetchMedia(ctx, media.URL)
@@ -322,12 +334,12 @@ func (c *Client) FetchMediaContent(ctx context.Context, media Media) ([]byte, er
 	}
 	downloadURL, ok := stringAt(result, 0)
 	if !ok || downloadURL == "" {
-		return nil, fmt.Errorf("Gemini Web did not return an original image download URL")
+		return nil, fmt.Errorf("Gemini Web returned no original image download URL")
 	}
 	return c.FetchMedia(ctx, downloadURL+"=d-I")
 }
 
-// payload reconstructs the image entry field by field like the web page: token, placeholder URL and variant, category/name/flag/generator/thought-signature, artifact ID and image ID, followed by web source, Temporary Chat flag, and recommended size.
+// payload reconstructs the image entry field by field matching the web UI: token, placeholder URL and variant, category/name/flags/generator/thought signature, artifact ID and image ID, followed by web source, Temporary Chat flag, and recommended size.
 func (d imageDownload) payload() (string, error) {
 	token, _ := stringAt(d.entry, 0, 3, 5)
 	placeholder, _ := stringAt(d.entry, 1, 0)
@@ -366,7 +378,7 @@ func (d imageDownload) payload() (string, error) {
 	return pageJSON([]any{image, []any{d.rid, d.rcid, d.cid, nil, imageID}, 1, temporaryChat, 1})
 }
 
-// jspbBooleans returns a copy with booleans serialized as 1 and 0 to match JSPB serialization on the page.
+// jspbBooleans returns a copy with booleans serialized as 1 and 0, matching web JSPB serialization.
 func jspbBooleans(value any) any {
 	switch typed := value.(type) {
 	case bool:
@@ -385,7 +397,7 @@ func jspbBooleans(value any) any {
 	}
 }
 
-// generatedImageID computes the 16-character image ID (also used for download filenames) from RCID, variant, and image index per page rules.
+// generatedImageID computes the 16-character image ID from RCID, variant, and image index matching the web UI rules (also used for download filenames).
 func generatedImageID(rcid string, variant, index int) string {
 	var hash int32
 	for _, unit := range utf16.Encode([]rune(fmt.Sprintf("%s_%d_%d", rcid, variant, index))) {

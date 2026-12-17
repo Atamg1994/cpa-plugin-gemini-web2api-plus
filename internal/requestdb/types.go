@@ -11,16 +11,16 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/logging"
 )
 
-// ErrRequestBodyNotFound indicates no request body was saved for the request.
+// ErrRequestBodyNotFound indicates that no body was stored for the request.
 var ErrRequestBodyNotFound = errors.New("request body not found")
 
-// UsageDimensions lists dimensions available for usage filtering and grouping; names match columns on requests and rollup tables.
-var UsageDimensions = []string{"model", "account", "protocol", "state"}
+// UsageDimensions lists filterable and groupable usage dimensions, matching column names in request and rollup tables.
+var UsageDimensions = []string{"model", "account", "api_key", "protocol", "state"}
 
 // UsageFilters restricts aggregated requests by dimension; multiple values within a dimension are ORed.
 type UsageFilters map[string][]string
 
-// UsageQuery specifies the time range, bucket size, timezone, filters, and stack dimension for usage stats.
+// UsageQuery specifies the time range, bucket size, timezone, filters, and stack dimension for usage queries.
 type UsageQuery struct {
 	From     time.Time
 	To       time.Time
@@ -38,7 +38,7 @@ type UsageLatency struct {
 	P99MS float64 `json:"p99_ms"`
 }
 
-// UsageStats summarizes outcomes, tokens, and latencies for a set of requests; tool_calls count as succeeded.
+// UsageStats summarizes request counts, tokens, and latencies; succeeded includes tool_calls.
 type UsageStats struct {
 	Requests        int64        `json:"requests"`
 	Succeeded       int64        `json:"succeeded"`
@@ -53,9 +53,13 @@ type UsageStats struct {
 	FirstEvent      UsageLatency `json:"first_event"`
 	QueueAvgMS      float64      `json:"queue_avg_ms"`
 	LastAt          *time.Time   `json:"last_at,omitempty"`
+	NewRequests     int64        `json:"new_requests,omitempty"`
+	DeltaRequests   int64        `json:"delta_requests,omitempty"`
+	BranchRequests  int64        `json:"branch_requests,omitempty"`
+	RebuildRequests int64        `json:"rebuild_requests,omitempty"`
 }
 
-// UsageBucket holds a single time bucket's stats, equivalent Gemini API USD cost, and count of priced requests.
+// UsageBucket holds stats, equivalent Gemini API USD cost, and priced request count for one time bucket.
 type UsageBucket struct {
 	At             time.Time `json:"at"`
 	Cost           float64   `json:"cost"`
@@ -63,7 +67,7 @@ type UsageBucket struct {
 	UsageStats
 }
 
-// UsageGroup holds stats for one dimension value.
+// UsageGroup holds stats for a single dimension value.
 type UsageGroup struct {
 	Key string `json:"key"`
 	UsageStats
@@ -76,7 +80,7 @@ type UsagePair struct {
 	UsageStats
 }
 
-// UsageSeries holds per-bucket request and token counts for one dimension value in a stacked chart; Other aggregates remaining values outside top ranks.
+// UsageSeries holds per-bucket request and token counts for one stacked series; Other merges values outside the top rank.
 type UsageSeries struct {
 	Key      string  `json:"key"`
 	Other    bool    `json:"other,omitempty"`
@@ -84,14 +88,14 @@ type UsageSeries struct {
 	Tokens   []int64 `json:"tokens"`
 }
 
-// UsageRecent summarizes requests and tokens over the last few minutes for current throughput.
+// UsageRecent summarizes recent-window requests and tokens for current throughput calculation.
 type UsageRecent struct {
 	Minutes  int   `json:"minutes"`
 	Requests int64 `json:"requests"`
 	Tokens   int64 `json:"tokens"`
 }
 
-// UsageReport returns summary totals, previous period, current throughput, equivalent cost, bucketed trends, stacked series, breakdowns, and filter options for the usage dashboard.
+// UsageReport returns summary totals, prior period comparison, current throughput, equivalent cost, bucket series, stacked series, breakdowns, and filter options.
 type UsageReport struct {
 	From                   time.Time               `json:"from"`
 	To                     time.Time               `json:"to"`
@@ -111,9 +115,10 @@ type UsageReport struct {
 	Groups                 map[string][]UsageGroup `json:"groups"`
 	Pairs                  []UsagePair             `json:"pairs"`
 	Options                map[string][]string     `json:"options"`
+	APIKeyLabels           map[string]string       `json:"api_key_labels,omitempty"`
 }
 
-// UsageRecordQuery specifies time range, filters, status code, keyword search, and pagination cursor for request records.
+// UsageRecordQuery specifies time range, filters, status code, search keyword, and pagination for request records.
 type UsageRecordQuery struct {
 	From    time.Time
 	To      time.Time
@@ -124,7 +129,7 @@ type UsageRecordQuery struct {
 	Limit   int
 }
 
-// UsageCursor identifies the pagination position for request records; the next page starts with older records after this one.
+// UsageCursor represents a pagination cursor pointing after the last returned record.
 type UsageCursor struct {
 	Time time.Time
 	ID   string
@@ -149,39 +154,45 @@ func decodeUsageCursor(value string) (*UsageCursor, error) {
 	return &UsageCursor{Time: time.UnixMilli(milliseconds).UTC(), ID: id}, nil
 }
 
-// UsageRecord is a ledger entry for a completed request; Model is the requested public model and ProviderModel is the model that actually served it.
+// UsageRecord is a ledger record for a finished request; Model is the requested public model and ProviderModel is the served upstream model.
 type UsageRecord struct {
-	ID              string            `json:"id"`
-	ResponseID      string            `json:"response_id"`
-	Time            time.Time         `json:"time"`
-	Protocol        string            `json:"protocol"`
-	Path            string            `json:"path"`
-	Model           string            `json:"model"`
-	ProviderModel   string            `json:"provider_model"`
-	Thinking        string            `json:"thinking"`
-	Account         string            `json:"account"`
-	Status          int               `json:"status"`
-	State           string            `json:"state"`
-	DurationMS      int64             `json:"duration_ms"`
-	FirstEventMS    int64             `json:"first_event_ms"`
-	QueueMS         int64             `json:"queue_ms"`
-	InputTokens     int64             `json:"input_tokens"`
-	ReasoningTokens int64             `json:"reasoning_tokens"`
-	ReplyTokens     int64             `json:"reply_tokens"`
-	TotalTokens     int64             `json:"total_tokens"`
-	ToolCalls       int               `json:"tool_calls"`
-	Error           string            `json:"error"`
-	Attempts        []logging.Attempt `json:"attempts"`
-	HasBody         bool              `json:"has_body"`
+	ID               string            `json:"id"`
+	ResponseID       string            `json:"response_id"`
+	Time             time.Time         `json:"time"`
+	Protocol         string            `json:"protocol"`
+	Path             string            `json:"path"`
+	Model            string            `json:"model"`
+	ProviderModel    string            `json:"provider_model"`
+	Thinking         string            `json:"thinking"`
+	Account          string            `json:"account"`
+	APIKey           string            `json:"api_key"`
+	APIKeyLabel      string            `json:"api_key_label,omitempty"`
+	Status           int               `json:"status"`
+	State            string            `json:"state"`
+	DurationMS       int64             `json:"duration_ms"`
+	FirstEventMS     int64             `json:"first_event_ms"`
+	QueueMS          int64             `json:"queue_ms"`
+	InputTokens      int64             `json:"input_tokens"`
+	ReasoningTokens  int64             `json:"reasoning_tokens"`
+	ReplyTokens      int64             `json:"reply_tokens"`
+	TotalTokens      int64             `json:"total_tokens"`
+	ToolCalls        int               `json:"tool_calls"`
+	Error            string            `json:"error"`
+	FailureSource    string            `json:"failure_source,omitempty"`
+	Attempts         []logging.Attempt `json:"attempts"`
+	HasBody          bool              `json:"has_body"`
+	ContinuationMode string            `json:"continuation_mode,omitempty"`
+	RebuildReason    string            `json:"rebuild_reason,omitempty"`
+	SentPromptBytes  int64             `json:"sent_prompt_bytes,omitempty"`
 }
 
-// UsageRecordPage is a page of request records in reverse completion order; NextCursor is empty when no older records exist.
+// UsageRecordPage holds a page of request records in reverse completion order; empty NextCursor means no older records remain.
 type UsageRecordPage struct {
 	Items      []UsageRecord `json:"items"`
 	NextCursor string        `json:"next_cursor,omitempty"`
 }
 
-// RequestBody holds the truncated request/response bodies and original byte sizes for a request.
+// RequestBody holds truncated request/response bodies and original byte sizes for a request.
 type RequestBody struct {
 	ID           string    `json:"id"`
 	Time         time.Time `json:"time"`

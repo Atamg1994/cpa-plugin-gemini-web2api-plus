@@ -19,7 +19,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// requestScopeKey is the gin context key storing the account pool and requested model
+// requestScopeKey is the Gin context key storing the account pool and requested model
 const requestScopeKey = "gemini_web2api.scope"
 
 // requestScope holds the account pool and requested model needed to compute Retry-After and redact account IDs in error responses
@@ -28,7 +28,7 @@ type requestScope struct {
 	model string
 }
 
-// bindScope records the request's account pool and model so subsequent 429/503 responses include Retry-After and error bodies redact account IDs
+// bindScope records the request's account pool and model so subsequent 429/503 errors include Retry-After and redact account IDs
 func bindScope(c *gin.Context, pool *balancer.AccountPool, model string) {
 	c.Set(requestScopeKey, requestScope{pool: pool, model: model})
 }
@@ -40,7 +40,7 @@ func scopeOf(c *gin.Context) (requestScope, bool) {
 	return scope, ok && scope.pool != nil
 }
 
-// upstreamStatus maps upstream errors to HTTP status codes: insufficient account context window maps to 400 (request too large), temporary egress IP restriction (1060) maps to 503 so clients retry automatically
+// upstreamStatus maps an upstream error to an HTTP status: account context window exhaustion returns 400 (request too large), and temporary egress IP restriction (1060) returns 503 so clients retry automatically
 func upstreamStatus(err error) int {
 	if errors.Is(err, context.Canceled) {
 		return logging.StatusClientClosed
@@ -63,7 +63,7 @@ func upstreamStatus(err error) int {
 	return http.StatusBadGateway
 }
 
-// openAIUpstreamCode returns the OpenAI error code for an upstream error; upstream input blocking maps to invalid_prompt
+// openAIUpstreamCode returns the OpenAI error code for an upstream error; upstream input filtering maps to invalid_prompt
 func openAIUpstreamCode(err error) string {
 	if isAccountContextError(err) {
 		return "context_length_exceeded"
@@ -93,7 +93,7 @@ func claudeUpstreamType(err error) string {
 	return claudeErrorType(upstreamStatus(err))
 }
 
-// claudeStreamErrorType returns the error event type for an already-started Anthropic stream: 5xx uses overloaded_error (matching Anthropic's in-stream overload error so Claude Code and similar clients retry); others map by status code
+// claudeStreamErrorType returns the error event type for an already-started Anthropic stream: 5xx maps to overloaded_error matching Anthropic's in-stream overload error so clients like Claude Code retry; others map by status code
 func claudeStreamErrorType(err error) string {
 	if upstreamStatus(err) >= http.StatusInternalServerError {
 		return "overloaded_error"
@@ -101,7 +101,7 @@ func claudeStreamErrorType(err error) string {
 	return claudeUpstreamType(err)
 }
 
-// claudeErrorType maps an HTTP status code to an Anthropic error type
+// claudeErrorType returns the Anthropic error type corresponding to an HTTP status code
 func claudeErrorType(status int) string {
 	switch status {
 	case http.StatusBadRequest:
@@ -135,7 +135,7 @@ func geminiUpstreamStatus(err error) string {
 	return geminiStatusName(upstreamStatus(err))
 }
 
-// geminiStatusName maps an HTTP status code to a Google RPC status name
+// geminiStatusName returns the Google RPC status name corresponding to an HTTP status code
 func geminiStatusName(status int) string {
 	switch status {
 	case http.StatusBadRequest, http.StatusRequestEntityTooLarge:
@@ -166,7 +166,7 @@ func geminiStatusName(status int) string {
 	}
 }
 
-// openAIErrorType maps an HTTP status code to an OpenAI error type: invalid_request_error for client errors, requests for rate limits, server_error for 5xx and admin cancellation
+// openAIErrorType returns the OpenAI error type for an HTTP status code: invalid_request_error for client errors, requests for rate limits, and server_error for server errors and admin cancellations
 func openAIErrorType(status int) string {
 	switch {
 	case status == http.StatusTooManyRequests:
@@ -178,14 +178,14 @@ func openAIErrorType(status int) string {
 	}
 }
 
-// writeOpenAIError writes an OpenAI error object with message, type, param, and code
+// writeOpenAIError writes an OpenAI error response with message, type, param, and code fields
 func writeOpenAIError(c *gin.Context, status int, code string, message string) {
 	message = publicMessage(c, message)
 	logging.FromContext(c.Request.Context()).Fail(status, message)
-	c.JSON(status, gin.H{"error": openAIErrorObject(status, code, retryMessage(message, setRetryAfter(c, status)))})
+	c.JSON(status, gin.H{"error": openAIErrorObject(status, code, retryMessage(publicErrorText(status, message), setRetryAfter(c, status)))})
 }
 
-// openAIError represents an OpenAI error object with fields in official order
+// openAIError is the OpenAI error object with fields in official order
 type openAIError struct {
 	Message string  `json:"message"`
 	Type    string  `json:"type"`
@@ -193,7 +193,7 @@ type openAIError struct {
 	Code    string  `json:"code"`
 }
 
-// openAIErrorObject constructs an OpenAI error object
+// openAIErrorObject returns an OpenAI error object
 func openAIErrorObject(status int, code string, message string) openAIError {
 	return openAIError{Message: message, Type: openAIErrorType(status), Code: code}
 }
@@ -203,17 +203,17 @@ func writeClaudeError(c *gin.Context, status int, errorType string, message stri
 	logging.FromContext(c.Request.Context()).Fail(status, message)
 	c.JSON(status, fieldorder.Official("anthropic", gin.H{
 		"type":  "error",
-		"error": gin.H{"type": errorType, "message": retryMessage(message, setRetryAfter(c, status))},
+		"error": gin.H{"type": errorType, "message": retryMessage(publicErrorText(status, message), setRetryAfter(c, status))},
 	}))
 }
 
 func writeGeminiError(c *gin.Context, status int, statusName string, message string) {
 	message = publicMessage(c, message)
 	logging.FromContext(c.Request.Context()).Fail(status, message)
-	c.JSON(status, fieldorder.Official("gemini", gin.H{"error": geminiErrorObject(status, statusName, message, setRetryAfter(c, status))}))
+	c.JSON(status, fieldorder.Official("gemini", gin.H{"error": geminiErrorObject(status, statusName, publicErrorText(status, message), setRetryAfter(c, status))}))
 }
 
-// geminiErrorObject constructs a Gemini error object; when seconds > 0, details includes google.rpc.RetryInfo with that delay
+// geminiErrorObject returns a Gemini error object; when seconds > 0, details includes google.rpc.RetryInfo with that delay
 func geminiErrorObject(status int, statusName string, message string, seconds int) gin.H {
 	object := gin.H{"code": status, "message": message, "status": statusName}
 	if seconds > 0 {
@@ -222,7 +222,7 @@ func geminiErrorObject(status int, statusName string, message string, seconds in
 	return object
 }
 
-// setRetryAfter writes the Retry-After header from retryAfterSeconds on 429/503 responses and returns it, or 0 if no account is cooling down
+// setRetryAfter writes the retryAfterSeconds value to Retry-After on 429/503 responses and returns it; writes nothing and returns 0 when no accounts are in cooldown
 func setRetryAfter(c *gin.Context, status int) int {
 	seconds := retryAfterFor(c, status)
 	if seconds > 0 {
@@ -239,7 +239,7 @@ func retryAfterFor(c *gin.Context, status int) int {
 	return retryAfterSeconds(c)
 }
 
-// retryMessage appends "Please try again in <seconds>s." at the end of message when seconds > 0, matching OpenAI rate-limit phrasing
+// retryMessage appends "Please try again in <seconds>s." at the end of message when seconds > 0, matching OpenAI rate-limit messages
 func retryMessage(message string, seconds int) string {
 	if seconds <= 0 {
 		return message
@@ -250,7 +250,7 @@ func retryMessage(message string, seconds int) string {
 	return message + " Please try again in " + strconv.Itoa(seconds) + "s."
 }
 
-// retryAfterSeconds returns how many seconds until a retried request can be queued, i.e., earliest model cooldown end minus modelRecoveryWindow (at least 1s), or 0 if no accounts are cooling down
+// retryAfterSeconds returns the seconds until a retried request will be queued and accepted (the earliest cooldown expiry for the requested model minus modelRecoveryWindow, minimum 1s), or 0 if no accounts are cooling down
 func retryAfterSeconds(c *gin.Context) int {
 	scope, ok := scopeOf(c)
 	if !ok {
@@ -260,10 +260,10 @@ func retryAfterSeconds(c *gin.Context) int {
 	if until.IsZero() {
 		return 0
 	}
-	return max(int(math.Ceil((time.Until(until) - modelRecoveryWindow).Seconds())), 1)
+	return max(int(math.Ceil((time.Until(until) - recoveryWindow(scope.pool)).Seconds())), 1)
 }
 
-// responsesErrorCode returns the Responses failure error code: rate limits, context overflow, and input blocks use OpenAI codes; others use server_error
+// responsesErrorCode returns the error code for a Responses failed object: rate limits, context overflow, and blocked input use OpenAI error codes, and all others use server_error
 func responsesErrorCode(err error) string {
 	if code := openAIUpstreamCode(err); code == "rate_limit_exceeded" || code == "context_length_exceeded" || code == "invalid_prompt" {
 		return code
@@ -271,7 +271,7 @@ func responsesErrorCode(err error) string {
 	return "server_error"
 }
 
-// responsesFailure records a post-headers streaming failure and returns the error object for response.failed
+// responsesFailure records a failure after streaming headers have been sent and returns the error object for response.failed
 func responsesFailure(c *gin.Context, err error) gin.H {
 	return gin.H{"code": responsesErrorCode(err), "message": streamFailure(c, err).Error()}
 }
@@ -279,7 +279,7 @@ func responsesFailure(c *gin.Context, err error) gin.H {
 // upstreamURLPattern matches the HTTP method and URL prefix in Go HTTP client errors
 var upstreamURLPattern = regexp.MustCompile(`(?:Get|Post|Put|Delete|Head) "https?://[^"]*": `)
 
-// upstreamQueryPattern matches the query string of a URL, which contains f.sid, _reqid, and signature parameters
+// upstreamQueryPattern matches URL query strings containing f.sid, _reqid, and signature parameters
 var upstreamQueryPattern = regexp.MustCompile(`(https?://[^\s"?]+)\?[^\s"]*`)
 
 // publicMessage strips upstream request URLs, query strings, and account IDs from error text
@@ -309,7 +309,7 @@ func replaceWord(text string, word string, replacement string) string {
 	}
 }
 
-// serverErrorPrefix returns the official API English prefix for 5xx error messages, or empty for other statuses
+// serverErrorPrefix returns the official English API prefix for 5xx error text, or an empty string for other statuses
 func serverErrorPrefix(status int) string {
 	switch {
 	case status == http.StatusServiceUnavailable:
@@ -322,14 +322,19 @@ func serverErrorPrefix(status int) string {
 	return ""
 }
 
-// streamFailure records a post-headers streaming failure and returns an error with upstream URLs, query strings, and account IDs redacted, prefixed for 5xx and suffixed with retry seconds for 429/503
+// publicErrorText prepends the official English API prefix to public 5xx error text
+func publicErrorText(status int, message string) string {
+	return serverErrorPrefix(status) + message
+}
+
+// streamFailure records a failure after streaming headers have been sent and returns the error with upstream URLs, query strings, and account IDs stripped; 5xx errors start with the official English prefix, and 429/503 errors append the retry delay in seconds
 func streamFailure(c *gin.Context, err error) error {
 	status := upstreamStatus(err)
 	logging.FromContext(c.Request.Context()).Fail(status, err.Error())
-	return errors.New(retryMessage(serverErrorPrefix(status)+publicMessage(c, err.Error()), retryAfterFor(c, status)))
+	return errors.New(retryMessage(publicErrorText(status, publicMessage(c, err.Error())), retryAfterFor(c, status)))
 }
 
-// unavailableCapability returns an explanation that Gemini Web does not provide the requested capability
+// unavailableCapability returns a message explaining that Gemini Web does not provide a given capability
 func unavailableCapability(capability string) string {
 	return fmt.Sprintf("Gemini Web does not provide %s; this service only exposes capabilities that the Gemini web app can perform", capability)
 }

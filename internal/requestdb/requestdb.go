@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,44 +26,48 @@ import (
 // BodyLimit is the maximum number of bytes stored per request or response body.
 const BodyLimit = 64 << 10
 
-// usageRetention is the retention period for usage records and rollups.
+// usageRetention is how long request records and rollups are retained.
 const usageRetention = 90 * 24 * time.Hour
 
 // bodyRetention is the maximum number of recent request bodies retained.
 const bodyRetention = 1000
 
-// responseRetention is the retention period for stored Responses, matching OpenAI's 30-day retention.
+// responseRetention is how long stored Responses are retained, matching OpenAI's 30-day retention.
 const responseRetention = 30 * 24 * time.Hour
 
-// GeneratedRetention is the retention period for generated videos and thumbnails from creation time, matching Gemini API's 2-day server retention.
+// GeneratedRetention is how long generated videos and thumbnails are retained, matching Gemini API's 2-day server retention.
 const GeneratedRetention = 48 * time.Hour
 
-// FilesLimit is the total byte cap for the files directory; oldest files are removed when exceeded.
+// FilesLimit is the total byte cap for the files directory; oldest files are pruned when exceeded.
 const FilesLimit = 4 << 30
 
-// pruneInterval is the interval for pruning expired data and reclaiming free pages.
+// pruneInterval is how often expired data is pruned and free pages reclaimed.
 const pruneInterval = time.Hour
 
-// batchLimit is the maximum number of records coalesced into a single write transaction.
+// batchLimit is the maximum number of records merged into a single write transaction.
 const batchLimit = 256
 
-// commitWindow is how long the writer goroutine waits after receiving a record to coalesce subsequent ones.
+// commitWindow is how long the writer goroutine waits after receiving a record to coalesce subsequent writes.
 const commitWindow = 200 * time.Millisecond
 
-// queueLimit is the maximum number of queued writes; new records are dropped when full.
+// queueLimit is the maximum number of pending writes before new items are dropped.
 const queueLimit = 4096
 
-// hourMS is the number of milliseconds in one hour.
+// hourMS is the number of milliseconds in an hour.
 const hourMS = int64(time.Hour / time.Millisecond)
 
-// rollupColumns defines columns shared by the hourly and local-day rollup tables; start is the bucket start timestamp.
+// rollupColumns defines the columns for the hourly and local-day rollup tables; start is the bucket start timestamp.
 const rollupColumns = `
  start INTEGER NOT NULL, model TEXT NOT NULL, account TEXT NOT NULL, protocol TEXT NOT NULL,
- state TEXT NOT NULL, status INTEGER NOT NULL, requests INTEGER NOT NULL,
+ api_key TEXT NOT NULL, state TEXT NOT NULL, status INTEGER NOT NULL, requests INTEGER NOT NULL,
+ new_requests INTEGER NOT NULL DEFAULT 0, delta_requests INTEGER NOT NULL DEFAULT 0, branch_requests INTEGER NOT NULL DEFAULT 0, rebuild_requests INTEGER NOT NULL DEFAULT 0,
  input_tokens INTEGER NOT NULL, reasoning_tokens INTEGER NOT NULL, reply_tokens INTEGER NOT NULL, total_tokens INTEGER NOT NULL,
  duration_ms INTEGER NOT NULL, first_event_ms INTEGER NOT NULL, first_events INTEGER NOT NULL, queue_ms INTEGER NOT NULL,
  duration_hist BLOB NOT NULL, first_event_hist BLOB NOT NULL, last_time INTEGER NOT NULL,
- PRIMARY KEY (start, model, account, protocol, state, status)`
+ PRIMARY KEY (start, model, account, protocol, api_key, state, status)`
+
+// rollupTables lists derived rollup tables that can be rebuilt from requests.
+var rollupTables = []string{"hours", "days"}
 
 const schema = `
 CREATE TABLE IF NOT EXISTS requests (
@@ -71,11 +76,13 @@ CREATE TABLE IF NOT EXISTS requests (
  status INTEGER NOT NULL, state TEXT NOT NULL, duration_ms INTEGER NOT NULL, first_event_ms INTEGER NOT NULL, queue_ms INTEGER NOT NULL,
  input_tokens INTEGER NOT NULL, reasoning_tokens INTEGER NOT NULL, reply_tokens INTEGER NOT NULL,
  total_tokens INTEGER NOT NULL, tool_calls INTEGER NOT NULL, error TEXT NOT NULL, attempts TEXT NOT NULL,
- thinking TEXT NOT NULL DEFAULT '');
+ thinking TEXT NOT NULL DEFAULT '', api_key TEXT NOT NULL DEFAULT '', failure_source TEXT NOT NULL DEFAULT '',
+ continuation_mode TEXT NOT NULL DEFAULT '', rebuild_reason TEXT NOT NULL DEFAULT '', sent_prompt_bytes INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS requests_time ON requests(time);
 CREATE INDEX IF NOT EXISTS requests_model_time ON requests(model, time);
 CREATE INDEX IF NOT EXISTS requests_account_time ON requests(account, time);
 CREATE INDEX IF NOT EXISTS requests_state_time ON requests(state, time);
+CREATE TABLE IF NOT EXISTS api_keys (id TEXT PRIMARY KEY, mask TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS hours (` + rollupColumns + `) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS days (` + rollupColumns + `) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS request_bodies (
@@ -109,7 +116,7 @@ CREATE TABLE IF NOT EXISTS logs (
 CREATE INDEX IF NOT EXISTS logs_time ON logs(time);
 CREATE INDEX IF NOT EXISTS logs_request_id ON logs(request_id);`
 
-// Body holds captured request/response body bytes and their original sizes.
+// Body holds captured request and response bodies and their original byte lengths.
 type Body struct {
 	Request      []byte
 	RequestSize  int64
@@ -117,7 +124,7 @@ type Body struct {
 	ResponseSize int64
 }
 
-// write is a usage record, body, session batch, or log queued for the writer goroutine; when flushed is non-nil, it signals completion after committing prior queued items.
+// write represents a usage record, body, session, or log item for the writer goroutine; when flushed is non-nil, it closes after all prior queued items commit.
 type write struct {
 	info     *logging.RequestInfo
 	body     *RequestBody
@@ -126,10 +133,10 @@ type write struct {
 	flushed  chan struct{}
 }
 
-// readConnections is the pool size for the read-only SQLite pool.
+// readConnections is the pool size for read-only SQLite connections.
 const readConnections = 4
 
-// Store serially batches writes to the request ledger and rollups and serves aggregate and detail queries; db is a single-connection writer pool and reads is a read-only pool.
+// Store batches writes to the request ledger and rollups and serves aggregate and record queries; db is a single-writer pool and reads is a read-only pool.
 type Store struct {
 	db      *sql.DB
 	reads   *sql.DB
@@ -139,7 +146,7 @@ type Store struct {
 	dropped atomic.Int64
 	mu      sync.RWMutex
 	closed  bool
-	// startLog is the highest log sequence number present when the store was opened.
+	// startLog is the highest log sequence number already stored when the database was opened.
 	startLog int64
 }
 
@@ -149,17 +156,18 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	options := url.Values{"_pragma": {"busy_timeout(10000)", "journal_mode(WAL)", "synchronous(NORMAL)", "journal_size_limit(524288)"}}
-	dsn := "file:" + filepath.ToSlash(path) + "?" + options.Encode()
+	dsn := fileURI(path) + "?" + options.Encode()
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
 	if err := useIncrementalVacuum(db); err != nil {
-		return nil, errors.Join(fmt.Errorf("initialize request db: %w", err), db.Close())
+		return nil, errors.Join(fmt.Errorf("initialize request ledger: %w", err), db.Close())
 	}
-	if err := applySchema(db); err != nil {
-		return nil, errors.Join(fmt.Errorf("initialize request db: %w", err), db.Close())
+	stale, err := applySchema(db, rollupTables...)
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("initialize request ledger: %w", err), db.Close())
 	}
 	reads, err := sql.Open("sqlite", dsn+"&_query_only=1")
 	if err != nil {
@@ -169,7 +177,21 @@ func Open(path string) (*Store, error) {
 	reads.SetMaxIdleConns(readConnections)
 	store := &Store{db: db, reads: reads, writes: make(chan write, queueLimit), done: make(chan struct{})}
 	if err := db.QueryRow(`SELECT COALESCE(MAX(seq), 0) FROM logs`).Scan(&store.startLog); err != nil {
-		return nil, errors.Join(fmt.Errorf("initialize request db: %w", err), reads.Close(), db.Close())
+		return nil, errors.Join(fmt.Errorf("initialize request ledger: %w", err), reads.Close(), db.Close())
+	}
+	if empty, err := store.emptyRollups(); err != nil {
+		return nil, errors.Join(fmt.Errorf("rebuild rollups: %w", err), reads.Close(), db.Close())
+	} else {
+		for _, table := range empty {
+			if !slices.Contains(stale, table) {
+				stale = append(stale, table)
+			}
+		}
+	}
+	if len(stale) > 0 {
+		if err := store.rebuildRollups(stale); err != nil {
+			return nil, errors.Join(fmt.Errorf("rebuild rollups: %w", err), reads.Close(), db.Close())
+		}
 	}
 	if err := store.alignDays(); err != nil {
 		return nil, errors.Join(fmt.Errorf("rebuild local-day rollups: %w", err), reads.Close(), db.Close())
@@ -179,7 +201,7 @@ func Open(path string) (*Store, error) {
 	return store, nil
 }
 
-// Close flushes queued writes and closes the database.
+// Close flushes queued writes and closes the database connections.
 func (store *Store) Close() error {
 	if store == nil {
 		return nil
@@ -196,36 +218,36 @@ func (store *Store) Close() error {
 	return errors.Join(store.reads.Close(), store.db.Close())
 }
 
-// SetBodyCapture enables or disables storing request and response bodies.
+// SetBodyCapture configures whether request and response bodies are stored.
 func (store *Store) SetBodyCapture(enabled bool) {
 	if store != nil {
 		store.capture.Store(enabled)
 	}
 }
 
-// BodyCapture reports whether request and response bodies are stored.
+// BodyCapture reports whether request and response body capture is enabled.
 func (store *Store) BodyCapture() bool {
 	return store != nil && store.capture.Load()
 }
 
-// Record enqueues usage for a finished request and optionally truncated bodies up to BodyLimit without waiting for disk flush.
+// Record asynchronously enqueues a finished request's usage record and, if body is non-nil, its body truncated to BodyLimit.
 func (store *Store) Record(info logging.RequestInfo, body *Body) {
 	item := write{info: &info}
 	if body != nil {
 		item.body = &RequestBody{
-			ID: info.ID, Time: finishedAt(&info).UTC(), Request: truncate(body.Request), RequestSize: body.RequestSize,
-			Response: truncate(body.Response), ResponseSize: body.ResponseSize,
+			ID: info.ID, Time: finishedAt(&info).UTC(), Request: truncate(body.Request, body.RequestSize), RequestSize: body.RequestSize,
+			Response: truncate(body.Response, body.ResponseSize), ResponseSize: body.ResponseSize,
 		}
 	}
 	store.enqueue(item)
 }
 
-// finishedAt returns the request completion time.
+// finishedAt returns the request's completion timestamp.
 func finishedAt(info *logging.RequestInfo) time.Time {
 	return info.StartedAt.Add(time.Duration(info.DurationMS) * time.Millisecond)
 }
 
-// usageOf returns the request's token usage, or zero if absent.
+// usageOf returns the request's token usage, or zero if unset.
 func usageOf(info *logging.RequestInfo) logging.Usage {
 	if info.Usage == nil {
 		return logging.Usage{}
@@ -233,12 +255,56 @@ func usageOf(info *logging.RequestInfo) logging.Usage {
 	return *info.Usage
 }
 
-// truncate returns up to the first BodyLimit bytes of data.
-func truncate(data []byte) string {
-	return string(data[:min(len(data), BodyLimit)])
+// uriEscaper escapes reserved characters in SQLite file URI paths.
+var uriEscaper = strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23")
+
+// fileURI returns an escaped SQLite file URI for path.
+func fileURI(path string) string {
+	return "file:" + uriEscaper.Replace(filepath.ToSlash(path))
 }
 
-// enqueue submits a write to the writer goroutine, counting drops when the queue is full instead of blocking the request.
+// truncate returns up to the first BodyLimit bytes, trimming any incomplete trailing UTF-8 sequence when truncated.
+func truncate(data []byte, total int64) string {
+	truncated := total > int64(len(data))
+	if len(data) > BodyLimit {
+		data = data[:BodyLimit]
+		truncated = true
+	}
+	if truncated {
+		data = trimIncompleteUTF8(data)
+	}
+	return string(data)
+}
+
+// trimIncompleteUTF8 strips any incomplete multi-byte UTF-8 sequence at the end of data.
+func trimIncompleteUTF8(data []byte) []byte {
+	n := len(data)
+	if n == 0 || data[n-1] < 0x80 {
+		return data
+	}
+	start := n - 1
+	for start > 0 && n-start < 4 && data[start]&0xc0 == 0x80 {
+		start--
+	}
+	lead := data[start]
+	var width int
+	switch {
+	case lead&0xe0 == 0xc0:
+		width = 2
+	case lead&0xf0 == 0xe0:
+		width = 3
+	case lead&0xf8 == 0xf0:
+		width = 4
+	default:
+		return data
+	}
+	if n-start < width {
+		return data[:start]
+	}
+	return data
+}
+
+// enqueue submits an item to the writer goroutine, counting drops rather than blocking if the queue is full.
 func (store *Store) enqueue(item write) {
 	if store == nil {
 		return
@@ -255,7 +321,7 @@ func (store *Store) enqueue(item write) {
 	}
 }
 
-// run coalesces records arriving within commitWindow into a single transaction, flushes early on flush requests before queries, and prunes expired data every pruneInterval.
+// run coalesces items arriving within commitWindow into single transactions, commits early on flush requests, and prunes expired data every pruneInterval.
 func (store *Store) run() {
 	defer close(store.done)
 	store.prune()
@@ -296,7 +362,7 @@ func (store *Store) run() {
 	}
 }
 
-// flush waits until previously queued writes are committed so queries see finished requests.
+// flush waits until all previously queued writes have committed so queries observe finished requests.
 func (store *Store) flush() {
 	store.mu.RLock()
 	if store.closed {
@@ -322,34 +388,36 @@ func (store *Store) flush() {
 	}
 }
 
-// commit writes a batch of records, logging write errors and dropped queue entries.
+// commit writes a batch of records and logs any write errors or dropped queue items.
 func (store *Store) commit(batch []write) {
 	if err := store.write(batch); err != nil {
-		logging.Error(logging.SourceService, "request db write failed", "records", len(batch), "error", err)
+		logging.Error(logging.SourceService, "failed to write request ledger", "records", len(batch), "error", err)
 	}
 	if dropped := store.dropped.Swap(0); dropped > 0 {
-		logging.Warn(logging.SourceService, "request db write queue full", "dropped", dropped)
+		logging.Warn(logging.SourceService, "request ledger write queue full", "dropped", dropped)
 	}
 }
 
-// rollupKey is the primary key of a rollup table.
+// rollupKey is the primary key for rollup tables.
 type rollupKey struct {
 	start    int64
 	model    string
 	account  string
 	protocol string
+	apiKey   string
 	state    string
 	status   int
 }
 
-// keyOf returns the rollup key for an entry at the given bucket start.
+// keyOf builds the rollupKey for entry under the given bucket start timestamp.
 func keyOf(start int64, value *entry) rollupKey {
 	return rollupKey{
-		start: start, model: value.model, account: value.account, protocol: value.protocol, state: value.state, status: value.status,
+		start: start, model: value.model, account: value.account, protocol: value.protocol,
+		apiKey: value.apiKey, state: value.state, status: value.status,
 	}
 }
 
-// collect accumulates an entry into the matching rollup, copying on first sight.
+// collect accumulates value into the matching rollupKey entry, cloning on first insertion.
 func collect(target map[rollupKey]*entry, key rollupKey, value *entry) {
 	if current := target[key]; current != nil {
 		current.combine(value)
@@ -360,7 +428,7 @@ func collect(target map[rollupKey]*entry, key rollupKey, value *entry) {
 	target[key] = copied
 }
 
-// write persists records and sessions, updates hourly and local-day rollups, and trims stored bodies within a single transaction.
+// write persists records and sessions, updates hourly and local-day rollups, and prunes excess bodies within one transaction.
 func (store *Store) write(batch []write) (err error) {
 	tx, err := store.db.Begin()
 	if err != nil {
@@ -384,12 +452,17 @@ func (store *Store) write(batch []write) (err error) {
 				return err
 			}
 			usage := usageOf(info)
-			result, err := tx.Exec(`INSERT OR IGNORE INTO requests (id,time,protocol,path,model,provider_model,response_id,account,status,state,duration_ms,first_event_ms,queue_ms,input_tokens,reasoning_tokens,reply_tokens,total_tokens,tool_calls,error,attempts,thinking) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			result, err := tx.Exec(`INSERT OR IGNORE INTO requests (id,time,protocol,path,model,provider_model,response_id,account,status,state,duration_ms,first_event_ms,queue_ms,input_tokens,reasoning_tokens,reply_tokens,total_tokens,tool_calls,error,attempts,thinking,api_key,failure_source,continuation_mode,rebuild_reason,sent_prompt_bytes) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 				info.ID, finishedAt(info).UnixMilli(), info.Protocol, info.Path, info.Model, info.ProviderModel, info.ResponseID,
 				info.Account, info.Status, info.State, info.DurationMS, info.FirstEventMS, info.QueueMS,
-				usage.InputTokens, usage.ReasoningTokens, usage.ReplyTokens, usage.TotalTokens, info.ToolCalls, info.Error, string(encoded), info.Thinking)
+				usage.InputTokens, usage.ReasoningTokens, usage.ReplyTokens, usage.TotalTokens, info.ToolCalls, info.Error, string(encoded), info.Thinking, info.APIKey, info.FailureSource, info.ContinuationMode, info.RebuildReason, info.SentPromptBytes)
 			if err != nil {
 				return err
+			}
+			if info.APIKey != "" && info.APIKeyMask != "" {
+				if _, err := tx.Exec(`INSERT OR REPLACE INTO api_keys (id, mask) VALUES (?, ?)`, info.APIKey, info.APIKeyMask); err != nil {
+					return err
+				}
 			}
 			if inserted, err := result.RowsAffected(); err != nil {
 				return err
@@ -446,15 +519,16 @@ func (store *Store) write(batch []write) (err error) {
 	return tx.Commit()
 }
 
-// mergeRollup merges a batch rollup entry into an existing row with the same key.
+// mergeRollup merges a batch entry with any existing row for key in table.
 func mergeRollup(tx *sql.Tx, table string, key rollupKey, value *entry) error {
 	existing := &entry{}
 	var durations, firstEvents []byte
-	err := tx.QueryRow(`SELECT requests, input_tokens, reasoning_tokens, reply_tokens, total_tokens, duration_ms, first_event_ms,
+	err := tx.QueryRow(`SELECT requests, new_requests, delta_requests, branch_requests, rebuild_requests, input_tokens, reasoning_tokens, reply_tokens, total_tokens, duration_ms, first_event_ms,
  first_events, queue_ms, duration_hist, first_event_hist, last_time FROM `+table+`
- WHERE start=? AND model=? AND account=? AND protocol=? AND state=? AND status=?`,
-		key.start, key.model, key.account, key.protocol, key.state, key.status).Scan(
-		&existing.requests, &existing.inputTokens, &existing.reasoningTokens, &existing.replyTokens, &existing.totalTokens,
+ WHERE start=? AND model=? AND account=? AND protocol=? AND api_key=? AND state=? AND status=?`,
+		key.start, key.model, key.account, key.protocol, key.apiKey, key.state, key.status).Scan(
+		&existing.requests, &existing.newRequests, &existing.deltaRequests, &existing.branchRequests, &existing.rebuildRequests,
+		&existing.inputTokens, &existing.reasoningTokens, &existing.replyTokens, &existing.totalTokens,
 		&existing.durationMS, &existing.firstEventMS, &existing.firstEvents, &existing.queueMS, &durations, &firstEvents, &existing.lastTime)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
@@ -469,15 +543,110 @@ func mergeRollup(tx *sql.Tx, table string, key rollupKey, value *entry) error {
 		}
 		value.combine(existing)
 	}
-	_, err = tx.Exec(`INSERT OR REPLACE INTO `+table+` VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		key.start, key.model, key.account, key.protocol, key.state, key.status, value.requests,
+	_, err = tx.Exec(`INSERT OR REPLACE INTO `+table+` VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		key.start, key.model, key.account, key.protocol, key.apiKey, key.state, key.status, value.requests,
+		value.newRequests, value.deltaRequests, value.branchRequests, value.rebuildRequests,
 		value.inputTokens, value.reasoningTokens, value.replyTokens, value.totalTokens,
 		value.durationMS, value.firstEventMS, value.firstEvents, value.queueMS,
 		value.duration.encode(), value.firstEvent.encode(), value.lastTime)
 	return err
 }
 
-// prune deletes expired data and reclaims free pages: requests and rollups are kept from the local-day start of the cutoff so all tiers cover the same span; Responses, videos, and files follow their respective retention periods.
+// emptyRollups returns rollup table names that are empty while requests is non-empty.
+func (store *Store) emptyRollups() ([]string, error) {
+	var hasRequests int
+	if err := store.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM requests LIMIT 1)`).Scan(&hasRequests); err != nil || hasRequests == 0 {
+		return nil, err
+	}
+	var empty []string
+	for _, table := range rollupTables {
+		var hasRows int
+		if err := store.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM ` + table + ` LIMIT 1)`).Scan(&hasRows); err != nil {
+			return nil, err
+		}
+		if hasRows == 0 {
+			empty = append(empty, table)
+		}
+	}
+	return empty, nil
+}
+
+// rebuildRollups recomputes the specified derived rollup tables (hours, days) from requests.
+func (store *Store) rebuildRollups(tables []string) (err error) {
+	wantHours := slices.Contains(tables, "hours")
+	wantDays := slices.Contains(tables, "days")
+	if !wantHours && !wantDays {
+		return nil
+	}
+	hours, days := map[rollupKey]*entry{}, map[rollupKey]*entry{}
+	rows, err := store.reads.Query(`SELECT time, model, account, protocol, api_key, state, status,
+ duration_ms, first_event_ms, queue_ms, input_tokens, reasoning_tokens, reply_tokens, total_tokens, continuation_mode FROM requests`)
+	if err != nil {
+		return err
+	}
+	value := &entry{requests: 1}
+	var duration, firstEvent [1]bucketCount
+	var contMode string
+	for rows.Next() {
+		if err := rows.Scan(&value.time, &value.model, &value.account, &value.protocol, &value.apiKey, &value.state, &value.status,
+			&value.durationMS, &value.firstEventMS, &value.queueMS, &value.inputTokens, &value.reasoningTokens, &value.replyTokens,
+			&value.totalTokens, &contMode); err != nil {
+			return errors.Join(err, rows.Close())
+		}
+		setEntryContinuation(value, contMode)
+		value.lastTime = value.time
+		duration[0] = bucketCount{bucket: histogramBucket(value.durationMS), count: 1}
+		value.duration, value.firstEvent, value.firstEvents = duration[:], nil, 0
+		if value.firstEventMS > 0 {
+			firstEvent[0] = bucketCount{bucket: histogramBucket(value.firstEventMS), count: 1}
+			value.firstEvent, value.firstEvents = firstEvent[:], 1
+		} else {
+			value.firstEventMS = 0
+		}
+		if wantHours {
+			collect(hours, keyOf(floorDiv(value.time, hourMS)*hourMS, value), value)
+		}
+		if wantDays {
+			day, _ := localDay(value.time)
+			collect(days, keyOf(day, value), value)
+		}
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	tx, err := store.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, tx.Rollback())
+		}
+	}()
+	if wantHours {
+		if _, err := tx.Exec(`DELETE FROM hours`); err != nil {
+			return err
+		}
+		for key, item := range hours {
+			if err := mergeRollup(tx, "hours", key, item); err != nil {
+				return err
+			}
+		}
+	}
+	if wantDays {
+		if _, err := tx.Exec(`DELETE FROM days`); err != nil {
+			return err
+		}
+		for key, item := range days {
+			if err := mergeRollup(tx, "days", key, item); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
+}
+
+// prune deletes expired data and reclaims free pages: requests, rollups, and logs retain from the start of the cutoff local day so every tier covers the same range; responses, videos, and files use their own retention periods.
 func (store *Store) prune() {
 	now := time.Now()
 	day, _ := localDay(now.Add(-usageRetention).UnixMilli())
@@ -491,11 +660,11 @@ func (store *Store) prune() {
 	store.purgeFiles(context.Background())
 	reclaimErr := reclaim(context.Background(), store.db)
 	if err := errors.Join(requestsErr, hoursErr, daysErr, logsErr, responsesErr, videosErr, reclaimErr); err != nil {
-		logging.Error(logging.SourceService, "request db prune failed", "error", err)
+		logging.Error(logging.SourceService, "failed to prune request ledger", "error", err)
 	}
 }
 
-// alignDays rebuilds all local-day rollups from hourly rollups and raw records if existing day starts do not match the current server timezone.
+// alignDays rebuilds all local-day rollups from hourly rollups and raw records if day bucket starts do not match the current server timezone.
 func (store *Store) alignDays() (err error) {
 	rows, err := store.db.Query(`SELECT start FROM days GROUP BY start`)
 	if err != nil {
@@ -552,7 +721,7 @@ func (store *Store) alignDays() (err error) {
 	return nil
 }
 
-// RequestBody returns the saved truncated request/response bodies for a request.
+// RequestBody returns the stored truncated request/response body for id.
 func (store *Store) RequestBody(ctx context.Context, id string) (RequestBody, error) {
 	store.flush()
 	body := RequestBody{ID: id}
@@ -576,8 +745,14 @@ func (store *Store) RequestBody(ctx context.Context, id string) (RequestBody, er
 	return body, nil
 }
 
-// gzipWriters reuses gzip writers for body compression.
-var gzipWriters = sync.Pool{New: func() any { return gzip.NewWriter(nil) }}
+// gzipWriters pools stateless gzip writers for body compression.
+var gzipWriters = sync.Pool{New: func() any {
+	writer, err := gzip.NewWriterLevel(nil, gzip.StatelessCompression)
+	if err != nil {
+		return gzip.NewWriter(nil)
+	}
+	return writer
+}}
 
 // compress gzip-compresses a body payload.
 func compress(data []byte) []byte {
@@ -590,7 +765,7 @@ func compress(data []byte) []byte {
 	return buffer.Bytes()
 }
 
-// decompress gunzips a compressed body payload.
+// decompress inflates a gzip-compressed body payload.
 func decompress(data []byte) ([]byte, error) {
 	reader, err := gzip.NewReader(bytes.NewReader(data))
 	if err != nil {
@@ -599,7 +774,7 @@ func decompress(data []byte) ([]byte, error) {
 	return io.ReadAll(reader)
 }
 
-// floorDiv returns integer division rounded toward negative infinity.
+// floorDiv performs integer division rounding toward negative infinity.
 func floorDiv(value, divisor int64) int64 {
 	quotient := value / divisor
 	if value%divisor != 0 && (value < 0) != (divisor < 0) {

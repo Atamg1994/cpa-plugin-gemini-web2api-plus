@@ -24,7 +24,7 @@ const (
 
 var slugPattern = regexp.MustCompile(`[^a-z0-9]+`)
 
-// pendingImport holds a validated auth state to be written to path and the proxy used for validation; when path is empty, it is written to output/<id>/storage-state.json after verifying the homepage email.
+// pendingImport holds a validated auth state to be written to path along with the validation proxy; when path is empty, it is written under output/<id>/storage-state.json after discovering the account email.
 type pendingImport struct {
 	state        auth.StorageState
 	path         string
@@ -42,7 +42,7 @@ type CookieImportOptions struct {
 	AuthUser     int
 }
 
-// ImportCookies creates an account state from cookie text, returning the state file path and model count; if ID is empty, it is derived from the homepage email after verification.
+// ImportCookies builds and verifies an account state from cookie text, returning the state file path and model count; if ID is empty, it is derived from the account email after verification.
 func ImportCookies(ctx context.Context, options CookieImportOptions) (string, int, error) {
 	id := ""
 	if strings.TrimSpace(options.ID) != "" {
@@ -85,14 +85,11 @@ func ImportCookies(ctx context.Context, options CookieImportOptions) (string, in
 	return paths[0], modelCount, nil
 }
 
-// importIdentity returns the account identity written to path and the proxy used for import requests: if the account was already imported, it inherits its disabled flag, Chrome version, pairing renewal digest, and unset fixed proxy; new accounts get a Chrome version proportionally from the pool.
+// importIdentity resolves the account metadata to persist at path and the proxy for import validation, inheriting prior email, disabled flag, pairing renewal digest, and fixed proxy if already imported.
 func importIdentity(path string, metadata auth.Metadata, fallback string) (auth.Metadata, string, error) {
 	metadata.Proxy = strings.TrimSpace(metadata.Proxy)
 	if path != "" {
 		metadata = auth.Inherit(path, metadata)
-	}
-	if !gemini.IsChromeVersion(metadata.Chrome) {
-		metadata.Chrome = gemini.PickChromeVersion()
 	}
 	fixed, requestProxy, err := importProxies(metadata.Proxy, fallback)
 	metadata.Proxy = fixed
@@ -111,7 +108,7 @@ func importProxies(proxy string, fallback string) (string, string, error) {
 	return fixed, cmp.Or(fixed, fallback), nil
 }
 
-// withImportProxyHint attaches host-proxy troubleshooting guidance when an import fails due to a connection or timeout error via a loopback proxy inside a container.
+// withImportProxyHint attaches host-proxy troubleshooting guidance when a loopback proxy fails with a connection or timeout error inside a container.
 func withImportProxyHint(proxyURL string, err error) error {
 	if errors.Is(err, gemini.ErrTransport) || errors.Is(err, context.DeadlineExceeded) {
 		return proxypool.WithLoopbackHint(proxyURL, err)
@@ -137,7 +134,7 @@ func ValidateProxy(value string) (string, error) {
 	}
 }
 
-// validateAndWriteImports validates each account via homepage, model catalog, and usage requests, writes auth states after all pass, and returns the state file paths and model count.
+// validateAndWriteImports verifies each account against the home page, model catalog, and usage endpoints, then writes all auth state files and returns their paths and model count.
 func validateAndWriteImports(ctx context.Context, pending []pendingImport) ([]string, int, error) {
 	models := make(map[string]struct{})
 	for index := range pending {
@@ -148,7 +145,7 @@ func validateAndWriteImports(ctx context.Context, pending []pendingImport) ([]st
 			Cookies:  auth.GeminiCookies(item.state.Cookies),
 			Language: item.state.Metadata.Language,
 			AuthUser: item.state.Metadata.AuthUser,
-			Chrome:   item.state.Metadata.Chrome,
+			Chrome:   gemini.ChromeVersion(sourceID),
 			Save: func(cookies []gemini.Cookie) error {
 				item.state.Cookies = auth.StateCookies(cookies)
 				return nil
@@ -174,7 +171,7 @@ func validateAndWriteImports(ctx context.Context, pending []pendingImport) ([]st
 		if item.state.Metadata.ID == "" {
 			id := AccountID(email)
 			if id == "" {
-				return nil, 0, fmt.Errorf("could not detect account email from homepage; please specify an account name")
+				return nil, 0, fmt.Errorf("could not detect account email from home page; please specify an account name")
 			}
 			item.state.Metadata.ID = id
 			item.path = filepath.Join(item.output, id, storageFileName)
@@ -198,12 +195,12 @@ func validateAndWriteImports(ctx context.Context, pending []pendingImport) ([]st
 	return paths, len(models), nil
 }
 
-// AccountID derives an account ID from an email address.
+// AccountID derives a normalized account ID from an email address.
 func AccountID(email string) string {
 	return strings.Trim(slugPattern.ReplaceAllString(strings.ToLower(strings.TrimSpace(email)), "-"), "-")
 }
 
-// withMissingCookieHint identifies missing gemini.google.com site cookies or __Secure-1PSIDTS when official web rejects the cookies as signed out.
+// withMissingCookieHint points out missing gemini.google.com cookies or __Secure-1PSIDTS when the site rejects cookies as signed out.
 func withMissingCookieHint(cookies []auth.StateCookie, err error) error {
 	if !errors.Is(err, gemini.ErrSignedOut) {
 		return err
@@ -214,21 +211,21 @@ func withMissingCookieHint(cookies []auth.StateCookie, err error) error {
 	hasPSIDTS := hasGoogleCookie(cookies, "__Secure-1PSIDTS")
 	switch {
 	case !hasOSID && !hasSecureOSID && !hasPSIDTS:
-		return fmt.Errorf("%w: cookies are missing OSID, __Secure-OSID, and __Secure-1PSIDTS; official web responded as signed out, please copy the full cookies", err)
+		return fmt.Errorf("%w: cookies are missing OSID, __Secure-OSID, and __Secure-1PSIDTS; the site responded as signed out, please copy complete cookies", err)
 	case !hasOSID && !hasSecureOSID:
-		return fmt.Errorf("%w: cookies are missing OSID and __Secure-OSID; official web responded as signed out, please copy the full cookies", err)
+		return fmt.Errorf("%w: cookies are missing OSID and __Secure-OSID; the site responded as signed out, please copy complete cookies", err)
 	case !hasOSID:
-		return fmt.Errorf("%w: cookies are missing OSID; official web responded as signed out, please copy the full cookies", err)
+		return fmt.Errorf("%w: cookies are missing OSID; the site responded as signed out, please copy complete cookies", err)
 	case !hasSecureOSID:
-		return fmt.Errorf("%w: cookies are missing __Secure-OSID; official web responded as signed out, please copy the full cookies", err)
+		return fmt.Errorf("%w: cookies are missing __Secure-OSID; the site responded as signed out, please copy complete cookies", err)
 	case !hasPSIDTS:
-		return fmt.Errorf("%w: cookies are missing __Secure-1PSIDTS; official web responded as signed out, include this cookie when copying", err)
+		return fmt.Errorf("%w: cookies are missing __Secure-1PSIDTS; the site responded as signed out, please include it when copying cookies", err)
 	default:
 		return err
 	}
 }
 
-// hasAccountsSessionCookie reports whether the cookie list contains an accounts.google.com login session cookie (which allows issuing OSID for gemini.google.com via ServiceLogin/SetOSID on homepage load).
+// hasAccountsSessionCookie reports whether cookies contain an accounts.google.com login session cookie (which allows ServiceLogin/SetOSID to automatically issue gemini.google.com OSID).
 func hasAccountsSessionCookie(cookies []auth.StateCookie) bool {
 	return slices.ContainsFunc(cookies, func(cookie auth.StateCookie) bool {
 		if cookie.Name != "LSID" && cookie.Name != "__Host-1PLSID" && cookie.Name != "__Host-3PLSID" {
@@ -239,7 +236,7 @@ func hasAccountsSessionCookie(cookies []auth.StateCookie) bool {
 	})
 }
 
-// hasGeminiCookie reports whether the cookie list contains the named cookie targeted at gemini.google.com (excluding same-named cookies on other subdomains such as console.cloud.google.com).
+// hasGeminiCookie reports whether cookies contain the named cookie scoped to gemini.google.com (excluding same-named cookies on other subdomains like console.cloud.google.com).
 func hasGeminiCookie(cookies []auth.StateCookie, name string) bool {
 	return slices.ContainsFunc(cookies, func(cookie auth.StateCookie) bool {
 		if cookie.Name != name {
@@ -250,7 +247,7 @@ func hasGeminiCookie(cookies []auth.StateCookie, name string) bool {
 	})
 }
 
-// hasGoogleCookie reports whether the cookie list contains the named cookie targeted at google.com or gemini.google.com.
+// hasGoogleCookie reports whether cookies contain the named cookie scoped to google.com or gemini.google.com.
 func hasGoogleCookie(cookies []auth.StateCookie, name string) bool {
 	return hasGeminiCookie(cookies, name)
 }

@@ -49,7 +49,7 @@ type geminiCacheRequest struct {
 	ExpireTime        string          `json:"expireTime"`
 }
 
-// expiration returns expireTime or now + ttl; ok is false when neither is set, and returns an error if both are set
+// expiration computes expireTime or now+ttl; ok is false if neither is set, and returns an error if both are set
 func (request geminiCacheRequest) expiration(now time.Time) (time.Time, bool, error) {
 	if request.ExpireTime != "" && request.TTL != "" {
 		return time.Time{}, false, fmt.Errorf("Invalid value at 'cached_content' (oneof), oneof field 'expiration' is already set. Cannot set both 'ttl' and 'expireTime'")
@@ -76,7 +76,7 @@ func geminiCacheName(value string) string {
 	return "cachedContents/" + strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(value), "/"), "cachedContents/")
 }
 
-// lookupGeminiCache returns a copy of an unexpired cache, deleting it if expired
+// lookupGeminiCache returns a copy of an unexpired cache, deleting expired caches on lookup
 func lookupGeminiCache(name string) (*geminiCache, bool) {
 	geminiCaches.Lock()
 	defer geminiCaches.Unlock()
@@ -92,7 +92,7 @@ func lookupGeminiCache(name string) (*geminiCache, bool) {
 	return &snapshot, true
 }
 
-// geminiCacheObject is the metadata of a CachedContent resource, with fields in proto field-number order
+// geminiCacheObject holds CachedContent resource metadata with fields ordered by proto field number
 type geminiCacheObject struct {
 	Name          string `json:"name"`
 	Model         string `json:"model"`
@@ -115,7 +115,7 @@ func (cache *geminiCache) object() geminiCacheObject {
 	return object
 }
 
-// applyGeminiCache prepends the referenced explicit cache's system instruction, contents, and tools to the request and inherits its toolConfig if unset; writes 404 and returns false if missing or expired
+// applyGeminiCache prepends cached system instruction, contents, and tools to the request and inherits cached toolConfig if unset; writes 404 and returns false if missing or expired
 func applyGeminiCache(c *gin.Context, name string, request *GeminiGenerateContentRequest) (*geminiCache, bool) {
 	if strings.TrimSpace(name) == "" {
 		return nil, true
@@ -144,7 +144,7 @@ func applyGeminiCache(c *gin.Context, name string, request *GeminiGenerateConten
 	return cache, true
 }
 
-// mergeGeminiTools returns cached tool groups followed by requested tool groups, or nil if both are empty
+// mergeGeminiTools returns cached tool groups followed by request tool groups, or nil if both are empty
 func mergeGeminiTools(cached, requested json.RawMessage) json.RawMessage {
 	var groups, more []json.RawMessage
 	_ = json.Unmarshal(cached, &groups)
@@ -156,7 +156,7 @@ func mergeGeminiTools(cached, requested json.RawMessage) json.RawMessage {
 	return merged
 }
 
-// cacheUsage writes cached token count into usageMetadata.cachedContentTokenCount
+// cacheUsage writes the cached token count into usageMetadata.cachedContentTokenCount
 func (cache *geminiCache) cacheUsage(usage gin.H) gin.H {
 	if cache != nil && usage != nil {
 		usage["cachedContentTokenCount"] = cache.tokens
@@ -177,7 +177,7 @@ func GeminiCacheCreateHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 			writeGeminiError(c, http.StatusBadRequest, "INVALID_ARGUMENT", "cachedContent model is required")
 			return
 		}
-		if err := modelKnown(pool, model); err != nil {
+		if err := modelKnown(c.Request.Context(), pool, model); err != nil {
 			writeGeminiError(c, upstreamStatus(err), geminiUpstreamStatus(err), err.Error())
 			return
 		}
@@ -213,7 +213,7 @@ func GeminiCacheCreateHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	}
 }
 
-// GeminiCacheListHandler lists unexpired caches paginated from newest to oldest by creation time
+// GeminiCacheListHandler lists unexpired caches paginated newest-first by creation time
 func GeminiCacheListHandler() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		size := 10
@@ -258,7 +258,7 @@ func GeminiCacheListHandler() gin.HandlerFunc {
 	}
 }
 
-// cmpCache orders caches from newest to oldest creation time, breaking ties by name
+// cmpCache orders caches newest-first by creation time, breaking ties by name
 func cmpCache(a, b *geminiCache) int {
 	if order := b.created.Compare(a.created); order != 0 {
 		return order
@@ -266,7 +266,7 @@ func cmpCache(a, b *geminiCache) int {
 	return strings.Compare(a.name, b.name)
 }
 
-// GeminiCacheGetHandler returns cached resource metadata
+// GeminiCacheGetHandler returns cache resource metadata
 func GeminiCacheGetHandler() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		cache, ok := lookupGeminiCache(c.Param("cache"))
@@ -278,7 +278,7 @@ func GeminiCacheGetHandler() gin.HandlerFunc {
 	}
 }
 
-// GeminiCacheUpdateHandler updates cache expiration and displayName according to updateMask, or whichever of those fields appear in the request when updateMask is omitted
+// GeminiCacheUpdateHandler updates cache expiration and displayName per updateMask, or updates whichever of those fields are present when updateMask is omitted
 func GeminiCacheUpdateHandler() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var request geminiCacheRequest
@@ -358,7 +358,7 @@ func GeminiCacheDeleteHandler() gin.HandlerFunc {
 	}
 }
 
-// writeGeminiCacheNotFound writes the official 403 error when a cached resource is missing or expired
+// writeGeminiCacheNotFound writes the official 403 error when a cachedContent resource is missing or expired
 func writeGeminiCacheNotFound(c *gin.Context) {
 	writeGeminiError(c, http.StatusForbidden, "PERMISSION_DENIED", "CachedContent not found (or permission denied)")
 }

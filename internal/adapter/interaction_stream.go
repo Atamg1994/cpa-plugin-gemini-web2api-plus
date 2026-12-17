@@ -225,8 +225,14 @@ func (s *interactionStream) tail(parts []gin.H) error {
 			continue
 		}
 		if step := s.codes.step(part); step != nil {
-			if err := s.open(step); err != nil {
+			start, delta := interactionStepStream(step)
+			if err := s.open(start); err != nil {
 				return err
+			}
+			if delta != nil {
+				if err := s.delta(delta); err != nil {
+					return err
+				}
 			}
 			if err := s.stop(); err != nil {
 				return err
@@ -236,7 +242,18 @@ func (s *interactionStream) tail(parts []gin.H) error {
 	return s.stop()
 }
 
-// streamInteraction returns an interaction as an SSE stream; for background mode, saves an in_progress interaction and continues generation if the client disconnects
+// interactionStepStream returns the step.start payload and optional delta for code/function-call steps: function_call starts with an empty arguments object and emits an arguments_delta JSON string, while other steps emit full content in start with no delta.
+func interactionStepStream(step gin.H) (start gin.H, delta gin.H) {
+	if step["type"] != "function_call" {
+		return step, nil
+	}
+	start = maps.Clone(step)
+	start["arguments"] = gin.H{}
+	arguments, _ := json.Marshal(step["arguments"])
+	return start, gin.H{"type": "arguments_delta", "arguments": string(arguments)}
+}
+
+// streamInteraction streams interaction events; when background is true, saves an in_progress interaction and continues generating after client disconnect.
 func streamInteraction(c *gin.Context, pool *balancer.AccountPool, store *requestdb.Store, run interactionRun) {
 	setSSEHeaders(c)
 	ctx := c.Request.Context()
@@ -317,9 +334,12 @@ func startBackgroundInteraction(c *gin.Context, pool *balancer.AccountPool, stor
 	startBackgroundJob(c, store, run.id, "interactions", run.model, len(run.input), len(run.request.Tools), func(ctx context.Context, background *gin.Context) (func(), error) {
 		object, _, err := run.execute(background, ctx, pool, nil, nil)
 		if err != nil {
-			object = failedInteraction(background, run, err)
+			return nil, err
 		}
-		return func() { saveInteraction(ctx, store, run, object) }, err
+		return func() { saveInteraction(ctx, store, run, object) }, nil
+	}, func(ctx context.Context, background *gin.Context, err error) func() {
+		object := failedInteraction(background, run, err)
+		return func() { saveInteraction(ctx, store, run, object) }
 	})
 	c.JSON(http.StatusOK, fieldorder.Official("interactions", started))
 }
@@ -413,7 +433,7 @@ func replayInteraction(w http.ResponseWriter, stored requestdb.StoredResponse, s
 		return
 	}
 	for index, step := range steps {
-		start := maps.Clone(step)
+		start, callDelta := interactionStepStream(maps.Clone(step))
 		switch step["type"] {
 		case "model_output":
 			start["content"] = []any{}
@@ -425,6 +445,9 @@ func replayInteraction(w http.ResponseWriter, stored requestdb.StoredResponse, s
 			return
 		}
 		var deltas []gin.H
+		if callDelta != nil {
+			deltas = append(deltas, callDelta)
+		}
 		switch step["type"] {
 		case "model_output":
 			contents, _ := step["content"].([]gin.H)

@@ -3,6 +3,7 @@ package logging
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -13,7 +14,7 @@ import (
 	"time"
 )
 
-// StatusClientClosed is the status recorded when the client disconnects or cancels before completion.
+// StatusClientClosed is recorded when the client disconnects before completion or the request is cancelled.
 const StatusClientClosed = 499
 
 // Request states.
@@ -25,13 +26,13 @@ const (
 	StateCancelled = "cancelled"
 )
 
-// Stall diagnostic thresholds.
+// Wait diagnostic thresholds.
 const (
 	stallThreshold = 15 * time.Second
 	stallRepeat    = 30 * time.Second
 )
 
-// requestPhase represents the current waiting stage of a request.
+// requestPhase identifies the current wait phase of a request.
 type requestPhase int
 
 const (
@@ -43,60 +44,81 @@ const (
 	phaseDone
 )
 
-// Usage holds token usage for a single request.
+// Usage holds token usage for a request; AfterFirstTokens is the number of output tokens arriving after the first upstream chunk.
 type Usage struct {
-	InputTokens     int `json:"input_tokens"`
-	ReasoningTokens int `json:"reasoning_tokens"`
-	ReplyTokens     int `json:"reply_tokens"`
-	OutputTokens    int `json:"output_tokens"`
-	TotalTokens     int `json:"total_tokens"`
+	InputTokens      int `json:"input_tokens"`
+	ReasoningTokens  int `json:"reasoning_tokens"`
+	ReplyTokens      int `json:"reply_tokens"`
+	OutputTokens     int `json:"output_tokens"`
+	AfterFirstTokens int `json:"after_first_tokens,omitempty"`
+	TotalTokens      int `json:"total_tokens"`
 }
 
-// Attempt records a single failed or superseded upstream attempt.
+// Attempt represents a single unsuccessful upstream attempt.
 type Attempt struct {
 	Account    string `json:"account"`
 	Status     int    `json:"status"`
 	Error      string `json:"error"`
 	DurationMS int64  `json:"duration_ms"`
-	// Hedge indicates a backup attempt started after first-event timeout; Superseded indicates cancellation after the other attempt produced the first event.
+	// Hedge indicates a backup attempt launched after first-event timeout; Superseded indicates cancellation after the other branch returned a first event first.
 	Hedge      bool `json:"hedge,omitempty"`
 	Superseded bool `json:"superseded,omitempty"`
+	// FailureSource records the origin of a deterministic failure response triggered by this attempt.
+	FailureSource string `json:"failure_source,omitempty"`
 }
 
-// RequestInfo holds a request's stage, account, usage, and outcome.
+// UpstreamText holds body timing observations for the primary candidate of a successful attempt; timestamps are relative to request start and counts exclude the first chunk.
+type UpstreamText struct {
+	FirstMS                   int64 `json:"first_ms"`
+	LastMS                    int64 `json:"last_ms"`
+	SpanUS                    int64 `json:"span_us"`
+	AfterFirstEstimatedTokens int   `json:"after_first_estimated_tokens"`
+	AfterFirstBytes           int   `json:"after_first_bytes"`
+}
+
+// RequestInfo holds the phase, account, usage, and outcome of a request.
 type RequestInfo struct {
-	ID             string    `json:"id"`
-	ResponseID     string    `json:"response_id,omitempty"`
-	ConversationID string    `json:"conversation_id,omitempty"`
-	State          string    `json:"state"`
-	Protocol       string    `json:"protocol,omitempty"`
-	Method         string    `json:"method"`
-	Path           string    `json:"path"`
-	ClientIP       string    `json:"client_ip,omitempty"`
-	Model          string    `json:"model,omitempty"`
-	ProviderModel  string    `json:"provider_model,omitempty"`
-	Thinking       string    `json:"thinking,omitempty"`
-	Account        string    `json:"account,omitempty"`
-	Stream         bool      `json:"stream"`
-	Status         int       `json:"status,omitempty"`
-	StartedAt      time.Time `json:"started_at"`
-	DurationMS     int64     `json:"duration_ms"`
-	QueueMS        int64     `json:"queue_ms,omitempty"`
-	FirstEventMS   int64     `json:"first_event_ms,omitempty"`
-	Stage          string    `json:"stage,omitempty"`
-	Messages       int       `json:"messages,omitempty"`
-	Media          int       `json:"media,omitempty"`
-	Tools          int       `json:"tools,omitempty"`
-	ToolCalls      int       `json:"tool_calls,omitempty"`
-	FinishReason   string    `json:"finish_reason,omitempty"`
-	Usage          *Usage    `json:"usage,omitempty"`
-	Error          string    `json:"error,omitempty"`
-	Attempts       []Attempt `json:"attempts,omitempty"`
-	UpstreamBytes  int64     `json:"upstream_bytes,omitempty"`
-	Heartbeats     int       `json:"heartbeats,omitempty"`
+	ID                  string    `json:"id"`
+	ResponseID          string    `json:"response_id,omitempty"`
+	ConversationID      string    `json:"conversation_id,omitempty"`
+	State               string    `json:"state"`
+	Protocol            string    `json:"protocol,omitempty"`
+	Method              string    `json:"method"`
+	Path                string    `json:"path"`
+	ClientIP            string    `json:"client_ip,omitempty"`
+	Model               string    `json:"model,omitempty"`
+	ProviderModel       string    `json:"provider_model,omitempty"`
+	Thinking            string    `json:"thinking,omitempty"`
+	Account             string    `json:"account,omitempty"`
+	APIKey              string    `json:"api_key,omitempty"`
+	APIKeyMask          string    `json:"api_key_mask,omitempty"`
+	Stream              bool      `json:"stream"`
+	Status              int       `json:"status,omitempty"`
+	StartedAt           time.Time `json:"started_at"`
+	DurationMS          int64     `json:"duration_ms"`
+	QueueMS             int64     `json:"queue_ms,omitempty"`
+	FirstEventMS        int64     `json:"first_event_ms,omitempty"`
+	AttemptFirstEventMS int64     `json:"attempt_first_event_ms,omitempty"`
+	Stage               string    `json:"stage,omitempty"`
+	Messages            int       `json:"messages,omitempty"`
+	Media               int       `json:"media,omitempty"`
+	Tools               int       `json:"tools,omitempty"`
+	ToolCalls           int       `json:"tool_calls,omitempty"`
+	FinishReason        string    `json:"finish_reason,omitempty"`
+	Usage               *Usage    `json:"usage,omitempty"`
+	Error               string    `json:"error,omitempty"`
+	FailureSource       string    `json:"failure_source,omitempty"`
+	ContinuationMode    string    `json:"continuation_mode,omitempty"`
+	RebuildReason       string    `json:"rebuild_reason,omitempty"`
+	Attempts            []Attempt `json:"attempts,omitempty"`
+	UpstreamBytes       int64     `json:"upstream_bytes,omitempty"`
+	Heartbeats          int       `json:"heartbeats,omitempty"`
+	SentPromptBytes     int       `json:"sent_prompt_bytes,omitempty"`
+
+	UpstreamText *UpstreamText `json:"upstream_text,omitempty"`
 }
 
-// Request tracks a public API request across all stages from ingress to completion.
+// Request tracks a public API request across its full lifecycle from ingress to completion.
 type Request struct {
 	mu             sync.Mutex
 	info           RequestInfo
@@ -118,10 +140,13 @@ type Request struct {
 	stallLogged    time.Time
 	stalled        bool
 	finished       bool
-	// failedUsage sums token usage across failed attempts.
+	results        int // Multiple generations in a single request (e.g. n > 1) cannot represent the whole request with one body sample.
+	// failedUsage accumulates token usage from failed attempts.
 	failedUsage Usage
+	// afterFirstTokens is the number of output tokens arriving after the first upstream chunk in the final attempt.
+	afterFirstTokens int
 
-	// parent is the original request for a hedge trace; owner is the original request taking over subsequent records once the hedge wins.
+	// parent is the original request for a hedge tracker; owner is the original request that adopted a winning hedge.
 	parent *Request
 	owner  atomic.Pointer[Request]
 }
@@ -133,7 +158,7 @@ var active = struct {
 	requests map[string]*Request
 }{requests: make(map[string]*Request)}
 
-// NewRequest registers an incoming request and returns a context carrying the request tracker and cancellation function.
+// NewRequest registers an incoming request and returns a context with the request tracker and cancel function.
 func NewRequest(parent context.Context, method string, path string, clientIP string) (*Request, context.Context) {
 	ctx, cancel := context.WithCancelCause(parent)
 	now := time.Now()
@@ -159,12 +184,51 @@ func FromContext(ctx context.Context) *Request {
 	return request
 }
 
-// WithRequest returns a context carrying request as its tracker.
+// WithRequest returns a context carrying the given request tracker.
 func WithRequest(ctx context.Context, request *Request) context.Context {
 	return context.WithValue(ctx, requestContextKey{}, request)
 }
 
-// Progress emits a progress log entry attributed to source with the request ID.
+// APIKeyID returns an irreversible identifier for an API key, or empty string if key is empty.
+func APIKeyID(key string) string {
+	if key == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(sum[:8])
+}
+
+// MaskAPIKey returns a masked display string for an API key: bullets plus the last 4 characters (or half if shorter than 8), or empty if key is empty.
+func MaskAPIKey(key string) string {
+	if key == "" {
+		return ""
+	}
+	runes := []rune(key)
+	return "••••" + string(runes[len(runes)-min(4, len(runes)/2):])
+}
+
+// SetAPIKey records the irreversible ID and display mask of the API key used by the request.
+func (r *Request) SetAPIKey(id, mask string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.info.APIKey = id
+	r.info.APIKeyMask = mask
+	r.mu.Unlock()
+}
+
+// APIKey returns the irreversible ID and display mask of the API key used by the request.
+func (r *Request) APIKey() (string, string) {
+	if r == nil {
+		return "", ""
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.info.APIKey, r.info.APIKeyMask
+}
+
+// Progress emits a progress log entry tagged with the request ID under source.
 func (r *Request) Progress(level string, source string, message string, fields ...any) {
 	if r = r.self(); r == nil {
 		return
@@ -174,7 +238,7 @@ func (r *Request) Progress(level string, source string, message string, fields .
 	r.publishLocked(level, source, EventRequestProgress, message, Fields(fields...))
 }
 
-// self returns the active tracker: the original request once a hedge wins.
+// self returns the active tracker: the original request once a hedge has won.
 func (r *Request) self() *Request {
 	if r == nil {
 		return nil
@@ -185,7 +249,7 @@ func (r *Request) self() *Request {
 	return r
 }
 
-// Hedge returns a tracker for a first-event hedge request, reusing the original request ID and info while tracking account, stage, and network counters separately.
+// Hedge creates a tracker for a first-event hedge attempt; logs share the original request ID and status while account, stage, and network counters stay isolated on the hedge.
 func (r *Request) Hedge() *Request {
 	if r == nil {
 		return nil
@@ -199,7 +263,7 @@ func (r *Request) Hedge() *Request {
 	}
 }
 
-// AdoptHedge merges a winning hedge's trace into the original request: if reason is non-empty, records the original attempt as superseded; copies account, stage, network counters, and first-event timing from the hedge and routes subsequent hedge logs to the original request.
+// AdoptHedge merges a winning hedge tracker into the original request: if reason is non-empty, the original attempt is recorded as superseded with that reason, and subsequent hedge logs write to the original request.
 func (r *Request) AdoptHedge(hedge *Request, reason string) {
 	if r == nil || hedge == nil {
 		return
@@ -216,13 +280,14 @@ func (r *Request) AdoptHedge(hedge *Request, reason string) {
 	r.info.Account, r.info.Stage, r.info.Thinking, r.info.Media = hedge.info.Account, hedge.info.Stage, hedge.info.Thinking, hedge.info.Media
 	r.info.Heartbeats, r.info.UpstreamBytes = hedge.info.Heartbeats, r.info.UpstreamBytes+hedge.info.UpstreamBytes
 	r.info.FirstEventMS = hedge.info.FirstEventMS
+	r.info.AttemptFirstEventMS = hedge.info.AttemptFirstEventMS
 	r.attemptStarted, r.attemptBytes, r.lastRead = hedge.attemptStarted, hedge.attemptBytes, hedge.lastRead
 	r.lastEvent, r.lastEventKind = hedge.lastEvent, hedge.lastEventKind
 	r.phase, r.phaseStarted, r.stallLogged, r.stalled = hedge.phase, hedge.phaseStarted, time.Time{}, false
 	hedge.owner.Store(r)
 }
 
-// HedgeSuperseded records a hedge attempt canceled after the primary attempt produced the first event.
+// HedgeSuperseded records a hedge attempt that was cancelled after the primary attempt returned a first event first.
 func (r *Request) HedgeSuperseded(account string, duration time.Duration, reason string) {
 	if r = r.self(); r == nil {
 		return
@@ -242,7 +307,7 @@ func (r *Request) ID() string {
 	return r.info.ID
 }
 
-// Begin records the protocol, model, and input summary for a generation request and emits a request-started log.
+// Begin records the protocol, model, and input summary for a generation request and emits the request-started log.
 func (r *Request) Begin(protocol string, model string, stream bool, messages int, tools int) {
 	if r == nil {
 		return
@@ -260,7 +325,7 @@ func (r *Request) Begin(protocol string, model string, stream bool, messages int
 	r.mu.Unlock()
 }
 
-// SetMedia records the number of media attachments uploaded for the request.
+// SetMedia records the number of uploaded attachments for this request.
 func (r *Request) SetMedia(count int) {
 	if r = r.self(); r == nil {
 		return
@@ -280,7 +345,7 @@ func (r *Request) SetResponseID(responseID string) {
 	r.mu.Unlock()
 }
 
-// AccountReady records that an account request slot was acquired and an upstream attempt has started.
+// AccountReady records that an account slot was acquired and an upstream attempt is starting.
 func (r *Request) AccountReady(account string, model string) {
 	if r = r.self(); r == nil {
 		return
@@ -294,6 +359,7 @@ func (r *Request) AccountReady(account string, model string) {
 	}
 	r.attemptStarted, r.attemptBytes, r.lastRead = now, 0, time.Time{}
 	r.lastEvent, r.lastEventKind = time.Time{}, ""
+	r.info.AttemptFirstEventMS = 0
 	r.info.Heartbeats = 0
 	r.setPhaseLocked(phasePreparing, now)
 	fields := []any{"model", model}
@@ -306,7 +372,7 @@ func (r *Request) AccountReady(account string, model string) {
 	r.publishLocked("INFO", account, EventRequestProgress, "account started", Fields(fields...))
 }
 
-// Stage logs an upstream preparation stage such as media upload or terms acceptance.
+// Stage records an upstream preparation stage such as attachment upload or terms acceptance.
 func (r *Request) Stage(stage string, fields ...any) {
 	if r = r.self(); r == nil {
 		return
@@ -327,7 +393,7 @@ func (r *Request) SetThinking(level string) {
 	r.mu.Unlock()
 }
 
-// SetStage updates the current stage name without logging; used by stall diagnostics and cancellation logs.
+// SetStage records the current stage name silently for use by stall diagnostics and cancellation logs.
 func (r *Request) SetStage(stage string) {
 	if r = r.self(); r == nil {
 		return
@@ -337,7 +403,7 @@ func (r *Request) SetStage(stage string) {
 	r.mu.Unlock()
 }
 
-// UpstreamResponse records that response headers were received for a generation request.
+// UpstreamResponse records that the generation request received upstream response headers.
 func (r *Request) UpstreamResponse(status int) {
 	if r = r.self(); r == nil {
 		return
@@ -346,7 +412,7 @@ func (r *Request) UpstreamResponse(status int) {
 	defer r.mu.Unlock()
 	now := time.Now()
 	if r.stalled {
-		r.publishLocked("INFO", r.sourceLocked(), EventRequestProgress, "request preparation finished", Fields("wait", now.Sub(r.phaseStarted), "status", status))
+		r.publishLocked("INFO", r.sourceLocked(), EventRequestProgress, "request preparation finished", Fields("waited", now.Sub(r.phaseStarted), "status", status))
 		r.stalled = false
 	}
 	r.info.Stage = "awaiting model output"
@@ -375,7 +441,7 @@ func (r *Request) UpstreamHeartbeat() {
 	r.mu.Unlock()
 }
 
-// UpstreamEvent records a decoded semantic event (kind is thought, text, code, media, etc.).
+// UpstreamEvent records a decoded semantic event such as thought, text, code, or media.
 func (r *Request) UpstreamEvent(kind string) {
 	if r = r.self(); r == nil {
 		return
@@ -383,14 +449,18 @@ func (r *Request) UpstreamEvent(kind string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := time.Now()
+	offsetMS := max(1, now.Sub(r.started).Milliseconds())
 	if r.info.FirstEventMS == 0 {
-		r.info.FirstEventMS = max(1, now.Sub(r.started).Milliseconds())
+		r.info.FirstEventMS = offsetMS
+	}
+	if r.info.AttemptFirstEventMS == 0 {
+		r.info.AttemptFirstEventMS = offsetMS
 	}
 	switch {
 	case r.phase == phaseAwaiting || r.phase == phasePreparing:
-		r.publishLocked("INFO", r.sourceLocked(), EventRequestProgress, "first output received", Fields("", eventName(kind), "wait", now.Sub(r.attemptStarted)))
+		r.publishLocked("INFO", r.sourceLocked(), EventRequestProgress, "first output received", Fields("", eventName(kind), "waited", now.Sub(r.attemptStarted)))
 	case r.stalled:
-		r.publishLocked("INFO", r.sourceLocked(), EventRequestProgress, "model output resumed", Fields("wait", now.Sub(r.lastEvent), "event", eventName(kind)))
+		r.publishLocked("INFO", r.sourceLocked(), EventRequestProgress, "model resumed output", Fields("waited", now.Sub(r.lastEvent), "event", eventName(kind)))
 	}
 	r.stallLogged, r.stalled = time.Time{}, false
 	r.lastEvent, r.lastEventKind = now, kind
@@ -400,7 +470,7 @@ func (r *Request) UpstreamEvent(kind string) {
 	}
 }
 
-// Background records that generation moved to the background and the service began polling for the result.
+// Background records that generation moved to the background and the service is polling for the artifact.
 func (r *Request) Background(kind string) {
 	if r = r.self(); r == nil {
 		return
@@ -409,36 +479,98 @@ func (r *Request) Background(kind string) {
 	defer r.mu.Unlock()
 	r.info.Stage = "background generation"
 	r.setPhaseLocked(phaseBackground, time.Now())
-	r.publishLocked("INFO", r.sourceLocked(), EventRequestProgress, "moved to background generation", Fields("", kind))
+	r.publishLocked("INFO", r.sourceLocked(), EventRequestProgress, "switched to background generation", Fields("", kind))
 }
 
-// AttemptFailed records a failed upstream attempt; retry indicates switching to another account.
-func (r *Request) AttemptFailed(account string, status int, err error, retry bool) {
+type failureOrigin interface {
+	FailureOrigin() string
+}
+
+func errorFailureSource(err error) string {
+	var origin failureOrigin
+	if errors.As(err, &origin) {
+		return origin.FailureOrigin()
+	}
+	return ""
+}
+
+// AttemptFailed records a failed upstream attempt.
+func (r *Request) AttemptFailed(account string, status int, err error) {
 	if r == nil || err == nil {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	message := SanitizeError(err.Error())
+	source := errorFailureSource(err)
 	duration := time.Duration(0)
 	if !r.attemptStarted.IsZero() {
 		duration = time.Since(r.attemptStarted)
 	}
-	r.info.Attempts = append(r.info.Attempts, Attempt{Account: account, Status: status, Error: message, DurationMS: duration.Milliseconds()})
-	if retry {
-		r.setPhaseLocked(phaseQueued, time.Now())
-		r.publishLocked("WARN", account, EventRequestProgress, "account failover", Fields("model", r.info.Model, "status", status, "elapsed", duration, "reason", message))
+	r.info.Attempts = append(r.info.Attempts, Attempt{Account: account, Status: status, Error: message, DurationMS: duration.Milliseconds(), FailureSource: source})
+	if source != "" {
+		r.info.FailureSource = source
 	}
 }
 
-// SetUsage records token usage as the final reply usage plus the sum of prior failed attempts.
+// RetryLastAttempt emits a retry progress log when another account is acquired after a failed attempt.
+// Caller guarantees AttemptFailed was called beforehand.
+func (r *Request) RetryLastAttempt() {
+	if r = r.self(); r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	last := r.info.Attempts[len(r.info.Attempts)-1]
+	r.info.AttemptFirstEventMS = 0
+	r.setPhaseLocked(phaseQueued, time.Now())
+	r.publishLocked("WARN", last.Account, EventRequestProgress, "attempt failed, retrying", Fields("model", r.info.Model, "status", last.Status, "duration", time.Duration(last.DurationMS)*time.Millisecond, "reason", last.Error))
+}
+
+// SetUsage records token usage as the final response usage plus accumulated usage from prior failed attempts.
 func (r *Request) SetUsage(input int, reasoning int, reply int) {
 	if r = r.self(); r == nil {
 		return
 	}
 	r.mu.Lock()
 	usage := r.failedUsage.plus(input, reasoning, reply)
+	usage.AfterFirstTokens = r.afterFirstTokens
 	r.info.Usage = &usage
+	r.mu.Unlock()
+}
+
+// SetUpstreamText stores only counts and timings, not body text; bursts shorter than 1 ms do not extrapolate a rate.
+func (r *Request) SetUpstreamText(first, last time.Time, tokens, bytes int) {
+	if r = r.self(); r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if first.IsZero() || first.Before(r.started) || last.Before(first) {
+		return
+	}
+	sample := &UpstreamText{
+		FirstMS: first.Sub(r.started).Milliseconds(),
+		LastMS:  last.Sub(r.started).Milliseconds(),
+		SpanUS:  last.Sub(first).Microseconds(),
+	}
+	if sample.SpanUS >= 1000 && bytes > 0 {
+		sample.AfterFirstEstimatedTokens = max(0, tokens)
+		sample.AfterFirstBytes = bytes
+	}
+	r.info.UpstreamText = sample
+}
+
+// SetAfterFirstTokens records output tokens arriving after the first upstream chunk in the final attempt.
+func (r *Request) SetAfterFirstTokens(tokens int) {
+	if r = r.self(); r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.afterFirstTokens = max(0, tokens)
+	if r.info.Usage != nil {
+		r.info.Usage.AfterFirstTokens = r.afterFirstTokens
+	}
 	r.mu.Unlock()
 }
 
@@ -454,7 +586,7 @@ func (r *Request) AddAttemptUsage(input int, reasoning int, reply int) {
 	r.mu.Unlock()
 }
 
-// plus returns usage with one attempt's token counts added.
+// plus returns the usage with one additional attempt's tokens added.
 func (u Usage) plus(input int, reasoning int, reply int) Usage {
 	u.InputTokens += input
 	u.ReasoningTokens += reasoning
@@ -464,12 +596,13 @@ func (u Usage) plus(input int, reasoning int, reply int) Usage {
 	return u
 }
 
-// SetResult records the actual upstream model, conversation ID, and finish reason.
+// SetResult records the actual upstream provider model, conversation ID, and finish reason.
 func (r *Request) SetResult(providerModel string, conversationID string, finishReason string) {
 	if r == nil {
 		return
 	}
 	r.mu.Lock()
+	r.results++
 	r.info.ProviderModel, r.info.ConversationID = providerModel, conversationID
 	if finishReason != "" {
 		r.info.FinishReason = finishReason
@@ -477,7 +610,7 @@ func (r *Request) SetResult(providerModel string, conversationID string, finishR
 	r.mu.Unlock()
 }
 
-// SetToolCalls records the number of function calls in this output.
+// SetToolCalls records the number of function calls emitted in this response.
 func (r *Request) SetToolCalls(count int) {
 	if r == nil {
 		return
@@ -487,7 +620,42 @@ func (r *Request) SetToolCalls(count int) {
 	r.mu.Unlock()
 }
 
-// Fail records the final failure status and error reason for the request.
+// SetFailureSource records the source of a deterministic failure response for the request.
+func (r *Request) SetFailureSource(source string) {
+	if r == nil || source == "" {
+		return
+	}
+	r.mu.Lock()
+	r.info.FailureSource = source
+	r.mu.Unlock()
+}
+
+// SetContinuation records the session continuation mode and rebuild reason for the request.
+func (r *Request) SetContinuation(mode string, reason string) {
+	if r = r.self(); r == nil {
+		return
+	}
+	r.mu.Lock()
+	if mode != "" {
+		r.info.ContinuationMode = mode
+	}
+	if reason != "" {
+		r.info.RebuildReason = reason
+	}
+	r.mu.Unlock()
+}
+
+// SetSentPromptBytes records the number of prompt bytes actually sent upstream.
+func (r *Request) SetSentPromptBytes(bytes int) {
+	if r = r.self(); r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.info.SentPromptBytes = max(0, bytes)
+	r.mu.Unlock()
+}
+
+// Fail records the final failure status and reason for the request.
 func (r *Request) Fail(status int, message string) {
 	if r == nil {
 		return
@@ -499,7 +667,7 @@ func (r *Request) Fail(status int, message string) {
 	r.mu.Unlock()
 }
 
-// ErrCancelled is the cancellation cause when a request is canceled by the service administrator.
+// ErrCancelled is the request context cancellation cause when cancelled by an administrator.
 var ErrCancelled = errors.New("request cancelled by the service administrator")
 
 // Cancel cancels the request.
@@ -517,7 +685,7 @@ func (r *Request) Cancel() {
 	}
 }
 
-// Detach marks the request as detached from the client connection so it completes normally even if the client disconnects, while admin cancellation still cancels the detached context via cancel.
+// Detach marks the request as detached from the client connection so it completes independently; cancel is invoked if an administrator cancels it.
 func (r *Request) Detach(cancel context.CancelCauseFunc) {
 	if r == nil {
 		return
@@ -528,7 +696,7 @@ func (r *Request) Detach(cancel context.CancelCauseFunc) {
 	r.mu.Unlock()
 }
 
-// Begun reports whether the request is a generation request.
+// Begun reports whether the request was started as a generation request.
 func (r *Request) Begun() bool {
 	if r == nil {
 		return false
@@ -545,7 +713,7 @@ func (r *Request) Snapshot() RequestInfo {
 	return r.snapshotLocked(time.Now())
 }
 
-// Finish finalizes the request with the HTTP status and recorded outcome and emits the completion log; clientGone indicates the client disconnected.
+// Finish finalizes the request based on HTTP status and recorded outcome and emits the finish log; clientGone indicates client disconnect.
 func (r *Request) Finish(httpStatus int, clientGone bool) RequestInfo {
 	r.mu.Lock()
 	if r.finished {
@@ -593,7 +761,7 @@ func (r *Request) Finish(httpStatus int, clientGone bool) RequestInfo {
 	return info
 }
 
-// finishMessage returns the log level, message name, and fields for the request-finished log.
+// finishMessage returns the log level, message, and fields for a finished request.
 func finishMessage(info RequestInfo, stage string) (string, string, []Field) {
 	duration := time.Duration(info.DurationMS) * time.Millisecond
 	fields := []any{"", info.Status, "", info.Model, "", duration}
@@ -613,30 +781,40 @@ func finishMessage(info RequestInfo, stage string) (string, string, []Field) {
 		return "ERROR", "request failed", Fields(fields...)
 	}
 	if info.Usage != nil {
-		usage := fmt.Sprintf("in %d · reply %d", info.Usage.InputTokens, info.Usage.ReplyTokens)
+		usage := fmt.Sprintf("input %d · reply %d", info.Usage.InputTokens, info.Usage.ReplyTokens)
 		if info.Usage.ReasoningTokens > 0 {
-			usage = fmt.Sprintf("in %d · thought %d · reply %d", info.Usage.InputTokens, info.Usage.ReasoningTokens, info.Usage.ReplyTokens)
+			usage = fmt.Sprintf("input %d · reasoning %d · reply %d", info.Usage.InputTokens, info.Usage.ReasoningTokens, info.Usage.ReplyTokens)
 		}
 		fields = append(fields, "", usage)
-		if seconds := duration.Seconds(); seconds > 0 {
-			fields = append(fields, "", fmt.Sprintf("%.1f tokens/s", float64(info.Usage.OutputTokens)/seconds))
+	}
+	if sample := info.UpstreamText; sample != nil && info.State == StateCompleted {
+		fields = append(fields, "upstream_first_text", time.Duration(sample.FirstMS)*time.Millisecond,
+			"post_text_tail", time.Duration(max(0, info.DurationMS-sample.LastMS))*time.Millisecond)
+		if seconds := float64(sample.SpanUS) / 1e6; sample.SpanUS >= 1000 && sample.AfterFirstBytes > 0 {
+			if sample.AfterFirstEstimatedTokens > 0 {
+				fields = append(fields, "upstream_text_est_rate", fmt.Sprintf("%.1f tokens/s", float64(sample.AfterFirstEstimatedTokens)/seconds))
+			}
+			fields = append(fields, "upstream_text_rate", fmt.Sprintf("%.1f B/s", float64(sample.AfterFirstBytes)/seconds))
 		}
 	}
 	if info.Thinking != "" {
 		fields = append(fields, "thinking", info.Thinking)
 	}
 	if info.ToolCalls > 0 {
-		fields = append(fields, "toolCalls", info.ToolCalls)
+		fields = append(fields, "tool_calls", info.ToolCalls)
 	}
 	if info.ProviderModel != "" && info.ProviderModel != info.Model {
-		fields = append(fields, "providerModel", info.ProviderModel)
+		fields = append(fields, "provider_model", info.ProviderModel)
 	}
-	return "INFO", "request completed", Fields(fields...)
+	return "INFO", "request finished", Fields(fields...)
 }
 
 func (r *Request) snapshotLocked(now time.Time) RequestInfo {
 	info := r.info
 	info.DurationMS = now.Sub(r.started).Milliseconds()
+	if info.State != StateCompleted || r.results > 1 {
+		info.UpstreamText = nil
+	}
 	info.Attempts = append([]Attempt(nil), r.info.Attempts...)
 	if r.info.Usage != nil {
 		usage := *r.info.Usage
@@ -672,7 +850,7 @@ func (r *Request) publishLocked(level string, source string, name string, messag
 	Publish(Event{Level: level, Source: source, Message: message, Fields: fields, Event: name, Request: &info})
 }
 
-// watch logs stall diagnostics when a request remains in a phase longer than the threshold.
+// watch emits wait diagnostics when a request remains in a phase past stallThreshold.
 func (r *Request) watch(now time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -692,21 +870,21 @@ func (r *Request) watch(now time.Time) {
 	}
 	r.stallLogged, r.stalled = now, true
 	waited = waited.Truncate(time.Second)
-	network := []any{"heartbeats", r.info.Heartbeats, "networkBytes", r.attemptBytes}
+	network := []any{"heartbeats", r.info.Heartbeats, "bytes", r.attemptBytes}
 	if !r.lastRead.IsZero() {
-		network = append(network, "lastNetwork", now.Sub(r.lastRead).Truncate(100*time.Millisecond))
+		network = append(network, "last_read", now.Sub(r.lastRead).Truncate(100*time.Millisecond))
 	}
 	var message string
 	var fields []any
 	switch r.phase {
 	case phaseQueued:
-		message, fields = "waiting for available account", []any{"waited", waited, "stage", r.stageOr("select account"), "model", r.info.Model}
+		message, fields = "waiting for available account", []any{"waited", waited, "stage", r.stageOr("selecting account"), "model", r.info.Model}
 	case phasePreparing:
-		message, fields = "waiting on request preparation", []any{"waited", waited, "stage", r.stageOr("send generation request"), "model", r.info.Model}
+		message, fields = "waiting during request preparation", []any{"waited", waited, "stage", r.stageOr("sending generation request"), "model", r.info.Model}
 	case phaseAwaiting:
 		message, fields = "awaiting model output", append([]any{"waited", waited, "model", r.info.Model}, network...)
 	case phaseStreaming:
-		message, fields = "waiting for continued model output", append([]any{"waited", waited, "lastEvent", eventName(r.lastEventKind)}, network...)
+		message, fields = "waiting for model output", append([]any{"waited", waited, "last_event", eventName(r.lastEventKind)}, network...)
 	default:
 		return
 	}
@@ -775,7 +953,7 @@ func CancelRequest(id string) bool {
 	return true
 }
 
-// Watch checks the stall status of active requests every second until ctx is canceled.
+// Watch checks active requests once per second for stall diagnostics until ctx is cancelled.
 func Watch(ctx context.Context) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -821,7 +999,7 @@ func newRequestID() string {
 	return "req_" + hex.EncodeToString(value[:])
 }
 
-// Truncate truncates text to limit runes.
+// Truncate truncates text to limit runes, appending an ellipsis if shortened.
 func Truncate(text string, limit int) string {
 	text = strings.TrimSpace(text)
 	runes := []rune(text)
