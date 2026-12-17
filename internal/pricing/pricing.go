@@ -1,4 +1,4 @@
-// Package pricing 按 Gemini API 公布的单价估算 Gemini Web 请求的等价费用
+// Package pricing estimates equivalent USD costs for Gemini Web requests using published Gemini API unit prices.
 package pricing
 
 import (
@@ -8,10 +8,10 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
 )
 
-// LongContext 是长上下文分档的输入 token 界限，输入超过该值的请求按长上下文单价计费
+// LongContext is the input token threshold for long-context tier pricing; requests exceeding it are billed at long-context rates.
 const LongContext = 200_000
 
-// Price 是一个模型的美元单价：token 单价按每百万 token 计，Long 前缀为长上下文分档单价，0 表示不分档；Media 为生成图片或视频的模型回复 token 的单价；Song 为每个成功请求生成一首歌的单价
+// Price holds USD unit prices for a model: token prices are per million tokens, Long prefixes denote long-context tier prices (0 means flat), Media is the price per generated image/video output token, and Song is the flat price per successful song generation request.
 type Price struct {
 	Input      float64 `json:"input"`
 	Output     float64 `json:"output"`
@@ -22,19 +22,19 @@ type Price struct {
 	from       time.Time
 }
 
-// pacific 是 Gemini API 定价页生效日期所用的太平洋时间
+// pacific is the Pacific Time zone used by effective dates on the Gemini API pricing page.
 var pacific = time.FixedZone("PST", -8*3600)
 
-// gemini4Raise 是 Gemini API 定价页 Gemini 4 Carbon 与 Argon 推广价结束、标准价生效的时刻（2026-12-01 太平洋时间）
+// gemini4Raise is the effective timestamp on the Gemini API pricing page when promotional pricing ends and standard pricing begins for Gemini 4 Carbon and Argon (2026-12-01 PST).
 var gemini4Raise = time.Date(2026, 12, 1, 0, 0, 0, 0, pacific)
 
-// flash38Raise 是 Gemini API 定价页 Gemini 3.8 Flash 涨价生效的时刻（2027-01-01 太平洋时间）
+// flash38Raise is the effective timestamp on the Gemini API pricing page for the Gemini 3.8 Flash price increase (2027-01-01 PST).
 var flash38Raise = time.Date(2027, 1, 1, 0, 0, 0, 0, pacific)
 
-// gemini4 是 Gemini 4 Carbon 与 Argon 的单价：推广价到 2026-11-30 为止，之后为标准价
+// gemini4 holds unit prices for Gemini 4 Carbon and Argon: promotional until 2026-11-30, standard thereafter.
 var gemini4 = []Price{{Input: 2, Output: 10}, {from: gemini4Raise, Input: 4, Output: 20}}
 
-// prices 是按 Gemini Web 模型 ID 索引、按生效时刻从早到晚排列的对应 Gemini API 模型单价，输出单价包含思考 token；视频对应 Gemini Omni 1.2 Flash，音乐对应 Lyria 3.5
+// prices maps Gemini Web model IDs to chronological unit prices from the corresponding Gemini API models; output prices include reasoning tokens; video maps to Gemini Omni 1.2 Flash and music maps to Lyria 3.5.
 var prices = map[string][]Price{
 	"gemini-3.8-flash":       {{Input: 0.75, Output: 3.75}, {from: flash38Raise, Input: 1.50, Output: 7.50}},
 	"gemini-3.6-flash":       {{Input: 0.75, Output: 3.75}},
@@ -48,10 +48,10 @@ var prices = map[string][]Price{
 	"gemini-music":           {{Song: 0.08}},
 }
 
-// generatorPrefix 是生成图片的上游生成器名前缀，这类生成器按 gemini-3.1-flash-image 计价
+// generatorPrefix is the upstream generator name prefix for image generation, billed as gemini-3.1-flash-image.
 const generatorPrefix = "imagen_"
 
-// Lookup 返回模型在 at 时刻生效的单价与模型是否有单价：先按模型 ID 本身查找，没有单价时按改名后的当前 ID 查找，模型 ID 的 -task 后缀不影响单价
+// Lookup returns the unit price effective at time at and whether the model has pricing: checks the model ID itself first, then its canonical ID after renames; the -task suffix does not affect pricing.
 func Lookup(model string, at time.Time) (Price, bool) {
 	if strings.HasPrefix(model, generatorPrefix) {
 		model = gemini.ImageModelID
@@ -69,7 +69,7 @@ func Lookup(model string, at time.Time) (Price, bool) {
 	return value, ok
 }
 
-// Cost 返回按单价估算的美元费用：long 表示长上下文分档，token 与 succeeded（成功的请求数）可以是同一分档多个请求之和
+// Cost estimates the USD cost from unit prices: long selects the long-context tier, and token counts and succeeded (successful request count) may be aggregated across requests in the same tier.
 func (price Price) Cost(long bool, input, reasoning, reply, succeeded int64) float64 {
 	if price.LongInput > 0 && long {
 		price.Input, price.Output = price.LongInput, price.LongOutput
@@ -81,7 +81,7 @@ func (price Price) Cost(long bool, input, reasoning, reply, succeeded int64) flo
 	return (float64(input)*price.Input+float64(reasoning)*price.Output+float64(reply)*replyPrice)/1e6 + float64(succeeded)*price.Song
 }
 
-// Served 返回一条请求记录的单价：实际回答的模型有单价时用它，否则用请求的模型
+// Served returns the unit price for a request record: prefers the actually serving provider model if priced, otherwise falls back to the requested model.
 func Served(model, provider string, at time.Time) (Price, bool) {
 	if price, ok := Lookup(provider, at); ok {
 		return price, true

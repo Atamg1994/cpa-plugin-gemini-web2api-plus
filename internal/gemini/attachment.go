@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-// attachmentMIMETypes 是官网上传组件按 MIME 类型标注的附件类型编号中与前缀规则不同的项
+// attachmentMIMETypes maps MIME types whose attachment type codes in the web uploader differ from the prefix-based rules.
 var attachmentMIMETypes = map[string]int{
 	"application/dart":                        3,
 	"application/ecmascript":                  3,
@@ -52,13 +52,13 @@ var attachmentMIMETypes = map[string]int{
 	"message/rfc822":                                                            19,
 }
 
-// codeFileNames 是官网上传组件按代码文件处理的文件名
+// codeFileNames lists filenames treated as code files by the web uploader.
 var codeFileNames = []string{"BUILD", "makefile"}
 
-// codeFileExtensions 是官网上传组件按代码文件处理的扩展名
+// codeFileExtensions lists file extensions treated as code files by the web uploader.
 var codeFileExtensions = strings.Fields("asm asset bib boo c c++ cc ccc clang-format class cls coffee conf config cpp cql cs csh css cu cuh curl cxx d dart el erl es ets flake8 gitignore go gv h h++ hh hpp hrl hs htc htm html hxx in ini ipynb jad java js json json5 jsx jtd kt ktm lhs local lsp ltx lua m manifest map md meta metal mjs mm mo n3 p pas patch php pie pl pm po properties ps1 py r rb rmd rs s sample sass sc scala scm scss sgm sgml sh shaclc shex shtml si sl sos spo sql sty swift symbols t tag tcl tk tm toml tr ts tsx ttl types uri uris vue wgsl wml wmls xml yaml yml zone zsh")
 
-// attachmentType 按官网上传组件的规则返回生成请求中附件的类型编号：代码文件为 16，其余按 MIME 类型，文本 3、图片 1、音频 4、视频 2、未知 0
+// attachmentType returns the attachment type code for a generate request per web uploader rules: 16 for code files, otherwise by MIME type (text=3, image=1, audio=4, video=2, unknown=0).
 func attachmentType(mimeType string, fileName string) int {
 	if slices.Contains(codeFileNames, path.Base(fileName)) {
 		return 16

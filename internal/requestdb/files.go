@@ -16,35 +16,35 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/logging"
 )
 
-// StoredFile 是文件接口保存的文件元数据，内容位于数据目录的 files/<ID>
+// StoredFile holds file metadata saved by the files API; content is stored at <dataDir>/files/<ID>.
 type StoredFile struct {
 	ID        string
 	CreatedAt time.Time
-	// ExpiresAt 为零值时文件不过期
+	// ExpiresAt is zero when the file does not expire.
 	ExpiresAt time.Time
 	Filename  string
 	MIMEType  string
 	Bytes     int64
 	Purpose   string
-	// SHA256 为内容 SHA-256 的十六进制
+	// SHA256 is the lowercase hex-encoded SHA-256 digest of the content.
 	SHA256 string
-	// Source 为 uploaded（客户端上传）或 generated（服务生成）
+	// Source is "uploaded" (client upload) or "generated" (server-generated).
 	Source string
 }
 
-// FileQuery 选择文件列表的用途、顺序、游标与数量
+// FileQuery specifies filters, sort order, cursor, and limit for listing files.
 type FileQuery struct {
 	Purpose string
-	// Ascending 为真时按创建时间从旧到新
+	// Ascending orders by created_at ascending when true.
 	Ascending bool
-	// After 为上一页最后一个文件 ID
+	// After is the last file ID from the previous page.
 	After string
-	// IDs 非空时只返回其中的文件
+	// IDs restricts results to matching file IDs when non-empty.
 	IDs   []string
 	Limit int
 }
 
-// FilesDir 返回文件内容目录，位于请求账本所在目录的 files
+// FilesDir returns the directory storing file contents under the request DB directory.
 func (store *Store) FilesDir() (string, error) {
 	var path string
 	if err := store.reads.QueryRow(`SELECT file FROM pragma_database_list WHERE name='main'`).Scan(&path); err != nil {
@@ -53,11 +53,11 @@ func (store *Store) FilesDir() (string, error) {
 	return filepath.Join(filepath.Dir(path), "files"), nil
 }
 
-// removeInterruptedUploads 删除进程中断时留下的上传临时文件
+// removeInterruptedUploads removes temporary upload files left behind by an interrupted process.
 func (store *Store) removeInterruptedUploads() {
 	dir, err := store.FilesDir()
 	if err != nil {
-		logging.Warn(logging.SourceService, "清理上传临时文件失败", "错误", err)
+		logging.Warn(logging.SourceService, "failed to clean up temp upload files", "error", err)
 		return
 	}
 	entries, err := os.ReadDir(dir)
@@ -67,13 +67,13 @@ func (store *Store) removeInterruptedUploads() {
 	for _, entry := range entries {
 		if strings.HasSuffix(entry.Name(), ".part") {
 			if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil {
-				logging.Warn(logging.SourceService, "清理上传临时文件失败", "错误", err)
+				logging.Warn(logging.SourceService, "failed to clean up temp upload file", "error", err)
 			}
 		}
 	}
 }
 
-// filePath 返回文件内容路径，ID 只能含字母、数字、连字符与下划线
+// filePath returns the content path for a file ID; IDs may only contain ASCII letters, digits, hyphens, and underscores.
 func (store *Store) filePath(id string) (string, error) {
 	if id == "" || strings.Trim(id, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != "" {
 		return "", ErrNotFound
@@ -85,11 +85,11 @@ func (store *Store) filePath(id string) (string, error) {
 	return filepath.Join(dir, id), nil
 }
 
-// CreateFile 写入文件内容并登记元数据，返回含字节数与 SHA-256 的记录
+// CreateFile writes file content and registers metadata, returning the record with byte size and SHA-256 populated.
 func (store *Store) CreateFile(ctx context.Context, file StoredFile, content io.Reader) (StoredFile, error) {
 	path, err := store.filePath(file.ID)
 	if err != nil {
-		return StoredFile{}, fmt.Errorf("文件 ID %q 无效", file.ID)
+		return StoredFile{}, fmt.Errorf("invalid file ID %q", file.ID)
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return StoredFile{}, err
@@ -127,7 +127,7 @@ func (store *Store) CreateFile(ctx context.Context, file StoredFile, content io.
 	return file, nil
 }
 
-// UpdateFile 修改文件的用途与过期时间
+// UpdateFile updates a file's purpose and expiration time.
 func (store *Store) UpdateFile(ctx context.Context, file StoredFile) error {
 	var expires int64
 	if !file.ExpiresAt.IsZero() {
@@ -137,7 +137,7 @@ func (store *Store) UpdateFile(ctx context.Context, file StoredFile) error {
 	return err
 }
 
-// File 返回未过期文件的元数据，不存在时返回 ErrNotFound
+// File returns metadata for a non-expired file, or ErrNotFound if missing.
 func (store *Store) File(ctx context.Context, id string) (StoredFile, error) {
 	store.purgeFiles(ctx)
 	rows, err := store.reads.QueryContext(ctx, `SELECT `+fileColumns+` FROM files WHERE id=?`, id)
@@ -154,7 +154,7 @@ func (store *Store) File(ctx context.Context, id string) (StoredFile, error) {
 	return files[0], nil
 }
 
-// OpenFile 返回文件元数据与内容，调用方负责关闭内容
+// OpenFile returns file metadata and an open handle; the caller must close it.
 func (store *Store) OpenFile(ctx context.Context, id string) (StoredFile, *os.File, error) {
 	file, err := store.File(ctx, id)
 	if err != nil {
@@ -171,7 +171,7 @@ func (store *Store) OpenFile(ctx context.Context, id string) (StoredFile, *os.Fi
 	return file, content, err
 }
 
-// ReadFile 返回文件元数据与全部内容
+// ReadFile returns file metadata and full content bytes.
 func (store *Store) ReadFile(ctx context.Context, id string) (StoredFile, []byte, error) {
 	file, content, err := store.OpenFile(ctx, id)
 	if err != nil {
@@ -182,7 +182,7 @@ func (store *Store) ReadFile(ctx context.Context, id string) (StoredFile, []byte
 	return file, data, err
 }
 
-// Files 按查询返回一页未过期文件与是否还有下一页
+// Files returns a page of non-expired files matching query and whether another page exists.
 func (store *Store) Files(ctx context.Context, query FileQuery) ([]StoredFile, bool, error) {
 	store.purgeFiles(ctx)
 	where, args := []string{"1=1"}, []any{}
@@ -230,7 +230,7 @@ func (store *Store) Files(ctx context.Context, query FileQuery) ([]StoredFile, b
 	return files, false, nil
 }
 
-// DeleteFile 删除文件元数据与内容，返回是否存在
+// DeleteFile deletes file metadata and content, returning whether it existed.
 func (store *Store) DeleteFile(ctx context.Context, id string) (bool, error) {
 	result, err := store.db.ExecContext(ctx, `DELETE FROM files WHERE id=?`, id)
 	if err != nil {
@@ -248,10 +248,10 @@ func (store *Store) DeleteFile(ctx context.Context, id string) (bool, error) {
 	return true, nil
 }
 
-// fileColumns 是文件表按 scanFiles 顺序读取的列
+// fileColumns lists columns of the files table in scanFiles order.
 const fileColumns = `id,created_at,expires_at,filename,mime_type,bytes,purpose,sha256,source`
 
-// scanFiles 读取文件行并关闭结果集
+// scanFiles reads file rows and closes the result set.
 func scanFiles(rows *sql.Rows) ([]StoredFile, error) {
 	defer rows.Close()
 	var files []StoredFile
@@ -270,7 +270,7 @@ func scanFiles(rows *sql.Rows) ([]StoredFile, error) {
 	return files, rows.Err()
 }
 
-// purgeFiles 删除已过期的文件、生成超过 GeneratedRetention 的生成文件，以及未过期文件总量超过 FilesLimit 时从最早起超出的文件
+// purgeFiles deletes expired files, generated files older than GeneratedRetention, and oldest non-expired files when total size exceeds FilesLimit.
 func (store *Store) purgeFiles(ctx context.Context) {
 	now := time.Now()
 	rows, err := store.reads.QueryContext(ctx, `SELECT id, expired FROM (SELECT id, expired,
@@ -294,7 +294,7 @@ func (store *Store) purgeFiles(ctx context.Context) {
 	}
 	_ = rows.Close()
 	if overflow > 0 {
-		logging.Info(logging.SourceService, "文件总量超过上限，删除最早的文件", "上限", "4 GiB", "删除", overflow)
+		logging.Info(logging.SourceService, "total file size exceeded limit, removing oldest files", "limit", "4 GiB", "deleted", overflow)
 	}
 	for _, id := range ids {
 		_, _ = store.DeleteFile(ctx, id)

@@ -16,7 +16,7 @@ func (c *Client) replaceCookies(cookies []Cookie) error {
 	for _, cookie := range cookies {
 		cookie = normalizeCookie(cookie, "gemini.google.com")
 		if cookie.Name == "" {
-			return fmt.Errorf("Cookie 名为空")
+			return fmt.Errorf("cookie name is empty")
 		}
 		target, err := cookieURL(cookie)
 		if err != nil {
@@ -76,7 +76,7 @@ func (c *Client) absorbResponseCookies(requestURL *url.URL, resp *http.Response)
 		return nil
 	}
 	if err := c.save(c.cookieSnapshotLocked()); err != nil {
-		return fmt.Errorf("保存账号 Cookie: %w", err)
+		return fmt.Errorf("save account cookies: %w", err)
 	}
 	return nil
 }
@@ -98,7 +98,7 @@ func (c *Client) cookieSnapshotLocked() []Cookie {
 	return result
 }
 
-// cookieSnapshot 返回当前 Cookie 的副本
+// cookieSnapshot returns a copy of the current cookies.
 func (c *Client) cookieSnapshot() []Cookie {
 	c.cookieMu.Lock()
 	defer c.cookieMu.Unlock()
@@ -125,12 +125,12 @@ func cookieKey(cookie Cookie) string {
 func cookieURL(cookie Cookie) (*url.URL, error) {
 	host := strings.TrimPrefix(cookie.Domain, ".")
 	if host == "" {
-		return nil, fmt.Errorf("Cookie %q 没有域名", cookie.Name)
+		return nil, fmt.Errorf("cookie %q has no domain", cookie.Name)
 	}
 	return url.Parse("https://" + host + "/")
 }
 
-// cookieDomain 把 Set-Cookie 的 Domain 属性写成带前导点的域 Cookie，没有该属性时保持为空并按 host-only 处理
+// cookieDomain formats the Set-Cookie Domain attribute with a leading dot for domain cookies, or empty for host-only cookies.
 func cookieDomain(attribute string) string {
 	attribute = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(attribute)), ".")
 	if attribute == "" {
@@ -139,7 +139,7 @@ func cookieDomain(attribute string) string {
 	return "." + attribute
 }
 
-// toHTTPCookie 转换为 jar 使用的 Cookie，只有带前导点的域 Cookie 写入 Domain 属性
+// toHTTPCookie converts a Cookie for use by the cookie jar, writing Domain only for domain cookies with a leading dot.
 func toHTTPCookie(cookie Cookie) *http.Cookie {
 	domain := ""
 	if strings.HasPrefix(cookie.Domain, ".") {

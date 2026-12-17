@@ -8,7 +8,7 @@ import (
 	"unicode"
 )
 
-// geminiResponseFormat 为 generationConfig.responseFormat 的一项输出格式
+// geminiResponseFormat represents an output format item in generationConfig.responseFormat
 type geminiResponseFormat struct {
 	Text *struct {
 		MIMEType string          `json:"mimeType"`
@@ -21,7 +21,7 @@ type geminiResponseFormat struct {
 	Video json.RawMessage `json:"video"`
 }
 
-// geminiResponseFormats 按 REST 的单个对象或 SDK 的数组读取 responseFormat
+// geminiResponseFormats parses responseFormat as either a single REST object or an SDK array
 func geminiResponseFormats(raw json.RawMessage) ([]geminiResponseFormat, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || string(trimmed) == "null" {
@@ -37,7 +37,7 @@ func geminiResponseFormats(raw json.RawMessage) ([]geminiResponseFormat, error) 
 	return formats, err
 }
 
-// geminiResponseFormatValues 为 responseFormat 枚举名对应的取值
+// geminiResponseFormatValues maps responseFormat enum names to their string values
 var geminiResponseFormatValues = map[string]string{
 	"APPLICATION_JSON":                "application/json",
 	"TEXT_PLAIN":                      "text/plain",
@@ -57,7 +57,7 @@ var geminiResponseFormatValues = map[string]string{
 	"ASPECT_RATIO_FOUR_BY_ONE":        "4:1",
 }
 
-// geminiResponseFormatValue 把 responseFormat 枚举名换成取值，其他值原样返回
+// geminiResponseFormatValue maps a responseFormat enum name to its value, returning other values unchanged
 func geminiResponseFormatValue(value string) string {
 	if mapped, ok := geminiResponseFormatValues[value]; ok {
 		return mapped
@@ -65,10 +65,10 @@ func geminiResponseFormatValue(value string) string {
 	return value
 }
 
-// geminiSchemaCounts 为 Gemini Schema 中按 int64 字符串传输的计数字段
+// geminiSchemaCounts lists count fields serialized as int64 strings in Gemini Schema
 var geminiSchemaCounts = map[string]bool{"minItems": true, "maxItems": true, "minLength": true, "maxLength": true, "minProperties": true, "maxProperties": true}
 
-// geminiSchema 把 Gemini Schema（大写类型、nullable、int64 字符串）转换为 JSON Schema
+// geminiSchema converts a Gemini Schema (uppercase types, nullable, int64 strings) into JSON Schema
 func geminiSchema(raw json.RawMessage) (json.RawMessage, error) {
 	if len(bytes.TrimSpace(raw)) == 0 || string(bytes.TrimSpace(raw)) == "null" {
 		return raw, nil
@@ -82,7 +82,7 @@ func geminiSchema(raw json.RawMessage) (json.RawMessage, error) {
 	return json.Marshal(convertGeminiSchema(schema))
 }
 
-// convertGeminiSchema 递归转换一个 Gemini Schema 节点
+// convertGeminiSchema recursively converts a Gemini Schema node
 func convertGeminiSchema(node any) any {
 	schema, ok := node.(map[string]any)
 	if !ok {
@@ -131,13 +131,13 @@ func convertGeminiSchema(node any) any {
 	return converted
 }
 
-// geminiOpaqueFields 为取值是自由 JSON 的字段，其中的键名属于用户数据
+// geminiOpaqueFields lists fields whose values are arbitrary JSON where keys belong to user data
 var geminiOpaqueFields = map[string]bool{
 	"args": true, "response": true, "parameters": true, "parametersJsonSchema": true,
 	"responseSchema": true, "responseJsonSchema": true, "partMetadata": true, "schema": true,
 }
 
-// geminiCamelKeys 按 proto3 JSON 规则把各层消息字段名转为 lowerCamelCase，同层两种写法并存时保留驼峰字段，自由 JSON 字段的取值原样保留；只扫描一遍定位要改名的键，其余字节原样复制
+// geminiCamelKeys converts message field names across all layers to lowerCamelCase per proto3 JSON rules (keeping camelCase when both forms coexist at the same level and preserving opaque JSON field values); scans once to locate keys to rename and copies all other bytes verbatim
 func geminiCamelKeys(raw []byte) ([]byte, error) {
 	value := bytes.TrimSpace(raw)
 	if len(value) == 0 || value[0] != '{' && value[0] != '[' {
@@ -165,19 +165,19 @@ func geminiCamelKeys(raw []byte) ([]byte, error) {
 	return append(output, value[last:]...), nil
 }
 
-// keyRename 是一个要改名的键：data[start:end] 是带引号的原键，name 是新键名
+// keyRename records a key to rename: data[start:end] is the quoted original key, and name is the new key name
 type keyRename struct {
 	start, end int
 	name       string
 }
 
-// camelScanner 在合法 JSON 中定位需要改为驼峰写法的消息字段名
+// camelScanner locates message field names in valid JSON that need conversion to lowerCamelCase
 type camelScanner struct {
 	data    []byte
 	renames []keyRename
 }
 
-// value 扫描从 i 开始的 JSON 值并返回其后的位置，opaque 为真时只跳过不记录
+// value scans a JSON value starting at i and returns the position after it; when opaque is true, it skips without recording renames
 func (s *camelScanner) value(i int, opaque bool) int {
 	i = s.space(i)
 	switch s.data[i] {
@@ -204,7 +204,7 @@ func (s *camelScanner) value(i int, opaque bool) int {
 	return i
 }
 
-// object 扫描从 i 开始的对象：成员名有下划线且同层没有驼峰写法时记为改名，自由 JSON 字段的取值不进入
+// object scans an object starting at i: marks member names containing underscores for renaming if no camelCase sibling exists at the same level, skipping opaque field values
 func (s *camelScanner) object(i int, opaque bool) int {
 	type member struct {
 		start, end int
@@ -237,7 +237,7 @@ func (s *camelScanner) object(i int, opaque bool) int {
 	return i + 1
 }
 
-// text 返回从 i 的引号开始的字符串之后的位置
+// text returns the position immediately after the quoted string starting at i
 func (s *camelScanner) text(i int) int {
 	j := i + 1
 	for {
@@ -253,7 +253,7 @@ func (s *camelScanner) text(i int) int {
 	}
 }
 
-// space 返回 i 起第一个非空白字符的位置
+// space returns the index of the first non-whitespace byte at or after i
 func (s *camelScanner) space(i int) int {
 	for i < len(s.data) && (s.data[i] == ' ' || s.data[i] == '\t' || s.data[i] == '\r' || s.data[i] == '\n') {
 		i++
@@ -261,7 +261,7 @@ func (s *camelScanner) space(i int) int {
 	return i
 }
 
-// geminiJSONName 返回 proto 字段名对应的 JSON 名
+// geminiJSONName converts a proto field name to its JSON name
 func geminiJSONName(name string) string {
 	if !strings.Contains(name, "_") {
 		return name

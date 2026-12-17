@@ -10,19 +10,19 @@ import (
 	"strings"
 )
 
-// widgetTags 是官网在正文中渲染为卡片的组件：步骤卡片、模板卡片与视频轮播
+// widgetTags lists the card widget tags rendered in the web UI body: Sequence, TemplateWidget, and Carousel.
 var widgetTags = []string{"Sequence", "TemplateWidget", "Carousel"}
 
-// widgetOpenPattern 匹配行首的组件开标签
+// widgetOpenPattern matches a widget opening tag at the start of a line.
 var widgetOpenPattern = regexp.MustCompile(`^<(Sequence|TemplateWidget|Carousel)(?:[\s>]|$)`)
 
-// widgetAttributePattern 匹配组件标签中的一个属性
+// widgetAttributePattern matches a single attribute inside a widget tag.
 var widgetAttributePattern = regexp.MustCompile(`([A-Za-z_][\w-]*)="([^"]*)"`)
 
-// videoPlaceholderPattern 匹配视频轮播中占位编号对应富内容第 5 项分组的序号
+// videoPlaceholderPattern matches the index into rich content group 5 for video carousel placeholders.
 var videoPlaceholderPattern = regexp.MustCompile(`^youtube_video_(\d+)$`)
 
-// renderWidgets 把代码块以外行首的步骤卡片、清单模板与视频轮播转为 Markdown；未闭合的 Sequence 放出已闭合的 Step，其余未闭合组件与可能是组件开头的末行从该行起截去
+// renderWidgets converts line-leading Sequence, checklist TemplateWidget, and video Carousel blocks outside code blocks to Markdown; an unclosed Sequence emits already-closed Steps, while other unclosed widgets and a trailing line that may be a partial opening tag are truncated from that line.
 func renderWidgets(candidate []any, raw string) string {
 	if !strings.Contains(raw, "<") {
 		return raw
@@ -87,7 +87,7 @@ func renderWidgets(candidate []any, raw string) string {
 	return strings.Join(output, "\n")
 }
 
-// widgetPrefix 判断末行是否可能是尚未写完的组件开标签
+// widgetPrefix reports whether the final line could be an incomplete widget opening tag.
 func widgetPrefix(line string) bool {
 	if !strings.HasPrefix(line, "<") || strings.HasSuffix(line, ">") {
 		return false
@@ -101,7 +101,7 @@ func widgetPrefix(line string) bool {
 	return false
 }
 
-// widgetAttributes 返回组件开标签的属性
+// widgetAttributes parses attributes from a widget opening tag.
 func widgetAttributes(tag string) map[string]string {
 	attributes := make(map[string]string)
 	for _, match := range widgetAttributePattern.FindAllStringSubmatch(tag, -1) {
@@ -110,7 +110,7 @@ func widgetAttributes(tag string) map[string]string {
 	return attributes
 }
 
-// renderWidget 把一个组件的内容行转为 Markdown，数据对不上的视频轮播返回空
+// renderWidget converts a widget's body lines into Markdown, returning empty for unmatched video carousels.
 func renderWidget(candidate []any, name string, attributes map[string]string, body []string) string {
 	switch name {
 	case "Sequence":
@@ -121,7 +121,7 @@ func renderWidget(candidate []any, name string, attributes map[string]string, bo
 	return renderTemplate(attributes, body)
 }
 
-// renderSequence 把每个已闭合的 Step 写为带序号的粗体标题、副标题与去掉公共缩进的正文，尚未闭合的 Step 不输出
+// renderSequence formats each closed Step with a numbered bold title, subtitle, and dedented body, omitting any unclosed Step.
 func renderSequence(body []string) string {
 	var steps []string
 	for index := 0; index < len(body); index++ {
@@ -151,7 +151,7 @@ func renderSequence(body []string) string {
 	return strings.Join(steps, "\n\n")
 }
 
-// dedent 去掉各行共同的前导空白，只含空白的行写为空行
+// dedent strips common leading whitespace from lines, turning whitespace-only lines into empty lines.
 func dedent(lines []string) string {
 	common := -1
 	for _, line := range lines {
@@ -171,7 +171,7 @@ func dedent(lines []string) string {
 	return strings.Join(result, "\n")
 }
 
-// renderVideoCarousel 把视频占位换成富内容第 5 项分组中的视频链接列表
+// renderVideoCarousel replaces video placeholders with a Markdown list of video links from rich content group 5.
 func renderVideoCarousel(candidate []any, body []string) string {
 	groups, _ := richContentField(candidate, 4)
 	list, _ := groups.([]any)
@@ -204,7 +204,7 @@ func renderVideoCarousel(candidate []any, body []string) string {
 	return strings.Join(items, "\n")
 }
 
-// renderTemplate 把模板卡片写为粗体标题加内容：清单模板的 JSON 按分类写为任务列表，其他模板保留原内容
+// renderTemplate formats a template card as a bold header plus content: checklist JSON is rendered as grouped task lists, while other templates keep their raw content.
 func renderTemplate(attributes map[string]string, body []string) string {
 	head := ""
 	if attributes["header_title"] != "" {
@@ -219,7 +219,7 @@ func renderTemplate(attributes map[string]string, body []string) string {
 	return strings.TrimSpace(head + content)
 }
 
-// renderChecklist 把清单模板代码块中的 JSON 按分类顺序写为任务列表，无法解析时返回空
+// renderChecklist converts JSON inside a checklist template code block into grouped task lists, returning empty if unparseable.
 func renderChecklist(content string) string {
 	content = strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(content, "```json"), "```"), "```")
 	var data struct {

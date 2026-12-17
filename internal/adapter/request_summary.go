@@ -2,7 +2,7 @@ package adapter
 
 import "encoding/json"
 
-// responsesInputCount 返回 Responses input 的条目数，字符串输入计为 1
+// responsesInputCount returns the number of items in Responses input, counting a string input as 1
 func responsesInputCount(raw json.RawMessage) int {
 	var items []json.RawMessage
 	if json.Unmarshal(raw, &items) == nil {
@@ -14,7 +14,7 @@ func responsesInputCount(raw json.RawMessage) int {
 	return 0
 }
 
-// geminiToolCount 返回 Gemini tools 中的函数声明数与内置工具数
+// geminiToolCount returns the total count of function declarations and built-in tools in Gemini tools
 func geminiToolCount(raw json.RawMessage) int {
 	var tools []map[string]json.RawMessage
 	if json.Unmarshal(raw, &tools) != nil {

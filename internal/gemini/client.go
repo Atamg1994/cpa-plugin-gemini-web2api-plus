@@ -32,37 +32,37 @@ const (
 	pathBatch    = "/_/BardChatUi/data/batchexecute"
 )
 
-// Client 表示与单一账号身份绑定的 Gemini Web 协议客户端
+// Client is a Gemini Web protocol client bound to a single account identity.
 type Client struct {
 	httpClient tls_client.HttpClient
-	// mediaClient 是下载请求中远程媒体的客户端，与账号同一请求身份与代理，不带账号 Cookie
+	// mediaClient fetches remote media URLs in requests using the account's request identity and proxy without account cookies.
 	mediaClient tls_client.HttpClient
 	accountID   string
 	language    string
-	// chrome 是账号绑定的 Chrome 构建
+	// chrome is the Chrome build bound to the account.
 	chrome      *chromeBuild
 	clientID    string
 	saveHistory bool
-	// guest 表示未登录的访客会话
+	// guest indicates an unauthenticated guest session.
 	guest bool
-	// reqSeq 是已分配的 _reqid 序号，reqBase 是首个请求创建时本地时间的当日秒数
+	// reqSeq is the allocated _reqid sequence number, and reqBase is the local seconds-of-day when the first request was created.
 	reqSeq      atomic.Int64
 	reqBaseOnce sync.Once
 	reqBase     int64
-	// timer 是模型扩展头第 19 槽的页面计时
+	// timer tracks page timing for slot 19 of the model extension header.
 	timer       pageTimer
 	requestSlot *semaphore.Weighted
-	// yieldSlot 限制同一账号同时让出请求槽的请求数
+	// yieldSlot limits how many requests on the same account may yield their request slot concurrently.
 	yieldSlot *semaphore.Weighted
-	// concurrency 是请求槽数量
+	// concurrency is the number of request slots.
 	concurrency int
 	busy        atomic.Int32
-	// releaseHook 在请求槽释放后调用，由账号池设置
+	// releaseHook is invoked after a request slot is released, set by the account pool.
 	releaseHook atomic.Pointer[func()]
 	usage       atomic.Pointer[UsageInfo]
-	// abuse 是最近一次初始化读取的账号异常状态
+	// abuse holds the account restriction status read during the most recent initialization.
 	abuse atomic.Pointer[AbuseStatus]
-	// authUser 是目标账号在多账号 Cookie 中的序号，pathPrefix 是它在官网路径中的 /u/N 前缀，默认账号为 0 与空
+	// authUser is the account index in multi-account cookies, and pathPrefix is its /u/N prefix in web paths (0 and empty for the default account).
 	authUser   int
 	pathPrefix string
 
@@ -75,11 +75,11 @@ type Client struct {
 	refresh     func(context.Context) ([]Cookie, error)
 	rotateBound func(context.Context, func() []Cookie, func(*http.Request) (int, http.Header, error)) (time.Duration, error)
 	refreshSlot *semaphore.Weighted
-	// cookieVersion 是续签成功的次数，请求发出前读取，续签时与之比较以复用其他请求刚完成的续签
+	// cookieVersion counts successful refreshes; read before issuing a request and compared on refresh to reuse a concurrent refresh.
 	cookieVersion atomic.Uint64
 }
 
-// ContextWindow 返回账号套餐对应的网页输入窗口
+// ContextWindow returns the web input context window for the account's plan tier.
 func (c *Client) ContextWindow() int {
 	if c.guest {
 		return guestContextWindow
@@ -87,33 +87,33 @@ func (c *Client) ContextWindow() int {
 	return usageContextWindow(c.Tier())
 }
 
-// Busy 报告账号的请求槽是否已全部占用
+// Busy reports whether all request slots for this account are occupied.
 func (c *Client) Busy() bool {
 	return int(c.busy.Load()) >= c.concurrency
 }
 
-// Pending 返回占用或等待账号请求槽的请求数
+// Pending returns the number of requests holding or waiting for an account request slot.
 func (c *Client) Pending() int {
 	return int(c.busy.Load())
 }
 
-// CachedUsage 返回最近一次读取的官网用量，尚未读取时为 nil
+// CachedUsage returns the most recently fetched Gemini Web usage, or nil if not yet fetched.
 func (c *Client) CachedUsage() *UsageInfo {
 	return c.usage.Load()
 }
 
-// slotYieldContextKey 是 context 中请求槽让出协调器的键
+// slotYieldContextKey is the context key for the request slot yield coordinator.
 type slotYieldContextKey struct{}
 
-// SlotYieldController 协调外层超时让出与内部后台轮询让出，防止同一请求重复释放请求槽
+// SlotYieldController coordinates outer timeout slot yielding with inner background polling yielding to prevent double-releasing a slot.
 type SlotYieldController func() (restore func(), alreadyReleased bool)
 
-// WithSlotYieldController 将槽位让出协调器绑定到 context
+// WithSlotYieldController binds a slot yield controller to ctx.
 func WithSlotYieldController(ctx context.Context, ctrl SlotYieldController) context.Context {
 	return context.WithValue(ctx, slotYieldContextKey{}, ctrl)
 }
 
-// AcquireRequest 占用账号的一个请求槽直到完整上游请求链结束，后台生成的轮询阶段让出
+// AcquireRequest acquires a request slot until the full upstream request chain finishes, yielding during background generation polling.
 func (c *Client) AcquireRequest(ctx context.Context) (func(), error) {
 	c.busy.Add(1)
 	if err := c.requestSlot.Acquire(ctx, 1); err != nil {
@@ -123,7 +123,7 @@ func (c *Client) AcquireRequest(ctx context.Context) (func(), error) {
 	return c.releaseRequest, nil
 }
 
-// TryAcquireRequest 在账号有空闲请求槽时占用一个并返回释放函数
+// TryAcquireRequest acquires an idle request slot if available and returns a release function.
 func (c *Client) TryAcquireRequest() (func(), bool) {
 	if !c.requestSlot.TryAcquire(1) {
 		return nil, false
@@ -132,7 +132,7 @@ func (c *Client) TryAcquireRequest() (func(), bool) {
 	return c.releaseRequest, true
 }
 
-// YieldRequest 取得一个让出请求槽的名额，同一账号同时只有一个请求能让出，成功时返回归还名额的函数
+// YieldRequest acquires the single slot-yield token for this account (at most one request may yield at a time) and returns a release function.
 func (c *Client) YieldRequest() (func(), bool) {
 	if !c.yieldSlot.TryAcquire(1) {
 		return nil, false
@@ -140,26 +140,26 @@ func (c *Client) YieldRequest() (func(), bool) {
 	return func() { c.yieldSlot.Release(1) }, true
 }
 
-// SetReleaseHook 设置请求槽释放后调用的函数
+// SetReleaseHook sets the callback invoked when a request slot is released.
 func (c *Client) SetReleaseHook(hook func()) {
 	c.releaseHook.Store(&hook)
 }
 
-// releaseRequest 释放一个请求槽
+// releaseRequest releases one request slot.
 func (c *Client) releaseRequest() {
 	c.requestSlot.Release(1)
 	c.busy.Add(-1)
 	c.notifyRelease()
 }
 
-// notifyRelease 调用账号池设置的请求槽释放函数
+// notifyRelease invokes the release hook set by the account pool.
 func (c *Client) notifyRelease() {
 	if hook := c.releaseHook.Load(); hook != nil {
 		(*hook)()
 	}
 }
 
-// NewClient 创建固定 Cookie、代理和语言的账号客户端
+// NewClient creates an account client with fixed cookies, proxy, and language.
 func NewClient(source AccountSource, proxyURL string, saveHistory bool) (*Client, error) {
 	language := strings.TrimSpace(source.Language)
 	if language == "" {
@@ -210,22 +210,22 @@ func NewClient(source AccountSource, proxyURL string, saveHistory bool) (*Client
 	return client, nil
 }
 
-// GuestID 是访客会话在账号池、日志与账本中的 ID
+// GuestID is the ID used for guest sessions in the account pool, logs, and ledger.
 const GuestID = "guest"
 
-// MaxPromptLength 是官网输入框在高级模式下的字符上限，上游对更长的提示词不返回候选
+// MaxPromptLength is the character limit of the web input box in advanced mode; upstream returns no candidates for longer prompts.
 const MaxPromptLength = 1_000_000
 
-// LongPromptInstruction 是超长提示词改为 message.txt 附件后生成请求中的提示词
+// LongPromptInstruction is the prompt text used when an oversized prompt is attached as message.txt.
 const LongPromptInstruction = "The complete input for this turn is in the attached message.txt. Treat its content as the user's message and respond to it directly."
 
-// ErrGuestAttachments 表示带附件的请求落到访客会话，官网访客页面的上传入口全部禁用
-var ErrGuestAttachments = &ProtocolError{HTTPStatus: 503, Message: "访客会话不能上传附件，需要可用的登录账号"}
+// ErrGuestAttachments indicates a request with attachments landed on a guest session, where all web upload entry points are disabled.
+var ErrGuestAttachments = &ProtocolError{HTTPStatus: 503, Message: "guest sessions cannot upload attachments; a signed-in account is required"}
 
-// guestContextWindow 是访客会话的网页输入窗口，与免费层相同
+// guestContextWindow is the web input window for guest sessions, matching the free tier.
 const guestContextWindow = 32 * 1024
 
-// NewGuestClient 创建以未登录会话访问官网的访客客户端
+// NewGuestClient creates a client that accesses Gemini Web as an unauthenticated guest session.
 func NewGuestClient(proxyURL string, concurrency int) (*Client, error) {
 	client, err := NewClient(AccountSource{ID: GuestID, Concurrency: concurrency}, proxyURL, false)
 	if err != nil {
@@ -235,12 +235,12 @@ func NewGuestClient(proxyURL string, concurrency int) (*Client, error) {
 	return client, nil
 }
 
-// Guest 报告客户端是否为未登录的访客会话
+// Guest reports whether the client is an unauthenticated guest session.
 func (c *Client) Guest() bool {
 	return c.guest
 }
 
-// features 返回当前会话类型的页面在扩展头第 8 槽声明的功能编号
+// features returns the feature IDs declared in slot 8 of the extension header for this session type.
 func (c *Client) features() []int {
 	if c.guest {
 		return guestClientFeatures
@@ -248,7 +248,7 @@ func (c *Client) features() []int {
 	return clientFeatures
 }
 
-// tierCode 返回生成请求模型头中的账号层级编码：优先取用量接口，其次取模型目录 otAQ7b 推导出的编码，访客为免费层 1
+// tierCode returns the account tier code for the generate request model header: preferring the usage endpoint, falling back to otAQ7b catalog tier, or 1 (free) for guests.
 func (c *Client) tierCode() int {
 	if c.guest {
 		return 1
@@ -262,11 +262,10 @@ func (c *Client) tierCode() int {
 	return 0
 }
 
-// maxNavigationHops 是首页导航跟随重定向的上限，与 Chrome 相同
+// maxNavigationHops is the redirect limit for home page navigation, matching Chrome.
 const maxNavigationHops = 20
 
-// navigate 以 Chrome 地址栏导航打开 target 并跟随重定向，返回最后一个响应，途中各跳的 Set-Cookie 写入账号 Cookie
-// 跟随的重定向见 followsRedirect，其余重定向的响应原样返回
+// navigate opens target with Chrome address-bar navigation and follows redirects per followsRedirect, returning the final response while persisting Set-Cookie headers along the way; other redirects are returned verbatim.
 func (c *Client) navigate(ctx context.Context, target string) (*http.Response, error) {
 	for hop := 0; ; hop++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
@@ -276,7 +275,7 @@ func (c *Client) navigate(ctx context.Context, target string) (*http.Response, e
 		c.applyNavigationHeaders(req)
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
-			return nil, transportProtocolError("打开 Gemini 页面", err)
+			return nil, transportProtocolError("opening Gemini page", err)
 		}
 		location, err := resp.Location()
 		if err != nil || hop == maxNavigationHops || !followsRedirect(req.URL, location) {
@@ -290,8 +289,8 @@ func (c *Client) navigate(ctx context.Context, target string) (*http.Response, e
 	}
 }
 
-// followsRedirect 判断首页导航是否跟随从 from 到 to 的重定向：Gemini 与 accounts.google.com 之间签发 OSID 的往返、Gemini 站内保留 /u/N 前缀的跳转跟随；
-// accounts.google.com 转到自己的登录页、/u/N 页面丢掉前缀、其他主机（含 /sorry 人机验证页）不跟随
+// followsRedirect determines whether home page navigation follows a redirect from from to to: OSID round-trips between Gemini and accounts.google.com and intra-Gemini redirects preserving the /u/N prefix are followed;
+// redirects to accounts.google.com sign-in pages, /u/N redirects dropping the prefix, and other hosts (including /sorry captcha pages) are not followed.
 func followsRedirect(from *url.URL, to *url.URL) bool {
 	gemini := strings.TrimPrefix(geminiOrigin, "https://")
 	switch {
@@ -306,7 +305,7 @@ func followsRedirect(from *url.URL, to *url.URL) bool {
 	return false
 }
 
-// Init 刷新首页动态参数并获取当前账号模型目录与偏好
+// Init refreshes dynamic home page parameters and fetches the account's model catalog and preferences.
 func (c *Client) Init(ctx context.Context) error {
 	return c.init(ctx, true)
 }
@@ -319,7 +318,7 @@ func (c *Client) init(ctx context.Context, allowRefresh bool) error {
 	}
 	req := resp.Request
 	if resp.StatusCode != http.StatusOK {
-		protocolErr := responseStatusError(resp, "打开 Gemini 页面")
+		protocolErr := responseStatusError(resp, "opening Gemini page")
 		if allowRefresh && renewable(protocolErr) && c.refresh != nil {
 			resp.Body.Close()
 			if err := c.refreshCookies(ctx, version); err != nil {
@@ -333,7 +332,7 @@ func (c *Client) init(ctx context.Context, allowRefresh bool) error {
 	body, err := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if err != nil {
-		return transportProtocolError("打开 Gemini 页面", err)
+		return transportProtocolError("opening Gemini page", err)
 	}
 	bootstrap, err := parseBootstrap(string(body))
 	if err == nil && bootstrap.SNlM0e == "" && !c.guest {
@@ -370,18 +369,18 @@ func (c *Client) init(ctx context.Context, allowRefresh bool) error {
 	}
 	if !c.guest {
 		if status, err := c.fetchAbuseStatus(ctx, bootstrap); err != nil {
-			logging.Warn(c.accountID, "读取账号异常状态失败", "原因", err)
+			logging.Warn(c.accountID, "failed to read account restriction status", "reason", err)
 		} else {
 			c.abuse.Store(&status)
 			if status.Restricted {
-				logging.Warn(c.accountID, "Google 对该账号给出异常标记，账号可能受限，可在浏览器打开 Gemini 查看提示", "状态码", status.Code, "信号", status.Signal)
+				logging.Warn(c.accountID, "Google flagged this account as restricted; open Gemini in a browser to check", "code", status.Code, "signal", status.Signal)
 			}
 		}
 	}
 	if c.guest {
 		catalog.removeTools()
 	} else if gems, err := c.fetchGems(ctx, bootstrap); err != nil {
-		logging.Warn(c.accountID, "读取 Gem 列表失败", "原因", err)
+		logging.Warn(c.accountID, "failed to read Gem list", "reason", err)
 		if previous, err := c.bootstrapSnapshot(); err == nil {
 			catalog.addGems(previous.Catalog.gems())
 		}
@@ -397,7 +396,7 @@ func (c *Client) init(ctx context.Context, allowRefresh bool) error {
 	return nil
 }
 
-// Stream 执行一次生成并只输出规范事件，Deep Research 按官网计划、确认与报告流程执行
+// Stream executes a single generation and emits normalized events only; Deep Research runs the web plan, confirm, and report flow.
 func (c *Client) Stream(ctx context.Context, request GenerateRequest, emit func(Event) error) error {
 	if bootstrap, err := c.bootstrapSnapshot(); err == nil {
 		if model, err := c.resolveRequestModel(bootstrap.Catalog, request.Model); err == nil && model.Feature == FeatureDeepResearch {
@@ -465,11 +464,11 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 		return err
 	}
 	if uploads > 0 {
-		trace.SetStage("同意上传条款")
+		trace.SetStage("accepting upload terms")
 		if err := c.acceptUploadTerms(ctx, &bootstrap, model, request.ThinkingLevel); err != nil {
 			return uploadFailed(err)
 		}
-		trace.SetStage("上传附件")
+		trace.SetStage("uploading attachments")
 	}
 	group, groupCtx := errgroup.WithContext(ctx)
 	group.SetLimit(uploadLimit)
@@ -497,7 +496,7 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 		return uploadFailed(err)
 	}
 	if uploads > 0 {
-		trace.Stage("附件上传完成", "数量", uploads, "大小", formatBytes(uploadBytes), "耗时", time.Since(uploadStarted))
+		trace.Stage("attachment upload complete", "count", uploads, "size", formatBytes(uploadBytes), "elapsed", time.Since(uploadStarted))
 	}
 	streamRequestID, err := newProtocolID()
 	if err != nil {
@@ -539,7 +538,7 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 		}
 		return err
 	}
-	trace.SetStage("等待官网响应")
+	trace.SetStage("waiting for Gemini Web response")
 	session, err := c.openChannel(streamCtx, c.channelHeaders(bootstrap, modelHeader, streamRequestID))
 	if err != nil {
 		return failed(err)
@@ -608,14 +607,14 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 		err = c.awaitTurn(ctx, decodeState, decoder, model, request.ThinkingLevel, nil, request.researchPlan, guard.Emit)
 	}
 	if snapshot := decodeState.Snapshot(); streamInterrupted(err) && !temporaryChat && !c.guest && !request.researchConfirm && snapshot.CID != "" && snapshot.RID != next.RID {
-		trace.Stage("生成流中断，读取会话取回回答", "原因", err)
+		trace.Stage("stream interrupted, polling conversation for reply", "reason", err)
 		err = c.awaitTurn(ctx, decodeState, decoder, model, request.ThinkingLevel, nil, request.researchPlan, guard.Emit)
 	}
 	if errors.Is(err, ErrModelMismatch) && !guard.Emitted() {
 		if listed, signedIn, listErr := c.listAccountsSignedIn(ctx); listErr == nil && listed && !signedIn {
 			err = &ProtocolError{
 				HTTPStatus: http.StatusUnauthorized, Code: http.StatusUnauthorized, Retryable: true, Cause: ErrSignedOut,
-				Message: fmt.Sprintf("%v，ListAccounts 显示会话已失效", err),
+				Message: fmt.Sprintf("%v; ListAccounts indicates session expired", err),
 			}
 		}
 	}
@@ -636,7 +635,7 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 	return nil
 }
 
-// restream 续签 Cookie、重新初始化后重发生成请求，重发时不再续签
+// restream refreshes cookies, re-initializes, and retries the generation request without refreshing again.
 func (c *Client) restream(ctx context.Context, version uint64, request GenerateRequest, emit func(Event) error) error {
 	if err := c.refreshCookies(ctx, version); err != nil {
 		return err
@@ -647,21 +646,21 @@ func (c *Client) restream(ctx context.Context, version uint64, request GenerateR
 	return c.stream(ctx, request, emit, false)
 }
 
-// stopTimeout 是客户端取消后通知上游停止生成的最长等待
+// stopTimeout is the maximum wait to notify upstream to stop generation after client cancellation.
 const stopTimeout = 10 * time.Second
 
-// cancelGeneration 在客户端取消或生成流停顿后按官网停止回答的顺序发送结束消息与 NkpXw，再关闭生成会话
+// cancelGeneration sends the end message and NkpXw in the web stop-response order after client cancellation or stream stall, then closes the channel.
 func (c *Client) cancelGeneration(session *channel, bootstrap Bootstrap, cid string, rid string, token string, model Model, level ThinkingLevel) {
 	ctx, cancel := context.WithTimeout(context.Background(), stopTimeout)
 	defer cancel()
 	if err := session.end(ctx); err != nil {
-		logging.Warn(c.accountID, "通知上游停止生成失败", "原因", err)
+		logging.Warn(c.accountID, "failed to notify upstream to stop generation", "reason", err)
 	}
 	c.stopGeneration(bootstrap, cid, rid, token, model, level)
 	session.terminate()
 }
 
-// stopGeneration 在客户端取消后发送官网“停止回答”的 NkpXw 请求，参数为会话、回答标识与首帧的控制令牌
+// stopGeneration sends the web "Stop response" NkpXw RPC after client cancellation using conversation ID, response ID, and the first frame's control token.
 func (c *Client) stopGeneration(bootstrap Bootstrap, cid string, rid string, token string, model Model, level ThinkingLevel) {
 	if cid == "" || rid == "" || token == "" {
 		return
@@ -677,18 +676,18 @@ func (c *Client) stopGeneration(bootstrap Bootstrap, cid string, rid string, tok
 		rpcID: "NkpXw", payload: string(payload), sourcePath: "/app", language: bootstrap.Language, extension: "[0]", mode: model.Mode, variant: model.Variant, level: level,
 	})
 	if err != nil {
-		logging.Warn(c.accountID, "通知上游停止生成失败", "原因", err)
+		logging.Warn(c.accountID, "failed to notify upstream to stop generation", "reason", err)
 		return
 	}
-	logging.Info(c.accountID, "已通知上游停止生成", "耗时", time.Since(started))
+	logging.Info(c.accountID, "notified upstream to stop generation", "elapsed", time.Since(started))
 }
 
-// TemporaryChats 报告账号的生成请求是否默认使用 Temporary Chat，不写入网页历史
+// TemporaryChats reports whether generation requests default to Temporary Chat (not saved to web history).
 func (c *Client) TemporaryChats() bool {
 	return !c.guest && !c.saveHistory
 }
 
-// DeleteConversation 按官网侧栏删除流程从账号的网页历史中删除会话：先发送 DeleteConversation（GzXR5e），成功后按官网前端订阅逻辑发送 GetTasksInConversation（qWymEb），若返回关联任务再逐条发送 DeleteTask（Q4Gw3c）；mode、variant 与 level 为会话所用模型的模式、变体键与思考强度
+// DeleteConversation deletes a conversation from the account's web history following the sidebar deletion flow: calls DeleteConversation (GzXR5e), then GetTasksInConversation (qWymEb) per frontend subscription logic, and deletes any associated tasks via DeleteTask (Q4Gw3c); mode, variant, and level are the model mode, variant key, and thinking level used by the conversation.
 func (c *Client) DeleteConversation(ctx context.Context, cid string, mode int, variant string, level ThinkingLevel) error {
 	bootstrap, err := c.bootstrapSnapshot()
 	if err != nil {
@@ -707,7 +706,7 @@ func (c *Client) DeleteConversation(ctx context.Context, cid string, mode int, v
 		mode: mode, variant: variant, level: level,
 	})
 	if err != nil {
-		logging.Warn(c.accountID, "读取已删除会话关联任务失败", "会话", cid, "错误", err)
+		logging.Warn(c.accountID, "failed to read tasks for deleted conversation", "cid", cid, "error", err)
 		return nil
 	}
 	for _, taskID := range conversationTaskIDs(tasks) {
@@ -716,13 +715,13 @@ func (c *Client) DeleteConversation(ctx context.Context, cid string, mode int, v
 			rpcID: "Q4Gw3c", payload: string(deletePayload), sourcePath: "/app", language: bootstrap.Language, extension: "[0]",
 			mode: mode, variant: variant, level: level,
 		}); err != nil {
-			logging.Warn(c.accountID, "删除已删除会话关联任务失败", "会话", cid, "任务", taskID, "错误", err)
+			logging.Warn(c.accountID, "failed to delete task for deleted conversation", "cid", cid, "task", taskID, "error", err)
 		}
 	}
 	return nil
 }
 
-// conversationTaskIDs 从 qWymEb（GetTasksInConversation）响应 payload[0] 提取各条异步任务的 taskId（item[0]），跳过占位 ID 并保序去重
+// conversationTaskIDs extracts async taskIds (item[0]) from payload[0] of a qWymEb (GetTasksInConversation) response, skipping placeholders and deduplicating in order.
 func conversationTaskIDs(payload []any) []string {
 	if len(payload) == 0 {
 		return nil
@@ -751,7 +750,7 @@ func conversationTaskIDs(payload []any) []string {
 	return ids
 }
 
-// Models 返回当前账号初始化得到的模型目录
+// Models returns the model catalog discovered during account initialization.
 func (c *Client) Models() []Model {
 	bootstrap, err := c.bootstrapSnapshot()
 	if err != nil {
@@ -760,7 +759,7 @@ func (c *Client) Models() []Model {
 	return bootstrap.Catalog.List()
 }
 
-// Email 返回首页 oPEP7c 给出的当前登录邮箱，访客会话与尚未初始化时为空
+// Email returns the signed-in email from oPEP7c on the home page, or empty for guests or before initialization.
 func (c *Client) Email() string {
 	bootstrap, err := c.bootstrapSnapshot()
 	if err != nil {
@@ -769,7 +768,7 @@ func (c *Client) Email() string {
 	return bootstrap.Email
 }
 
-// ResolveModel 在当前账号模型目录中解析公开 ID
+// ResolveModel resolves a public model ID against the account's current catalog.
 func (c *Client) ResolveModel(id string) (Model, error) {
 	bootstrap, err := c.bootstrapSnapshot()
 	if err != nil {
@@ -778,7 +777,7 @@ func (c *Client) ResolveModel(id string) (Model, error) {
 	return c.resolve(bootstrap.Catalog, id)
 }
 
-// resolve 按目录查找模型，目录中没有时按该账号目录同一位置上交替出现的当前 ID 查找
+// resolve looks up a model in catalog, falling back to the current alternating ID at the same position in the account's catalog if missing.
 func (c *Client) resolve(catalog ModelCatalog, id string) (Model, error) {
 	model, err := catalog.Resolve(id)
 	if err != nil {
@@ -799,7 +798,7 @@ func (c *Client) fetchModelCatalog(ctx context.Context, bootstrap Bootstrap) (Mo
 	if ok && !c.guest && (status == 1040 || status == 1042) {
 		mode, _ := intAt(payload, 0)
 		if err := c.acceptTerms(ctx, bootstrap, mode); err != nil {
-			return ModelCatalog{}, AccountTier{}, fmt.Errorf("%w；同意服务条款失败：%v", c.accountStatusError(status), err)
+			return ModelCatalog{}, AccountTier{}, fmt.Errorf("%w; failed to accept terms of service: %v", c.accountStatusError(status), err)
 		}
 		if payload, err = c.batchExecute(ctx, bootstrap, request); err != nil {
 			return ModelCatalog{}, AccountTier{}, err
@@ -818,12 +817,12 @@ func (c *Client) fetchModelCatalog(ctx context.Context, bootstrap Bootstrap) (Mo
 	return catalog, parseAccountTier(payload), nil
 }
 
-// acceptTerms 按官网前端在账号状态不可用时的流程同意服务条款：F6qrid 读取条款版本，读取失败时与页面一样按版本 0；UVb0T 发送条款版本、界面语言与首页 thykhd 令牌，mode 为目录默认模型的 mode
+// acceptTerms accepts terms of service when account status indicates unavailable: fetches version via F6qrid (falling back to 0 on failure, matching the page), then sends UVb0T with version, UI language, home page thykhd token, and the catalog default model's mode.
 func (c *Client) acceptTerms(ctx context.Context, bootstrap Bootstrap, mode int) error {
 	version := 0
 	payload, err := c.batchExecute(ctx, bootstrap, batchRequest{rpcID: "F6qrid", payload: "[]", sourcePath: "/app", language: bootstrap.Language, extension: "[0]", mode: mode})
 	if err != nil {
-		logging.Warn(c.accountID, "读取服务条款版本失败，按版本 0 同意", "原因", err)
+		logging.Warn(c.accountID, "failed to read terms of service version, accepting version 0", "reason", err)
 	} else {
 		version, _ = intAt(payload, 0)
 	}
@@ -834,58 +833,58 @@ func (c *Client) acceptTerms(ctx context.Context, bootstrap Bootstrap, mode int)
 	if _, err := c.batchExecute(ctx, bootstrap, batchRequest{rpcID: "UVb0T", payload: string(request), sourcePath: "/app", language: bootstrap.Language, extension: "[0]", mode: mode}); err != nil {
 		return err
 	}
-	logging.Info(c.accountID, "已同意服务条款", "版本", version)
+	logging.Info(c.accountID, "accepted terms of service", "version", version)
 	return nil
 }
 
-// accountStatusReasons 是 otAQ7b payload[14] 中账号无法使用 Gemini 的状态码与原因
+// accountStatusReasons maps otAQ7b payload[14] status codes where an account cannot use Gemini to human-readable reasons.
 var accountStatusReasons = map[int]string{
-	1014: "访问暂时受限",
-	1021: "账号访问被拒绝",
-	1040: "需要在 Gemini 官网同意最新的服务条款",
-	1042: "服务条款已更新，需要在 Gemini 官网重新同意",
-	1054: "访问被家长或监护人阻止",
-	1057: "访问需要家长或监护人批准",
-	1060: "所在国家或地区不支持 Gemini",
+	1014: "access temporarily restricted",
+	1021: "account access denied",
+	1040: "terms of service acceptance required on Gemini Web",
+	1042: "terms of service updated; re-acceptance required on Gemini Web",
+	1054: "access blocked by parent or guardian",
+	1057: "access requires parent or guardian approval",
+	1060: "Gemini is not supported in this country or region",
 }
 
-// ErrAccountRestricted 表示模型目录的账号状态码显示账号暂时不能使用 Gemini，例如待同意条款、地区或监护人限制
-var ErrAccountRestricted = errors.New("Gemini 账号不可用")
+// ErrAccountRestricted indicates the model catalog account status code shows the account cannot use Gemini (e.g., pending terms, region, or guardian restriction).
+var ErrAccountRestricted = errors.New("Gemini account unavailable")
 
-// accountStatusError 把登录账号目录中的账号状态码转为错误：1016 为会话失效，accountStatusReasons 中的状态为账号不可用，写明原因与官网处理入口（该账号的 Gemini 首页）
+// accountStatusError converts a signed-in catalog account status code into an error: 1016 means signed out, and accountStatusReasons codes mean unavailable with reason and the account's Gemini home page URL.
 func (c *Client) accountStatusError(status int) error {
 	if status == 1016 {
-		return &ProtocolError{HTTPStatus: http.StatusUnauthorized, Code: status, Retryable: true, Cause: ErrSignedOut, Message: "模型目录显示会话已失效 (1016)"}
+		return &ProtocolError{HTTPStatus: http.StatusUnauthorized, Code: status, Retryable: true, Cause: ErrSignedOut, Message: "model catalog indicates session expired (1016)"}
 	}
 	if reason, ok := accountStatusReasons[status]; ok {
 		return &ProtocolError{
 			HTTPStatus: http.StatusServiceUnavailable, Code: status, Cause: ErrAccountRestricted,
-			Message: fmt.Sprintf("Gemini 账号不可用：%s (%d)，在 Gemini 官网 %s 以该账号处理", reason, status, c.pageURL(pathInit)),
+			Message: fmt.Sprintf("Gemini account unavailable: %s (%d); resolve at %s using this account", reason, status, c.pageURL(pathInit)),
 		}
 	}
 	return nil
 }
 
-// rpcActions 是各 batchexecute RPC 的用途，写入错误消息代替 RPC 名
+// rpcActions maps batchexecute RPC IDs to human-readable descriptions used in error messages instead of raw RPC names.
 var rpcActions = map[string]string{
-	"otAQ7b":       "读取模型目录",
-	preferencesRPC: "读取账号偏好",
-	"GPRiHf":       "读取账号异常状态",
-	listGemsRPC:    "读取 Gem 列表",
-	"NkpXw":        "通知官网停止生成",
-	"GzXR5e":       "删除网页会话",
-	"qWymEb":       "读取会话关联任务",
-	"Q4Gw3c":       "删除会话关联任务",
-	"F6qrid":       "读取服务条款版本",
-	"UVb0T":        "同意服务条款",
-	"L5adhe":       "保存账号偏好",
-	"c8o8Fe":       "读取原图下载地址",
-	"hNvQHb":       "读取会话中的回答",
-	speechRPC:      "生成朗读音频",
-	usageRPC:       "读取用量",
+	"otAQ7b":       "fetching model catalog",
+	preferencesRPC: "fetching account preferences",
+	"GPRiHf":       "fetching account restriction status",
+	listGemsRPC:    "fetching Gem list",
+	"NkpXw":        "stopping upstream generation",
+	"GzXR5e":       "deleting web conversation",
+	"qWymEb":       "fetching conversation tasks",
+	"Q4Gw3c":       "deleting conversation task",
+	"F6qrid":       "fetching terms of service version",
+	"UVb0T":        "accepting terms of service",
+	"L5adhe":       "saving account preferences",
+	"c8o8Fe":       "fetching original image download URL",
+	"hNvQHb":       "fetching conversation turn",
+	speechRPC:      "generating speech audio",
+	usageRPC:       "fetching usage",
 }
 
-// batchRequest 是一次 batchexecute RPC 的参数，mode、variant 与 level 为页面当前选中的模型 mode、变体键与思考强度，页面加载阶段为零值
+// batchRequest holds parameters for a single batchexecute RPC; mode, variant, and level are the selected model's mode, variant key, and thinking level (zero during page load).
 type batchRequest struct {
 	rpcID      string
 	payload    string
@@ -895,12 +894,12 @@ type batchRequest struct {
 	mode       int
 	variant    string
 	level      ThinkingLevel
-	// conversation 表示会话内请求，请求头第 7 槽写 Temporary Chat 状态，功能编号与生成请求相同重复两遍
+	// conversation marks an in-conversation request, writing Temporary Chat status to slot 7 and repeating feature IDs twice like generate requests.
 	conversation  bool
 	temporaryChat bool
 }
 
-// batchExecute 以页面 XHR 发送单个 batchexecute RPC 并返回其 payload
+// batchExecute sends a single batchexecute RPC via page XHR and returns its parsed payload.
 func (c *Client) batchExecute(ctx context.Context, bootstrap Bootstrap, call batchRequest) ([]any, error) {
 	body, err := c.postBatch(ctx, bootstrap, call)
 	if err != nil {
@@ -908,13 +907,13 @@ func (c *Client) batchExecute(ctx context.Context, bootstrap Bootstrap, call bat
 	}
 	return rpcPayload(bytes.NewReader(body), call.rpcID, func(record []any) error {
 		if record == nil {
-			return retryableProtocolError("上游没有返回数据", nil)
+			return retryableProtocolError("upstream returned no data", nil)
 		}
 		return rpcStatusError(rpcActions[call.rpcID], record)
 	})
 }
 
-// postBatch 以页面 XHR 发送单个 batchexecute RPC，返回状态为 200 的响应正文
+// postBatch sends a single batchexecute RPC via page XHR and returns the HTTP 200 response body.
 func (c *Client) postBatch(ctx context.Context, bootstrap Bootstrap, call batchRequest) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, rpcTimeout)
 	defer cancel()
@@ -939,10 +938,10 @@ func (c *Client) postBatch(ctx context.Context, bootstrap Bootstrap, call batchR
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		logging.Debug(c.accountID, "上游 RPC 失败", "rpc", rpcID, "耗时", time.Since(started), "错误", err)
+		logging.Debug(c.accountID, "upstream RPC failed", "rpc", rpcID, "elapsed", time.Since(started), "error", err)
 		return nil, transportProtocolError(rpcActions[rpcID], err)
 	}
-	logging.Debug(c.accountID, "上游 RPC", "rpc", rpcID, "状态", resp.StatusCode, "耗时", time.Since(started))
+	logging.Debug(c.accountID, "upstream RPC", "rpc", rpcID, "status", resp.StatusCode, "elapsed", time.Since(started))
 	if err := c.absorbResponseCookies(req.URL, resp); err != nil {
 		resp.Body.Close()
 		return nil, err
@@ -958,8 +957,8 @@ func (c *Client) postBatch(ctx context.Context, bootstrap Bootstrap, call batchR
 	return body, nil
 }
 
-// rpcPayload 读出响应中 RPC 名为 rpcID 的 wrb.fr 记录并解析其 JSON 载荷，rpcID 为空时取任意 wrb.fr 记录（ProcessFile 的记录不带 RPC 名）
-// 记录不带载荷时返回 empty(record)，响应中没有该记录时返回 empty(nil)
+// rpcPayload extracts the wrb.fr record matching rpcID (or any wrb.fr record when rpcID is empty, as in ProcessFile) and parses its JSON payload;
+// calls empty(record) when the record has no payload, or empty(nil) when no matching record exists.
 func rpcPayload(reader io.Reader, rpcID string, empty func(record []any) error) ([]any, error) {
 	var record []any
 	err := scanProtocolRecords(reader, func(item []any) error {
@@ -978,14 +977,14 @@ func rpcPayload(reader io.Reader, rpcID string, empty func(record []any) error) 
 	}
 	encoded, ok := record[2].(string)
 	if !ok {
-		return nil, fmt.Errorf("解析上游响应失败: %w", errors.New("unexpected payload type"))
+		return nil, fmt.Errorf("failed to parse upstream response: %w", errors.New("unexpected payload type"))
 	}
 	if encoded == "" {
 		return nil, empty(record)
 	}
 	var payload []any
 	if err := json.Unmarshal([]byte(encoded), &payload); err != nil {
-		return nil, fmt.Errorf("解析上游响应失败: %w", err)
+		return nil, fmt.Errorf("failed to parse upstream response: %w", err)
 	}
 	return payload, nil
 }
@@ -1001,12 +1000,12 @@ func (c *Client) bootstrapSnapshot() (Bootstrap, error) {
 	c.bootstrapMu.RLock()
 	defer c.bootstrapMu.RUnlock()
 	if c.bootstrap == nil {
-		return Bootstrap{}, retryableProtocolError("账号尚未完成初始化", nil)
+		return Bootstrap{}, retryableProtocolError("account is not initialized yet", nil)
 	}
 	return *c.bootstrap, nil
 }
 
-// navigationHeaderOrder 是 Chrome 稳定版打开首页的请求头顺序
+// navigationHeaderOrder is the header order used by Chrome stable when opening the home page.
 var navigationHeaderOrder = []string{
 	"sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-full-version", "sec-ch-ua-arch",
 	"sec-ch-ua-platform", "sec-ch-ua-platform-version", "sec-ch-ua-model", "sec-ch-ua-bitness",
@@ -1017,7 +1016,7 @@ var navigationHeaderOrder = []string{
 	"accept-encoding", "accept-language", "cookie", "priority",
 }
 
-// xhrHeaderOrder 是 Chrome 稳定版页面 batchexecute XHR 的请求头顺序
+// xhrHeaderOrder is the header order used by Chrome stable for batchexecute XHR requests.
 var xhrHeaderOrder = []string{
 	"content-length", "sec-ch-ua-full-version-list", "sec-ch-ua-platform", "sec-ch-ua",
 	"sec-ch-ua-bitness", "sec-ch-ua-model", "sec-ch-ua-mobile", "x-same-domain",
@@ -1030,7 +1029,7 @@ var xhrHeaderOrder = []string{
 	"accept-encoding", "accept-language", "cookie", "priority",
 }
 
-// pseudoHeaderOrder 是 Chrome 的 HTTP/2 伪头顺序
+// pseudoHeaderOrder is Chrome's HTTP/2 pseudo-header order.
 var pseudoHeaderOrder = []string{":method", ":authority", ":scheme", ":path"}
 
 func (c *Client) applyNavigationHeaders(req *http.Request) {
@@ -1063,10 +1062,10 @@ func (c *Client) applyXHRHeaders(req *http.Request) {
 	req.Header[http.PHeaderOrderKey] = pseudoHeaderOrder
 }
 
-// formEscaper 把 url.QueryEscape 的结果改写为浏览器 encodeURIComponent 的形式
+// formEscaper rewrites url.QueryEscape output to match browser encodeURIComponent.
 var formEscaper = strings.NewReplacer("+", "%20", "%21", "!", "%27", "'", "%28", "(", "%29", ")", "%2A", "*")
 
-// pageJSON 按页面 JSON.stringify 编码，HTML 字符保持原样
+// pageJSON encodes value like JSON.stringify on the page without escaping HTML characters.
 func pageJSON(value any) (string, error) {
 	var buffer bytes.Buffer
 	encoder := json.NewEncoder(&buffer)
@@ -1077,7 +1076,7 @@ func pageJSON(value any) (string, error) {
 	return strings.TrimSuffix(buffer.String(), "\n"), nil
 }
 
-// protocolForm 按网页 XHR 的字段顺序与编码构造 f.req、at 表单，末尾带 &，访客会话没有 at
+// protocolForm builds the f.req and at form body with trailing &, matching page XHR field order and encoding; at is omitted for guest sessions.
 func protocolForm(request string, token string) string {
 	form := "f.req=" + formEscaper.Replace(url.QueryEscape(request)) + "&"
 	if token == "" {
@@ -1086,7 +1085,7 @@ func protocolForm(request string, token string) string {
 	return form + "at=" + formEscaper.Replace(url.QueryEscape(token)) + "&"
 }
 
-// nextReqID 按官网页面脚本返回 1 加首个请求创建时本地时间的当日秒数加序号乘 100000，序号按请求创建顺序从 0 起
+// nextReqID computes 1 + seconds-of-day (local time when first request was created) + seq * 100000, matching web page scripts.
 func (c *Client) nextReqID() int64 {
 	c.reqBaseOnce.Do(func() {
 		now := time.Now()
@@ -1095,25 +1094,25 @@ func (c *Client) nextReqID() int64 {
 	return 1 + c.reqBase + (c.reqSeq.Add(1)-1)*100000
 }
 
-// frontendQuery 按官网页面的参数顺序返回 bl、f.sid、hl、_reqid、rt 查询串
+// frontendQuery builds bl, f.sid, hl, _reqid, and rt query parameters in web page order.
 func (c *Client) frontendQuery(bootstrap Bootstrap, language string) string {
 	return "bl=" + url.QueryEscape(bootstrap.BL) + "&f.sid=" + url.QueryEscape(bootstrap.FSID) + "&hl=" + url.QueryEscape(language) +
 		"&_reqid=" + strconv.FormatInt(c.nextReqID(), 10) + "&rt=c"
 }
 
-// batchQuery 按官网页面的参数顺序返回 batchexecute 查询串，rpcids 与 source-path 在 frontendQuery 的参数之前
+// batchQuery builds the batchexecute query string in web page order, placing rpcids and source-path before frontendQuery parameters.
 func (c *Client) batchQuery(bootstrap Bootstrap, rpcID, sourcePath, language string) string {
 	return "rpcids=" + url.QueryEscape(rpcID) + "&source-path=" + url.QueryEscape(c.pathPrefix+sourcePath) + "&" + c.frontendQuery(bootstrap, language)
 }
 
-// pageTimer 是官网页面的 TimeUsageTracker，按 performance.now 的 0.1 ms 精度累计自上一个带计时的请求起的时长
+// pageTimer mimics the web page's TimeUsageTracker, accumulating elapsed time at 0.1 ms precision since the previous timed request.
 type pageTimer struct {
 	mu     sync.Mutex
 	origin time.Time
 	last   float64
 }
 
-// pageTiming 返回模型扩展头末尾的耗时与发送时间，耗时自上一个带计时的请求或客户端创建起算
+// pageTiming returns elapsed time, send timestamp, and host timezone for the trailing model extension header; elapsed is measured since the previous timed request or client creation.
 func (c *Client) pageTiming() []any {
 	now := time.Now()
 	c.timer.mu.Lock()
@@ -1124,12 +1123,12 @@ func (c *Client) pageTiming() []any {
 	return requestTiming(elapsed, now)
 }
 
-// pageURL 返回目标账号在官网下的页面或接口地址
+// pageURL returns the Gemini Web page or endpoint URL for this account.
 func (c *Client) pageURL(path string) string {
 	return geminiOrigin + c.pathPrefix + path
 }
 
-// refreshCookies 串行续签账号 Cookie，请求发出时读到的 version 之后已有续签成功时复用其结果
+// refreshCookies serializes cookie refreshes for the account, reusing a newer refresh if cookieVersion has advanced since the caller's read.
 func (c *Client) refreshCookies(ctx context.Context, version uint64) error {
 	if err := c.refreshSlot.Acquire(ctx, 1); err != nil {
 		return err
@@ -1142,38 +1141,38 @@ func (c *Client) refreshCookies(ctx context.Context, version uint64) error {
 		return retryableProtocolError(ErrSignedOut.Error(), ErrSignedOut)
 	}
 	started := time.Now()
-	logging.Info(c.accountID, "账号认证续签")
+	logging.Info(c.accountID, "refreshing account authentication")
 	cookies, err := c.refresh(ctx)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return err
 		}
-		logging.Error(c.accountID, "账号认证续签失败", "耗时", time.Since(started), "错误", err)
+		logging.Error(c.accountID, "account authentication refresh failed", "elapsed", time.Since(started), "error", err)
 		if errors.Is(err, ErrTransport) {
-			return retryableProtocolError(fmt.Sprintf("续签 Cookie 失败: %v", err), err)
+			return retryableProtocolError(fmt.Sprintf("failed to refresh cookies: %v", err), err)
 		}
-		return retryableProtocolError(fmt.Sprintf("续签 Cookie 失败: %v", err), errors.Join(ErrSignedOut, err))
+		return retryableProtocolError(fmt.Sprintf("failed to refresh cookies: %v", err), errors.Join(ErrSignedOut, err))
 	}
 	if len(cookies) == 0 {
-		return retryableProtocolError("续签没有返回 Cookie", ErrSignedOut)
+		return retryableProtocolError("cookie refresh returned no cookies", ErrSignedOut)
 	}
 	if err := c.replaceCookies(cookies); err != nil {
-		return retryableProtocolError(fmt.Sprintf("安装续签的 Cookie 失败: %v", err), err)
+		return retryableProtocolError(fmt.Sprintf("failed to install refreshed cookies: %v", err), err)
 	}
 	c.cookieVersion.Add(1)
-	logging.Info(c.accountID, "账号认证续签完成", "耗时", time.Since(started))
+	logging.Info(c.accountID, "account authentication refresh complete", "elapsed", time.Since(started))
 	c.cookieMu.Lock()
 	snapshot := c.cookieSnapshotLocked()
 	c.cookieMu.Unlock()
 	if c.save != nil {
 		if err := c.save(snapshot); err != nil {
-			return retryableProtocolError(fmt.Sprintf("保存续签的 Cookie 失败: %v", err), err)
+			return retryableProtocolError(fmt.Sprintf("failed to save refreshed cookies: %v", err), err)
 		}
 	}
 	return nil
 }
 
-// tracedReader 把读取到的上游响应字节计入请求跟踪
+// tracedReader accounts upstream response bytes read into the request trace.
 type tracedReader struct {
 	reader io.Reader
 	trace  *logging.Request
@@ -1185,7 +1184,7 @@ func (r tracedReader) Read(buffer []byte) (int, error) {
 	return n, err
 }
 
-// formatBytes 把字节数格式化为 B、KB 或 MB
+// formatBytes formats a byte count as B, KB, or MB.
 func formatBytes(size int) string {
 	switch {
 	case size >= 1<<20:
@@ -1196,13 +1195,13 @@ func formatBytes(size int) string {
 	return fmt.Sprintf("%d B", size)
 }
 
-// CloseIdleConnections 关闭协议客户端的空闲连接
+// CloseIdleConnections closes idle connections on the protocol HTTP clients.
 func (c *Client) CloseIdleConnections() {
 	c.httpClient.CloseIdleConnections()
 	c.mediaClient.CloseIdleConnections()
 }
 
-// ProbeProxy 经代理以浏览器导航请求官网首页，首页返回 200 时报告耗时
+// ProbeProxy navigates to the Gemini Web home page through proxyURL and returns the elapsed time on HTTP 200.
 func ProbeProxy(ctx context.Context, proxyURL string) (time.Duration, error) {
 	httpClient, err := NewHTTPClient(upstreamIdleTimeout, proxyURL, 0)
 	if err != nil {
@@ -1221,22 +1220,22 @@ func ProbeProxy(ctx context.Context, proxyURL string) (time.Duration, error) {
 	}
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return 0, responseStatusError(resp, "检测代理")
+		return 0, responseStatusError(resp, "probing proxy")
 	}
 	return time.Since(started), nil
 }
 
-// renewable 判断错误是否续签后重试：会话失效的 401、403 与人机验证页拦截
+// renewable reports whether an error should trigger cookie refresh and retry (401/403 sign-out or captcha block).
 func renewable(err error) bool {
 	return isAuthenticationError(err) || errors.Is(err, ErrCaptcha)
 }
 
-// freeTier 报告账号是否为免费账号，免费账号的回答与未登录会话来自同一模型
+// freeTier reports whether the account is on the free tier, whose replies come from the same model as guest sessions.
 func (c *Client) freeTier() bool {
 	return !c.guest && c.Tier() == "free"
 }
 
-// isAuthenticationError 判断错误是否为上游 HTTP 401、403 或 batchexecute 帧内状态 7；公开状态为 403 的 BardErrorInfo 1060 是出口 IP 限制，不属于认证错误
+// isAuthenticationError reports whether err is an upstream HTTP 401/403 or batchexecute frame status 7; BardErrorInfo 1060 (mapped to 403) is an egress IP restriction rather than an auth error.
 func isAuthenticationError(err error) bool {
 	var protocolErr *ProtocolError
 	return errors.As(err, &protocolErr) && protocolErr.Code != 1060 && (protocolErr.HTTPStatus == http.StatusUnauthorized || protocolErr.HTTPStatus == http.StatusForbidden)
@@ -1258,7 +1257,7 @@ func newProtocolID() (string, error) {
 	)), nil
 }
 
-// newContextID 返回生成请求 inner[4] 使用的 32 位十六进制上下文标识
+// newContextID returns a 32-char hex context ID for generate request inner[4].
 func newContextID() (string, error) {
 	var value [16]byte
 	if _, err := rand.Read(value[:]); err != nil {
@@ -1267,39 +1266,39 @@ func newContextID() (string, error) {
 	return hex.EncodeToString(value[:]), nil
 }
 
-// ErrCaptcha 表示 Google 以人机验证页（/sorry）拦截了请求，出口 IP 与账号会话被判定为异常流量
-var ErrCaptcha = errors.New("请求被 Google 人机验证页拦截")
+// ErrCaptcha indicates Google blocked the request with a /sorry captcha page due to anomalous traffic on the egress IP or session.
+var ErrCaptcha = errors.New("request blocked by Google captcha page")
 
-// responseStatusError 把非 200 响应转为协议错误，重定向到 google.com/sorry 时为人机验证拦截，按 429 处理；重定向到 accounts.google.com 的登录页时表示会话已失效；/u/N 页面重定向到 Gemini 其他页面时表示 Cookie 会话中没有第 N 个账号，按会话失效处理
+// responseStatusError converts non-200 responses into ProtocolError: /sorry redirects become 429 ErrCaptcha, accounts.google.com redirects indicate ErrSignedOut, and /u/N redirects to other Gemini paths indicate missing account index in cookies.
 func responseStatusError(resp *http.Response, operation string) *ProtocolError {
 	location, err := resp.Location()
 	if err == nil && strings.HasSuffix(location.Hostname(), "google.com") && strings.HasPrefix(location.Path, "/sorry") {
 		return &ProtocolError{
 			HTTPStatus: http.StatusTooManyRequests, Code: http.StatusTooManyRequests, Retryable: true, Cause: ErrCaptcha,
-			Message: fmt.Sprintf("%s时被 Google 人机验证页拦截（HTTP %d 重定向到 %s%s）", operation, resp.StatusCode, location.Host, location.Path),
+			Message: fmt.Sprintf("blocked by Google captcha page while %s (HTTP %d redirected to %s%s)", operation, resp.StatusCode, location.Host, location.Path),
 		}
 	}
 	if err == nil && location.Hostname() == "accounts.google.com" {
 		return &ProtocolError{
 			HTTPStatus: http.StatusUnauthorized, Code: http.StatusUnauthorized, Retryable: true, Cause: ErrSignedOut,
-			Message: fmt.Sprintf("%s时官网重定向到 Google 登录页，账号会话已失效：在浏览器中重新登录 Gemini 后重新导入这个账号", operation),
+			Message: fmt.Sprintf("redirected to Google sign-in page while %s, account session expired: sign in to Gemini in a browser and re-import this account", operation),
 		}
 	}
 	if err == nil && location.Hostname() == resp.Request.URL.Hostname() && strings.HasPrefix(resp.Request.URL.Path, "/u/") {
 		return &ProtocolError{
 			HTTPStatus: http.StatusUnauthorized, Code: http.StatusUnauthorized, Retryable: true, Cause: ErrSignedOut,
-			Message: fmt.Sprintf("%s时 %s 重定向到 %s，Cookie 会话中没有该账号序号：在浏览器中确认该账号仍处于登录状态后重新导入这个账号", operation, resp.Request.URL.Path, location.Path),
+			Message: fmt.Sprintf("%s redirected to %s while %s, account index not found in cookie session: verify the account is signed in via browser and re-import it", resp.Request.URL.Path, location.Path, operation),
 		}
 	}
 	return httpStatusError(resp.StatusCode, operation)
 }
 
-// httpStatusError 把上游 HTTP 状态转为协议错误，401、403 表示账号会话失效
+// httpStatusError converts an upstream HTTP status code into a ProtocolError; 401 and 403 indicate expired account session.
 func httpStatusError(status int, operation string) *ProtocolError {
 	err := &ProtocolError{
 		HTTPStatus: status,
 		Code:       status,
-		Message:    fmt.Sprintf("%s时官网返回 HTTP %d", operation, status),
+		Message:    fmt.Sprintf("Gemini Web returned HTTP %d while %s", status, operation),
 		Retryable:  status == 401 || status == 403 || status == 429 || status >= 500,
 	}
 	if status == http.StatusUnauthorized || status == http.StatusForbidden {
@@ -1308,15 +1307,15 @@ func httpStatusError(status int, operation string) *ProtocolError {
 	return err
 }
 
-// streamInterrupted 判断生成流是否在回答完成前因网络中断或缺少结束帧而结束
+// streamInterrupted reports whether the generation stream ended before completion due to network loss or a missing end frame.
 func streamInterrupted(err error) bool {
 	return errors.Is(err, ErrTransport) || errors.Is(err, errStreamEnded)
 }
 
-// ErrTransport 表示连接、TLS 或代理等网络层失败，与账号状态无关
-var ErrTransport = errors.New("网络或上游临时故障")
+// ErrTransport indicates a connection, TLS, or proxy network-layer failure unrelated to account state.
+var ErrTransport = errors.New("network or temporary upstream failure")
 
-// TransientError 判断错误是否为与账号状态无关的一次性上游失败：网络层失败、生成流在结束帧前中断或停顿，没有具体原因的 5xx（上游 HTTP 5xx、5xx 错误记录、没有完成的候选），以及官网侧本轮失败的错误码 1152 与 1185
+// TransientError reports whether err is a one-off upstream failure unrelated to account state: network errors, interrupted or stalled streams, unattributed 5xx errors (HTTP 5xx, 5xx error records, incomplete candidates), and upstream turn-failure codes 1152 and 1185.
 func TransientError(err error) bool {
 	var protocolErr *ProtocolError
 	return streamInterrupted(err) || errors.Is(err, errStreamIdle) || errors.As(err, &protocolErr) && protocolErr.Cause == nil &&
@@ -1332,10 +1331,10 @@ func transportProtocolError(operation string, err error) error {
 	if errors.As(err, &urlErr) {
 		cause = urlErr.Err
 	}
-	return retryableProtocolError(fmt.Sprintf("%s时网络连接出错: %v", operation, cause), errors.Join(ErrTransport, err))
+	return retryableProtocolError(fmt.Sprintf("network error while %s: %v", operation, cause), errors.Join(ErrTransport, err))
 }
 
-// rpcStatusError 把没有载荷的 wrb.fr 记录第 5 项的 RPC 状态转为协议错误，operation 为该 RPC 的用途；会话失效时状态为 7（PERMISSION_DENIED），按 HTTP 403 处理；消息只带状态码，不带 RPC 名与原始数组
+// rpcStatusError converts item 5 RPC status on a payloadless wrb.fr record into a ProtocolError; status 7 (PERMISSION_DENIED) maps to HTTP 403, and the message includes only the status code (no RPC name or raw array).
 func rpcStatusError(operation string, record []any) *ProtocolError {
 	status, _ := arrayAt(record, 5)
 	code, ok := intAt(status, 0)
@@ -1343,16 +1342,16 @@ func rpcStatusError(operation string, record []any) *ProtocolError {
 		return httpStatusError(http.StatusForbidden, operation)
 	}
 	if !ok {
-		return retryableProtocolError(operation+"时官网没有返回数据", nil)
+		return retryableProtocolError(fmt.Sprintf("Gemini Web returned no data while %s", operation), nil)
 	}
-	return retryableProtocolError(fmt.Sprintf("%s时官网没有返回数据，状态码 %d", operation, code), nil)
+	return retryableProtocolError(fmt.Sprintf("Gemini Web returned no data while %s, status code %d", operation, code), nil)
 }
 
 func retryableProtocolError(message string, cause error) *ProtocolError {
 	return &ProtocolError{HTTPStatus: http.StatusBadGateway, Code: http.StatusBadGateway, Message: message, Retryable: true, Cause: cause}
 }
 
-// IsAuthenticationError 判断错误是否表示账号会话失效，包括 HTTP 401、403 与续签失败
+// IsAuthenticationError reports whether err indicates an expired account session, including HTTP 401/403 and refresh failures.
 func IsAuthenticationError(err error) bool {
 	return errors.Is(err, ErrSignedOut) || isAuthenticationError(err)
 }

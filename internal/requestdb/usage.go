@@ -16,13 +16,13 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/pricing"
 )
 
-// stackLimit 是堆叠趋势单独显示的维度取值数，其余合并为其他
+// stackLimit is the maximum number of dimension values shown individually in stacked trends; remaining values are merged into Other.
 const stackLimit = 8
 
-// recentWindow 是当前吞吐的统计窗口
+// recentWindow is the time window used for current throughput stats.
 const recentWindow = 5 * time.Minute
 
-// entry 是参与汇总的一条原始记录或一组同键汇总
+// entry represents a single raw request record or a keyed rollup aggregate.
 type entry struct {
 	time            int64
 	model           string
@@ -44,7 +44,7 @@ type entry struct {
 	lastTime        int64
 }
 
-// rowEntry 把一条已结束请求转换为汇总条目
+// rowEntry converts a completed request into an aggregation entry.
 func rowEntry(info *logging.RequestInfo) *entry {
 	at, usage := finishedAt(info).UnixMilli(), usageOf(info)
 	value := &entry{
@@ -59,14 +59,14 @@ func rowEntry(info *logging.RequestInfo) *entry {
 	return value
 }
 
-// clone 返回不与扫描缓冲共享分布的副本
+// clone returns a copy whose latency distributions do not share slices with the scan buffer.
 func (value *entry) clone() *entry {
 	copied := *value
 	copied.duration, copied.firstEvent = slices.Clone(value.duration), slices.Clone(value.firstEvent)
 	return &copied
 }
 
-// combine 把同一汇总键的另一条目累加到当前条目
+// combine merges another entry with the same rollup key into this entry.
 func (value *entry) combine(other *entry) {
 	value.requests += other.requests
 	value.inputTokens += other.inputTokens
@@ -82,7 +82,7 @@ func (value *entry) combine(other *entry) {
 	value.lastTime = max(value.lastTime, other.lastTime)
 }
 
-// dimension 返回条目在指定维度上的取值
+// dimension returns the entry's value along the specified dimension.
 func (value *entry) dimension(name string) string {
 	switch name {
 	case "model":
@@ -99,7 +99,7 @@ func (value *entry) dimension(name string) string {
 	return ""
 }
 
-// aggregate 累计一组条目；耗时与首个事件只统计成功请求，工具调用计为成功
+// aggregate accumulates a set of entries; duration and first-event latencies include only successful requests (tool_calls counts as succeeded).
 type aggregate struct {
 	requests        int64
 	succeeded       int64
@@ -119,7 +119,7 @@ type aggregate struct {
 	lastTime        int64
 }
 
-// add 累计一个条目
+// add accumulates a single entry.
 func (total *aggregate) add(value *entry) {
 	total.requests += value.requests
 	switch value.state {
@@ -146,7 +146,7 @@ func (total *aggregate) add(value *entry) {
 	total.lastTime = max(total.lastTime, value.lastTime)
 }
 
-// stats 生成公开的汇总结构
+// stats builds the public UsageStats summary.
 func (total *aggregate) stats() UsageStats {
 	stats := UsageStats{
 		Requests: total.requests, Succeeded: total.succeeded, Failed: total.failed, Canceled: total.canceled,
@@ -169,13 +169,13 @@ func (total *aggregate) stats() UsageStats {
 	return stats
 }
 
-// latency 由总和、数量与分布计算平均值与分位数
+// latency computes mean and percentiles from sum, count, and distribution.
 func latency(sum int64, count int64, distribution *dense) UsageLatency {
 	values := distribution.quantiles(0.5, 0.95, 0.99)
 	return UsageLatency{AvgMS: float64(sum) / float64(count), P50MS: values[0], P95MS: values[1], P99MS: values[2]}
 }
 
-// source 是统计段的读取来源
+// source identifies which table a scan segment reads from.
 type source int
 
 const (
@@ -184,7 +184,7 @@ const (
 	fromDays
 )
 
-// table 返回来源的表名与时间列
+// table returns the SQL table name and time column for a source.
 func (from source) table() (string, string) {
 	switch from {
 	case fromHours:
@@ -195,14 +195,14 @@ func (from source) table() (string, string) {
 	return "requests", "time"
 }
 
-// segment 是从同一来源读取的连续时间段
+// segment is a contiguous time range read from a single source.
 type segment struct {
 	from   int64
 	to     int64
 	source source
 }
 
-// localDay 返回包含该时间的服务器本地日起止毫秒；夏令时跳过零点时以 time.Date 归一化后的时刻为界
+// localDay returns the server-local day start and end milliseconds containing at; on DST transitions skipping midnight, uses the time normalized by time.Date as the boundary.
 func localDay(at int64) (int64, int64) {
 	year, month, day := time.UnixMilli(at).In(time.Local).Date()
 	midnight := func(offset int) int64 { return time.Date(year, month, day+offset, 0, 0, 0, 0, time.Local).UnixMilli() }
@@ -212,7 +212,7 @@ func localDay(at int64) (int64, int64) {
 	return midnight(0), midnight(1)
 }
 
-// bucketStarts 返回覆盖 [from, to) 的对齐分桶起点；按天分桶按时区自然日对齐，其余按查询起点的时区偏移对齐
+// bucketStarts returns aligned bucket start timestamps covering [from, to); daily buckets align to calendar days in location, while others align to the timezone offset at from.
 func bucketStarts(from, to time.Time, size time.Duration, location *time.Location) []int64 {
 	var starts []int64
 	if size >= 24*time.Hour {
@@ -233,17 +233,17 @@ func bucketStarts(from, to time.Time, size time.Duration, location *time.Locatio
 	return starts
 }
 
-// bucketIndex 返回时间所在分桶的下标
+// bucketIndex returns the bucket index containing the timestamp.
 func bucketIndex(starts []int64, at int64) int {
 	return sort.Search(len(starts), func(index int) bool { return starts[index] > at }) - 1
 }
 
-// sameBucket 判断 [from, to) 是否落在单个分桶内，没有分桶时视为同一分桶
+// sameBucket reports whether [from, to) falls entirely within a single bucket, or always true when starts is nil.
 func sameBucket(starts []int64, from, to int64) bool {
 	return starts == nil || bucketIndex(starts, from) == bucketIndex(starts, to-1)
 }
 
-// appendSegment 追加一段，与前一段同源且相接时合并
+// appendSegment appends a segment, merging with the previous one if adjacent and from the same source.
 func appendSegment(segments []segment, part segment) []segment {
 	if count := len(segments); count > 0 && segments[count-1].source == part.source && segments[count-1].to == part.from {
 		segments[count-1].to = part.to
@@ -252,7 +252,7 @@ func appendSegment(segments []segment, part segment) []segment {
 	return append(segments, part)
 }
 
-// plan 把 [from, to) 切成连续段：完整落在范围与单个分桶内的服务器本地日读取日汇总，其余部分按 planHours 切分
+// plan splits [from, to) into contiguous segments: full server-local days falling within a single bucket use daily rollups, and the rest are split via planHours.
 func plan(from, to int64, starts []int64) []segment {
 	var segments []segment
 	for start, end := localDay(from); start < to; start, end = localDay(end) {
@@ -267,7 +267,7 @@ func plan(from, to int64, starts []int64) []segment {
 	return segments
 }
 
-// planHours 把 [from, to) 切成连续段：完整落在范围与单个分桶内的整小时读取小时汇总，其余读取原始记录
+// planHours splits [from, to) into contiguous segments: full hours falling within a single bucket use hourly rollups, and the rest read raw request records.
 func planHours(from, to int64, starts []int64) []segment {
 	var segments []segment
 	for hour := floorDiv(from, hourMS) * hourMS; hour < to; hour += hourMS {
@@ -280,7 +280,7 @@ func planHours(from, to int64, starts []int64) []segment {
 	return segments
 }
 
-// filterSQL 返回维度筛选的 SQL 条件与参数，维度名同时是三张表的列名
+// filterSQL builds SQL WHERE conditions and args for dimension filters; dimension names match columns on all three tables.
 func filterSQL(filters UsageFilters) (string, []any) {
 	var clause strings.Builder
 	var args []any
@@ -297,7 +297,7 @@ func filterSQL(filters UsageFilters) (string, []any) {
 	return clause.String(), args
 }
 
-// scan 读取一个时间段内符合筛选的条目；visit 收到的条目在返回后会被复用
+// scan reads matching entries over a segment; the entry passed to visit is reused after visit returns.
 func (store *Store) scan(ctx context.Context, part segment, filters UsageFilters, visit func(*entry)) error {
 	clause, filterArgs := filterSQL(filters)
 	args := append([]any{part.from, part.to}, filterArgs...)
@@ -356,19 +356,19 @@ func (store *Store) scan(ctx context.Context, part segment, filters UsageFilters
 	return errors.Join(rows.Err(), rows.Close())
 }
 
-// spend 是按 Gemini API 单价估算的美元费用与有单价的请求数
+// spend holds estimated USD cost at Gemini API unit prices and the count of priced requests.
 type spend struct {
 	cost   float64
 	priced int64
 }
 
-// costs 是一段时间的总费用与各分桶费用
+// costs holds total and per-bucket cost over a time span.
 type costs struct {
 	total   spend
 	buckets []spend
 }
 
-// scanCost 从原始记录逐条按单价累加 [from, to) 内符合筛选的费用，starts 非空时同时累加到各分桶
+// scanCost accumulates estimated unit-price cost across raw records in [from, to) matching filters, and into buckets when starts is non-nil.
 func (store *Store) scanCost(ctx context.Context, from, to int64, starts []int64, filters UsageFilters) (costs, error) {
 	clause, filterArgs := filterSQL(filters)
 	rows, err := store.reads.QueryContext(ctx, `SELECT time, model, provider_model, input_tokens, reasoning_tokens, reply_tokens, status
@@ -404,10 +404,10 @@ func (store *Store) scanCost(ctx context.Context, from, to int64, starts []int64
 	return result, errors.Join(rows.Err(), rows.Close())
 }
 
-// usageDimensions 是报告分项包含的维度，比筛选维度多出 HTTP 状态码
+// usageDimensions lists dimensions included in report breakdowns, adding HTTP status code to the filter dimensions.
 var usageDimensions = append(slices.Clone(UsageDimensions), "status")
 
-// Usage 返回时间范围内的汇总、上一周期、等价费用、逐桶趋势、堆叠序列、分项与筛选候选
+// Usage returns totals, previous period, equivalent cost, bucketed trends, stacked series, breakdowns, and filter options over the time range.
 func (store *Store) Usage(ctx context.Context, query UsageQuery) (UsageReport, error) {
 	store.flush()
 	location := query.Location
@@ -523,7 +523,7 @@ func (store *Store) Usage(ctx context.Context, query UsageQuery) (UsageReport, e
 	return report, nil
 }
 
-// rankGroups 按请求数降序、取值升序排列维度分项
+// rankGroups sorts dimension groups by request count descending, then key ascending.
 func rankGroups(values map[string]*aggregate) []UsageGroup {
 	groups := make([]UsageGroup, 0, len(values))
 	for key, total := range values {
@@ -535,7 +535,7 @@ func rankGroups(values map[string]*aggregate) []UsageGroup {
 	return groups
 }
 
-// stackSeries 取请求数最多的取值生成逐桶序列，其余取值合并为其他
+// stackSeries builds per-bucket series for the top values by request count and merges remaining values into Other.
 func stackSeries(ranked []UsageGroup, values map[string][][2]int64, buckets int) []UsageSeries {
 	series := []UsageSeries{}
 	for index, group := range ranked {
@@ -553,7 +553,7 @@ func stackSeries(ranked []UsageGroup, values map[string][][2]int64, buckets int)
 	return series
 }
 
-// options 返回各段内维度出现过的取值，带筛选的查询用它列出不受筛选影响的候选
+// options returns all dimension values seen across segments so filtered queries still list unfiltered filter candidates.
 func (store *Store) options(ctx context.Context, segments []segment) (map[string][]string, error) {
 	seen := map[string]map[string]struct{}{}
 	for _, dimension := range UsageDimensions {
@@ -590,7 +590,7 @@ func (store *Store) options(ctx context.Context, segments []segment) (map[string
 	return options, nil
 }
 
-// optionValues 返回维度取值的升序列表，没有取值时为空列表
+// optionValues returns a sorted ascending slice of dimension values, or an empty slice if none exist.
 func optionValues[V any](values map[string]V) []string {
 	return append([]string{}, slices.Sorted(maps.Keys(values))...)
 }

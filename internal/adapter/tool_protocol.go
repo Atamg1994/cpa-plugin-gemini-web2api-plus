@@ -15,50 +15,50 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/logging"
 )
 
-// callStartPattern 匹配调用块的开头，上游以 Markdown 转义方括号时前面带反斜杠
+// callStartPattern matches the start of a call block, including backslash-escaped brackets emitted by upstream Markdown
 var callStartPattern = regexp.MustCompile(`\\?\[\s*Call\s*\\?:\s*([^\]\r\n\\]+?)\s*\\?\]`)
 
-// argStartPattern 匹配位于开头的参数段开头
+// argStartPattern matches an argument block start at position 0
 var argStartPattern = regexp.MustCompile(`^\\?\[\s*Arg\s*\\?:\s*([^\]\r\n\\]+?)\s*\\?\]`)
 
-// argEndPattern 匹配位于开头的参数段结尾
+// argEndPattern matches an argument block end at position 0
 var argEndPattern = regexp.MustCompile(`^\\?\[\s*\\?/\s*Arg\s*\\?\]`)
 
-// callEndPattern 匹配位于开头的调用块结尾
+// callEndPattern matches a call block end at position 0
 var callEndPattern = regexp.MustCompile(`^\\?\[\s*\\?/\s*Call\s*\\?\]`)
 
-// callEndAnywherePattern 匹配任意位置的调用块结尾
+// callEndAnywherePattern matches a call block end at any position
 var callEndAnywherePattern = regexp.MustCompile(`\\?\[\s*\\?/\s*Call\s*\\?\]`)
 
-// callsComplete 判断正文以完整的调用块结尾：最后一个调用块结尾标记之后只有空白
+// callsComplete reports whether text ends with a complete call block (only whitespace after the last call end marker)
 func callsComplete(text string) bool {
 	text = strings.TrimRightFunc(text, unicode.IsSpace)
 	locations := callEndAnywherePattern.FindAllStringIndex(text, -1)
 	return len(locations) > 0 && locations[len(locations)-1][1] == len(text)
 }
 
-// structureAnywherePattern 在任意位置匹配参数段开头、参数段结尾或调用块结尾
+// structureAnywherePattern matches an argument start, argument end, or call end at any position
 var structureAnywherePattern = regexp.MustCompile(`\\?\[\s*(?:Arg\s*\\?:|\\?/\s*(?:Arg|Call)\s*\\?\])`)
 
-// backtickRunPattern 匹配连续的反引号串
+// backtickRunPattern matches contiguous runs of backticks
 var backtickRunPattern = regexp.MustCompile("`+")
 
-// callBlock 是回答中的一个调用块：工具名称与按出现顺序排列的参数原文
+// callBlock represents a call block in a reply: tool name and raw arguments in appearance order
 type callBlock struct {
 	Name string
 	Args []callArg
 }
 
-// callArg 是调用块中的一个参数：参数名与原文
+// callArg represents an argument in a call block: argument name and raw value
 type callArg struct {
 	Name  string
 	Value string
 }
 
-// callStartAtPattern 匹配位于开头的调用块开头
+// callStartAtPattern matches a call block start at position 0
 var callStartAtPattern = regexp.MustCompile(`^` + callStartPattern.String())
 
-// firstCallStart 返回第一个位于代码以外的调用块开头的字节区间，位于所在行的行内代码或围栏代码块内的是示例；只在方括号处尝试匹配
+// firstCallStart returns the byte span of the first call block start outside code spans and fenced code blocks (matches inside code are examples); checks only at '[' positions
 func firstCallStart(text string) []int {
 	for from := 0; from < len(text); {
 		bracket := strings.IndexByte(text[from:], '[')
@@ -83,7 +83,7 @@ func firstCallStart(text string) []int {
 	return nil
 }
 
-// codeSpanAt 按所在行判断字节位置与行内代码的关系，反引号串与其后第一个长度相同的反引号串构成行内代码：inside 表示位置在行内代码中，unclosed 表示位置之前有该行没有闭合的反引号串
+// codeSpanAt checks how byte position relates to inline code on its line (a backtick run paired with the next equal-length run): inside means within an inline code span; unclosed means an unclosed backtick run precedes position on that line
 func codeSpanAt(text string, position int) (inside, unclosed bool) {
 	start := strings.LastIndexByte(text[:position], '\n') + 1
 	end := len(text)
@@ -106,7 +106,7 @@ func codeSpanAt(text string, position int) (inside, unclosed bool) {
 	return false, unclosed
 }
 
-// dropUnfinishedCalls 从最后一个调用块开头起逐个去掉没有写完的调用块，返回只含已写完调用块的回答
+// dropUnfinishedCalls strips incomplete call blocks from the end starting at the last call start, returning a reply with only complete call blocks
 func dropUnfinishedCalls(text string) string {
 	for {
 		location := firstCallStart(text)
@@ -118,7 +118,7 @@ func dropUnfinishedCalls(text string) string {
 	}
 }
 
-// splitCallBlocks 把回答分为调用块之前的文字与连续的调用块，之后的内容丢弃；找到调用块开头时 found 为真，调用块没有写完时返回错误
+// splitCallBlocks splits a reply into text before call blocks and contiguous call blocks, discarding trailing text; found is true if a call start was found, and returns an error if a call block is incomplete
 func splitCallBlocks(text string) (before string, blocks []callBlock, found bool, err error) {
 	location := firstCallStart(text)
 	if location == nil {
@@ -145,7 +145,7 @@ func splitCallBlocks(text string) (before string, blocks []callBlock, found bool
 			arg := argStartPattern.FindStringSubmatchIndex(rest)
 			if arg == nil {
 				head := []rune(rest)
-				return before, nil, true, fmt.Errorf("工具 %q 的调用块不完整；剩余内容开头：%q", block.Name, string(head[:min(len(head), 200)]))
+				return before, nil, true, fmt.Errorf("incomplete call block for tool %q; remaining prefix: %q", block.Name, string(head[:min(len(head), 200)]))
 			}
 			value, remaining := argValue(rest[arg[1]:])
 			block.Args = append(block.Args, callArg{Name: strings.TrimSpace(rest[arg[2]:arg[3]]), Value: restoreMarkers(value)})
@@ -159,7 +159,7 @@ func splitCallBlocks(text string) (before string, blocks []callBlock, found bool
 	}
 }
 
-// argValue 返回参数段的值与其后的内容：值写在代码块中时取代码块原文，结束标记取其后紧跟结构标记或回答结尾的第一行；不在代码块中的值取到下一个结构标记为止，漏写开头围栏时去掉末尾单独成行的结束围栏
+// argValue extracts an argument value and remaining text: for fenced code blocks, takes raw content up to the first closing fence immediately followed by a structural marker or end of reply; for unfenced values, reads up to the next structural marker and strips a standalone trailing closing fence if the opening fence was omitted
 func argValue(text string) (string, string) {
 	body := strings.TrimLeft(text, " \t")
 	if newline := strings.IndexByte(body, '\n'); newline >= 0 && strings.TrimSpace(body[:newline]) == "" {
@@ -201,7 +201,7 @@ func argValue(text string) (string, string) {
 	}
 }
 
-// structureFollows 判断代码块结束标记之后是否紧跟参数段结尾、下一参数、调用块结尾、下一调用块或回答结尾
+// structureFollows reports whether a closing code fence is immediately followed by an arg end, next arg, call end, next call, or end of reply
 func structureFollows(after string) bool {
 	rest := strings.TrimLeftFunc(after, unicode.IsSpace)
 	if rest == "" || argEndPattern.MatchString(rest) || argStartPattern.MatchString(rest) || callEndPattern.MatchString(rest) {
@@ -211,10 +211,10 @@ func structureFollows(after string) bool {
 	return location != nil && location[0] == 0
 }
 
-// resolveCalls 按声明把调用块转为工具调用：工具名去掉前导下划线后匹配，参数按 Schema 还原类型后校验；请求没有强制工具调用时丢弃未声明的工具调用
+// resolveCalls converts call blocks into tool calls per declarations (stripping leading underscores when matching tool names and coercing/validating arguments per Schema); drops undeclared tool calls when tools are optional
 func (b ToolBridge) resolveCalls(blocks []callBlock) ([]ToolCall, error) {
 	if len(blocks) == 0 {
-		return nil, fmt.Errorf("模型返回的工具调用为空")
+		return nil, fmt.Errorf("model returned empty tool calls")
 	}
 	calls := make([]ToolCall, 0, len(blocks))
 	for index, block := range blocks {
@@ -224,41 +224,41 @@ func (b ToolBridge) resolveCalls(blocks []callBlock) ([]ToolCall, error) {
 		}
 		if !b.hasTool(name) {
 			if b.requiresTool() || b.explicitTool() != "" {
-				return nil, fmt.Errorf("模型返回了未声明的工具 %q", block.Name)
+				return nil, fmt.Errorf("model returned undeclared tool %q", block.Name)
 			}
-			// 模型写出了未声明的工具调用，例如它自己写出了官网内置工具的调用：请求没有强制工具调用时丢弃该调用，不因此让整条回答失败
-			logging.Warn(logging.SourceRequest, "丢弃模型返回的未声明工具调用", "工具", block.Name)
+			// Model emitted an undeclared tool call (e.g. a built-in web tool): drop it when tools are optional instead of failing the reply.
+			logging.Warn(logging.SourceRequest, "Dropping undeclared tool call returned by model", "tool", block.Name)
 			continue
 		}
 		if b.explicitTool() != "" && name != b.explicitTool() {
-			return nil, fmt.Errorf("模型返回工具 %q，预期工具 %q", name, b.explicitTool())
+			return nil, fmt.Errorf("model returned tool %q, expected %q", name, b.explicitTool())
 		}
 		arguments, err := typedArguments(b.tool(name).Parameters, block.Args)
 		if err != nil {
-			return nil, fmt.Errorf("工具 %q 的参数无效: %w", name, err)
+			return nil, fmt.Errorf("invalid arguments for tool %q: %w", name, err)
 		}
 		if err := validateJSONSchema(b.tool(name).Parameters, arguments); err != nil {
-			return nil, fmt.Errorf("工具 %q 的 arguments 不符合参数结构: %w", name, err)
+			return nil, fmt.Errorf("arguments for tool %q do not match parameter schema: %w", name, err)
 		}
 		calls = append(calls, ToolCall{ID: fmt.Sprintf("call_%d", index+1), Name: name, Arguments: arguments})
 	}
 	return calls, nil
 }
 
-// typedArguments 把参数原文按参数 Schema 组成 JSON 对象
+// typedArguments builds a JSON object from raw argument values according to the parameter schema
 func typedArguments(parameters json.RawMessage, args []callArg) (json.RawMessage, error) {
 	object := make(map[string]json.RawMessage, len(args))
 	for _, arg := range args {
 		value, err := typedValue(parameters, propertySchema(parameters, parameters, arg.Name, map[string]bool{}), arg.Value)
 		if err != nil {
-			return nil, fmt.Errorf("参数 %q %w", arg.Name, err)
+			return nil, fmt.Errorf("argument %q %w", arg.Name, err)
 		}
 		object[arg.Name] = value
 	}
 	return marshalJSON(object)
 }
 
-// propertySchema 返回 Schema 中参数 name 的子 Schema：先取 properties，再展开本地 $ref 与 allOf，最后取 additionalProperties，seen 是已展开的引用
+// propertySchema returns the sub-schema for parameter name: checks properties, expands local $ref and allOf, then falls back to additionalProperties; seen tracks visited refs
 func propertySchema(root, schema json.RawMessage, name string, seen map[string]bool) json.RawMessage {
 	var node struct {
 		Properties           map[string]json.RawMessage `json:"properties"`
@@ -285,7 +285,7 @@ func propertySchema(root, schema json.RawMessage, name string, seen map[string]b
 	return node.AdditionalProperties
 }
 
-// marshalJSON 按 JSON.stringify 编码，HTML 字符保持原样
+// marshalJSON encodes JSON like JSON.stringify without escaping HTML characters
 func marshalJSON(value any) (json.RawMessage, error) {
 	var buffer bytes.Buffer
 	encoder := json.NewEncoder(&buffer)
@@ -296,7 +296,7 @@ func marshalJSON(value any) (json.RawMessage, error) {
 	return bytes.TrimSuffix(buffer.Bytes(), []byte("\n")), nil
 }
 
-// typedValue 按 Schema 允许的类型转换原文：只允许字符串时取原文；原文是允许类型的非字符串 JSON 时取该值；未声明类型时 JSON 取值、其余取原文；允许字符串时取原文
+// typedValue converts raw text according to allowed Schema types: keeps raw text if only string is allowed; parses non-string JSON of an allowed type; uses JSON if untyped and valid, else raw text; keeps raw text when string is allowed
 func typedValue(root, schema json.RawMessage, raw string) (json.RawMessage, error) {
 	types := schemaTypes(root, schema, map[string]bool{})
 	if len(types) == 1 && types["string"] {
@@ -315,10 +315,10 @@ func typedValue(root, schema json.RawMessage, raw string) (json.RawMessage, erro
 	if len(types) == 0 || types["string"] {
 		return marshalJSON(raw)
 	}
-	return nil, fmt.Errorf("的原文不是 %s 类型的 JSON", strings.Join(slices.Sorted(maps.Keys(types)), "、"))
+	return nil, fmt.Errorf("raw value is not JSON of type %s", strings.Join(slices.Sorted(maps.Keys(types)), ", "))
 }
 
-// schemaTypes 返回 Schema 中 type、anyOf、oneOf、allOf、enum、const 与本地 $ref 声明的 JSON 类型，seen 是已展开的引用
+// schemaTypes collects JSON types declared via type, anyOf, oneOf, allOf, enum, const, and local $ref; seen tracks visited refs
 func schemaTypes(root, schema json.RawMessage, seen map[string]bool) map[string]bool {
 	var node struct {
 		Type  json.RawMessage   `json:"type"`
@@ -362,7 +362,7 @@ func schemaTypes(root, schema json.RawMessage, seen map[string]bool) map[string]
 	return types
 }
 
-// schemaRef 返回 root 中本地引用 ref 指向的子 Schema，找不到时为空
+// schemaRef resolves a local JSON Pointer ref inside root, returning nil if not found
 func schemaRef(root json.RawMessage, ref string) json.RawMessage {
 	pointer, local := strings.CutPrefix(ref, "#")
 	if !local {
@@ -379,7 +379,7 @@ func schemaRef(root json.RawMessage, ref string) json.RawMessage {
 	return current
 }
 
-// jsonKind 返回 JSON 值的 Schema 类型名，整数记为 integer
+// jsonKind returns the JSON Schema type name of a decoded JSON value, reporting integers as "integer"
 func jsonKind(value any) string {
 	switch typed := value.(type) {
 	case nil:
@@ -405,7 +405,7 @@ func jsonKind(value any) string {
 	}
 }
 
-// writeCallBlock 按工具协议把一次工具调用写入提示词：每个参数一个代码块，字符串写原文，其余类型写 JSON
+// writeCallBlock formats a tool call into the prompt per the Tool Protocol: one code block per argument, raw text for strings and JSON for other types
 func writeCallBlock(builder *strings.Builder, name string, arguments json.RawMessage) {
 	startBlock(builder)
 	fmt.Fprintf(builder, "[Call:%s]\n", name)
@@ -422,13 +422,13 @@ func writeCallBlock(builder *strings.Builder, name string, arguments json.RawMes
 	builder.WriteString("[/Call]\n")
 }
 
-// toolCallRef 是历史中一次工具调用的 ID 与名称
+// toolCallRef holds the ID and name of a historical tool call
 type toolCallRef struct {
 	ID   string
 	Name string
 }
 
-// labelToolCalls 把同一轮调用的结果标签按调用 ID 写入 labels：同名工具调用一次时为名称，多次时为“名称 #序号”
+// labelToolCalls populates labels with call-ID to result-label mappings for one turn: plain name if called once, or "name #index" if called multiple times
 func labelToolCalls(labels map[string]string, calls []toolCallRef) {
 	total := map[string]int{}
 	for _, call := range calls {
@@ -444,19 +444,19 @@ func labelToolCalls(labels map[string]string, calls []toolCallRef) {
 	}
 }
 
-// failedResult 是执行失败且没有输出的工具结果写入提示词的内容
-const failedResult = "（执行失败，没有输出）"
+// failedResult is the prompt placeholder for a failed tool result with no output
+const failedResult = "(execution failed with no output)"
 
-// writeResultBlock 把一次工具结果写入提示词，结果原文放在代码块中，空结果写为没有输出
+// writeResultBlock formats a tool result into the prompt with its raw text inside a code block, or a placeholder when empty
 func writeResultBlock(builder *strings.Builder, name string, content string) {
 	if strings.TrimSpace(content) == "" {
-		content = "（执行完成，没有输出）"
+		content = "(execution completed with no output)"
 	}
 	startBlock(builder)
 	fmt.Fprintf(builder, "[Result:%s]\n%s[/Result]\n", name, fenced(content))
 }
 
-// startBlock 让结构块从新的一行开始
+// startBlock ensures a structural block begins on a new line
 func startBlock(builder *strings.Builder) {
 	if builder.Len() > 0 && !strings.HasSuffix(builder.String(), "\n") {
 		builder.WriteByte('\n')
@@ -464,19 +464,19 @@ func startBlock(builder *strings.Builder) {
 }
 
 var (
-	// transcriptMarker 匹配转录轮次标记
+	// transcriptMarker matches transcript turn markers
 	transcriptMarker = regexp.MustCompile(`<\|im_(start|end)\|>`)
-	// markerEntity 匹配写成实体的轮次标记，第一组是原文字面实体多转义的 amp; 层
+	// markerEntity matches entity-encoded turn markers; group 1 captures extra amp; layers from literal entities in source text
 	markerEntity = regexp.MustCompile(`&((?:amp;)*)lt;\|im_(start|end)\|&gt;`)
 )
 
-// escapeMarkers 把原文中的字面实体多转义一层，再把轮次标记写成实体
+// escapeMarkers adds an escape layer to existing literal entities and entity-encodes transcript turn markers
 func escapeMarkers(text string) string {
 	text = markerEntity.ReplaceAllString(text, "&amp;${1}lt;|im_${2}|&gt;")
 	return transcriptMarker.ReplaceAllString(text, "&lt;|im_${1}|&gt;")
 }
 
-// restoreMarkers 把模型写在工具参数中的实体还原为轮次标记，多转义的字面实体去掉一层
+// restoreMarkers decodes entity-encoded turn markers in tool arguments back into markers and unescapes one layer of literal entities
 func restoreMarkers(text string) string {
 	return markerEntity.ReplaceAllStringFunc(text, func(entity string) string {
 		if rest, layered := strings.CutPrefix(entity, "&amp;"); layered {
@@ -486,7 +486,7 @@ func restoreMarkers(text string) string {
 	})
 }
 
-// fenced 返回包住原文的代码块，原文中的轮次标记写成实体，标记比原文中最长的反引号串多一个且不少于三个
+// fenced wraps raw text in a code block, entity-encoding turn markers and using a fence at least 3 backticks and longer than any backtick run in text
 func fenced(text string) string {
 	if strings.Contains(text, "|im_") {
 		text = escapeMarkers(text)

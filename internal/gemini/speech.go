@@ -5,23 +5,23 @@ import (
 	"encoding/base64"
 )
 
-// speechRPC 是官网回答菜单 Listen 朗读使用的 batchexecute RPC
+// speechRPC is the batchexecute RPC used by the web response menu's Listen action.
 const speechRPC = "XqA3Ic"
 
-// SpeechFormat 是朗读音频的容器格式，取值写入 XqA3Ic 请求第 4 槽
+// SpeechFormat is the container format for synthesized speech, written to slot 4 of the XqA3Ic request.
 type SpeechFormat int
 
 const (
-	// SpeechMP3 是 24 kHz 单声道 MPEG-2 Layer III
+	// SpeechMP3 is 24 kHz mono MPEG-2 Layer III.
 	SpeechMP3 SpeechFormat = 1
-	// SpeechOggOpus 是官网页面播放使用的 Ogg Opus
+	// SpeechOggOpus is the Ogg Opus format used by web playback.
 	SpeechOggOpus SpeechFormat = 2
 )
 
-// SpeechTextLimit 是单次朗读接受的最大字符数
+// SpeechTextLimit is the maximum character count accepted by a single speech synthesis request.
 const SpeechTextLimit = 4096
 
-// Speech 以官网朗读 RPC 把文本合成为音频，language 为空时使用账号界面语言；调用方持有账号请求槽
+// Speech synthesizes text into audio via the Gemini Web speech RPC, defaulting language to the account UI language when empty; caller must hold an account request slot.
 func (c *Client) Speech(ctx context.Context, text string, language string, format SpeechFormat) ([]byte, error) {
 	bootstrap, err := c.bootstrapSnapshot()
 	if err != nil {
@@ -47,7 +47,7 @@ func (c *Client) Speech(ctx context.Context, text string, language string, forma
 	encoded, _ := stringAt(result, 0)
 	audio, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil || len(audio) < 16 {
-		return nil, retryableProtocolError("上游没有返回音频", err)
+		return nil, retryableProtocolError("upstream returned no audio", err)
 	}
 	return audio, nil
 }

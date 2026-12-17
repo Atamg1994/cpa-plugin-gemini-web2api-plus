@@ -1,6 +1,6 @@
 package gemini
 
-// chromeBuilds 是版本池，从旧到新排列；各项取自 live gemini-official 以该构建打开 Gemini 的官网现场，share 为 caniuse-lite 1.0.30001826 中该版本的全球使用占比（StatCounter GlobalStats）
+// chromeBuilds is the Chrome build pool ordered from oldest to newest; entries are captured from live Gemini Web traffic, and share is the global usage share from caniuse-lite 1.0.30001826 (StatCounter GlobalStats).
 var chromeBuilds = []chromeBuild{
 	{major: 142, version: "142.0.7444.176", brands: `"Chromium";v="142", "Google Chrome";v="142", "Not_A Brand";v="99"`, fullBrands: `"Chromium";v="142.0.7444.176", "Google Chrome";v="142.0.7444.176", "Not_A Brand";v="99.0.0.0"`, accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7", validation: "Aj9fzfu+SaGLBY9Oqr3S7RokOtM=", year: "2025", copyright: "Copyright 2025 Google LLC. All Rights reserved.", lowEntropy: true, seed: "", anchors: "", grease: false, mldsa: false, share: 0.353096},
 	{major: 143, version: "143.0.7499.170", brands: `"Google Chrome";v="143", "Chromium";v="143", "Not A(Brand";v="24"`, fullBrands: `"Google Chrome";v="143.0.7499.170", "Chromium";v="143.0.7499.170", "Not A(Brand";v="24.0.0.0"`, accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7", validation: "UujAs0GAwdnCJ9nvrswZ+O+oco0=", year: "2025", copyright: "Copyright 2025 Google LLC. All Rights reserved.", lowEntropy: true, seed: "", anchors: "", grease: false, mldsa: false, share: 0.042218},

@@ -17,63 +17,63 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/requestdb"
 )
 
-// firstEventSampleLimit 是每个模型保留的近期原请求首事件样本数
+// firstEventSampleLimit is the number of recent primary-request first-event samples kept per model
 const firstEventSampleLimit = 200
 
-// firstEventSampleAge 是首事件样本参与统计的最长时间
+// firstEventSampleAge is the maximum age of first-event samples included in statistics
 const firstEventSampleAge = 24 * time.Hour
 
-// firstEventMinSamples 是自适应阈值需要的最少样本数，不足时不发起备用请求
+// firstEventMinSamples is the minimum sample count required before adaptive hedging triggers
 const firstEventMinSamples = 20
 
-// hedgeLimit 是同时进行的备用请求数上限
+// hedgeLimit is the maximum number of concurrent hedge requests
 const hedgeLimit = 4
 
-// hedgeRecheck 是没有空闲账号时再次尝试发起备用请求的间隔
+// hedgeRecheck is the retry interval for launching a hedge request when no idle account is available
 const hedgeRecheck = 2 * time.Second
 
-// slotYieldAfter 是上游迟迟没有首事件时让出账号请求槽的等待时长，与上游频率限制的恢复时间相同
+// slotYieldAfter is how long to wait without a first event before yielding the account request slot, matching upstream rate-limit recovery duration
 var slotYieldAfter = time.Minute
 
-// FirstEventHedge 是首事件备用请求设置：Auto 按各模型近 24 小时原请求首事件等待的 p95 发起，否则 After 大于 0 时为固定等待阈值、为 0 时关闭；Models 为发起备用请求的模型 ID
+// FirstEventHedge configures first-event hedging: Auto uses each model's 24h primary-request first-event p95, otherwise After > 0 sets a fixed delay and 0 disables hedging; Models lists eligible model IDs
 type FirstEventHedge struct {
 	Auto   bool
 	After  time.Duration
 	Models []string
 }
 
-// hedgeSettings 是当前的首事件备用请求设置
+// hedgeSettings holds the current first-event hedge configuration
 var hedgeSettings atomic.Pointer[FirstEventHedge]
 
 func init() {
 	hedgeSettings.Store(&FirstEventHedge{Auto: true, Models: config.SplitList(config.Defaults["FIRST_EVENT_HEDGE_MODELS"])})
 }
 
-// SetFirstEventHedge 替换首事件备用请求设置，下一个请求生效
+// SetFirstEventHedge replaces the first-event hedge configuration, taking effect on the next request
 func SetFirstEventHedge(value FirstEventHedge) {
 	value.Models = slices.Clone(value.Models)
 	hedgeSettings.Store(&value)
 }
 
-// activeHedges 是进行中的备用请求数
+// activeHedges tracks the number of in-flight hedge requests
 var activeHedges atomic.Int32
 
-// firstEventSample 是一次原请求从开始发送到首事件或被备用请求取代的时长
+// firstEventSample records how long a primary request waited from send until its first event or supersession by a hedge
 type firstEventSample struct {
 	at   time.Time
 	wait time.Duration
 }
 
-// firstEventStats 按模型保存近期原请求的首事件等待，备用请求不计入
+// firstEventStats stores recent primary-request first-event wait times per model (hedge requests excluded)
 type firstEventStats struct {
 	mu      sync.Mutex
 	samples map[string][]firstEventSample
 }
 
-// firstEvents 是全部请求共用的首事件样本
+// firstEvents holds shared first-event samples across all requests
 var firstEvents = &firstEventStats{samples: make(map[string][]firstEventSample)}
 
-// observe 按模型的当前 ID 记录一个原请求样本，每个模型只保留最近 firstEventSampleLimit 个
+// observe records a primary-request sample under the model's current canonical ID, keeping only the latest firstEventSampleLimit samples per model
 func (stats *firstEventStats) observe(model string, at time.Time, wait time.Duration) {
 	model = gemini.CanonicalModelID(model)
 	stats.mu.Lock()
@@ -82,7 +82,7 @@ func (stats *firstEventStats) observe(model string, at time.Time, wait time.Dura
 	stats.samples[model] = samples[max(0, len(samples)-firstEventSampleLimit):]
 }
 
-// p95 按模型的当前 ID 返回 firstEventSampleAge 内样本按最近秩法的 p95 与样本数
+// p95 returns the nearest-rank p95 wait time and sample count within firstEventSampleAge for the model's current canonical ID
 func (stats *firstEventStats) p95(model string, now time.Time) (time.Duration, int) {
 	model = gemini.CanonicalModelID(model)
 	stats.mu.Lock()
@@ -100,12 +100,12 @@ func (stats *firstEventStats) p95(model string, now time.Time) (time.Duration, i
 	return waits[(len(waits)*95+99)/100-1], len(waits)
 }
 
-// seed 从请求账本补入 firstEventSampleAge 内的原请求样本：被备用请求取代的原请求取其已等时长，其余只含落败备用请求或没有尝试记录的取首事件减排队
+// seed backfills primary-request samples within firstEventSampleAge from the request ledger: superseded primary attempts use their waited duration, and entries with only failed hedges or no attempt records use first-event minus queue time
 func (stats *firstEventStats) seed(store *requestdb.Store) {
 	now := time.Now()
 	page, err := store.Records(context.Background(), requestdb.UsageRecordQuery{From: now.Add(-firstEventSampleAge), To: now, Limit: firstEventSampleLimit * 50})
 	if err != nil {
-		logging.Warn(logging.SourceService, "读取首事件样本失败", "原因", err)
+		logging.Warn(logging.SourceService, "Failed to load first-event samples", "reason", err)
 		return
 	}
 	slices.Reverse(page.Items)
@@ -121,13 +121,13 @@ func (stats *firstEventStats) seed(store *requestdb.Store) {
 	}
 }
 
-// FirstEventP95 返回模型近 24 小时原请求首事件等待的 p95 与样本数，ready 表示样本数已够自动模式按它发起备用请求
+// FirstEventP95 returns the 24h primary-request first-event p95 wait time and sample count for a model; ready indicates enough samples exist for auto mode
 func FirstEventP95(model string) (p95 time.Duration, samples int, ready bool) {
 	p95, samples = firstEvents.p95(model, time.Now())
 	return p95, samples, samples >= firstEventMinSamples
 }
 
-// hedgeDelay 返回模型的原请求等待首事件多久后发起备用请求，不发起时第二个返回值为 false
+// hedgeDelay returns how long a primary request should wait before launching a hedge request, or false when hedging is disabled
 func hedgeDelay(model string) (time.Duration, bool) {
 	settings := hedgeSettings.Load()
 	model = gemini.CanonicalModelID(model)
@@ -141,45 +141,45 @@ func hedgeDelay(model string) (time.Duration, bool) {
 	return p95, samples >= firstEventMinSamples
 }
 
-// errSuperseded 表示另一方先返回首事件，本次尝试被取消
-var errSuperseded = errors.New("另一方先返回首事件")
+// errSuperseded indicates the other attempt returned the first event first and this attempt was cancelled
+var errSuperseded = errors.New("other attempt returned first event first")
 
-// attemptRunner 以指定账号执行一次生成，emit 接收这次生成的事件
+// attemptRunner executes a generation attempt on the specified account, passing events to emit
 type attemptRunner func(ctx context.Context, client *gemini.Client, accountID string, emit func(gemini.Event) error) (generationResult, error)
 
-// generationAttempt 是一次正在进行的上游生成
+// generationAttempt represents an in-flight upstream generation attempt
 type generationAttempt struct {
 	accountID string
 	hedge     bool
 	trace     *logging.Request
 	started   time.Time
 	cancel    context.CancelFunc
-	// claimed 在本次尝试取得客户端输出时关闭
+	// claimed is closed when this attempt wins client output ownership
 	claimed chan struct{}
 	done    chan struct{}
 	result  generationResult
 	err     error
-	// panicked 是尝试中 panic 的值与堆栈，不为 nil 时由调用方 goroutine 重新抛出
+	// panicked holds any recovered panic value and stack trace, to be rethrown on the caller goroutine
 	panicked any
 }
 
-// rethrow 在调用方 goroutine 重新抛出尝试中的 panic，交给 gin Recovery 返回 500
+// rethrow re-raises any panic captured during the attempt on the caller goroutine for gin Recovery to return 500
 func (attempt *generationAttempt) rethrow() {
 	if attempt.panicked != nil {
 		panic(attempt.panicked)
 	}
 }
 
-// outputGate 让原请求与备用请求中先出首个内容事件的一方独占客户端输出
+// outputGate ensures whichever of the primary or hedge attempt emits the first content event exclusively owns client output
 type outputGate struct {
 	mu     sync.Mutex
 	racing bool
 	winner *generationAttempt
-	// usageSent 表示已输出生成开始时的输入用量，另一方的同类事件不再输出
+	// usageSent records that initial prompt usage has been emitted so duplicate events from the other attempt are suppressed
 	usageSent bool
 }
 
-// contentEvent 判断事件是否为上游开始输出回答的内容事件
+// contentEvent reports whether an event represents actual reply content starting from candidate 0
 func contentEvent(event gemini.Event) bool {
 	switch event.Kind {
 	case gemini.EventText, gemini.EventThought, gemini.EventCode, gemini.EventMedia, gemini.EventImageProgress:
@@ -188,7 +188,7 @@ func contentEvent(event gemini.Event) bool {
 	return false
 }
 
-// emitter 返回尝试的事件输出：首个内容事件到达时争取客户端输出，取得后补发暂存事件；落败时取消本次尝试；没有备用请求时原请求的其余事件直接输出
+// emitter returns the event sink for an attempt: claims client output on the first content event and flushes buffered events, cancels on loss, or forwards primary events directly when not racing
 func (g *outputGate) emitter(attempt *generationAttempt, onEvent func(gemini.Event) error) func(gemini.Event) error {
 	var pending []gemini.Event
 	forward := func(event gemini.Event) error {
@@ -234,7 +234,7 @@ func (g *outputGate) emitter(attempt *generationAttempt, onEvent func(gemini.Eve
 	}
 }
 
-// yieldingRelease 返回请求结束时的释放函数、首个内容事件到达时的通知函数与后台轮询的让出协调器：等待首事件超过 slotYieldAfter 时提前让出请求槽，让其他请求可以使用该账号
+// yieldingRelease returns the finish release func, first-content notification func, and background-poll yield controller, releasing the request slot early if waiting past slotYieldAfter so other requests can use the account
 func yieldingRelease(client *gemini.Client, release func()) (func(), func(), gemini.SlotYieldController) {
 	var mu sync.Mutex
 	var endYield func()
@@ -285,7 +285,7 @@ func yieldingRelease(client *gemini.Client, release func()) (func(), func(), gem
 	return finish, func() { timer.Stop() }, suspend
 }
 
-// startAttempt 在后台以 client 执行一次生成，结束时释放请求槽并按结果报告账号状态，被另一方取代或 panic 的尝试不报告
+// startAttempt runs a generation attempt in the background on client, releasing the slot and reporting account status on completion (superseded or panicked attempts do not report)
 func startAttempt(ctx context.Context, pool *balancer.AccountPool, gate *outputGate, client *gemini.Client, accountID string, release func(), hedge bool, run attemptRunner, onEvent func(gemini.Event) error, model string) *generationAttempt {
 	attemptCtx, cancel := context.WithCancel(ctx)
 	attempt := &generationAttempt{
@@ -323,14 +323,14 @@ func startAttempt(ctx context.Context, pool *balancer.AccountPool, gate *outputG
 	return attempt
 }
 
-// hedgeTarget 是原请求的备用请求计划：等待阈值、不能使用的账号（原请求在竞速中失败时加入其账号）与备用请求的执行方式
+// hedgeTarget describes the hedge plan for a primary request: wait threshold, excluded accounts (including primary on race failure), and the hedge runner
 type hedgeTarget struct {
 	delay    time.Duration
 	excluded map[string]struct{}
 	run      attemptRunner
 }
 
-// raceFirstEvent 以 client 执行原请求，target 不为 nil 时原请求等待首事件超过阈值后向空闲账号发起备用请求，先出首事件的一方继续输出，另一方取消并通知上游停止生成；返回胜出方或最后失败一方的结果与账号
+// raceFirstEvent runs the primary attempt on client; when target is non-nil and waiting exceeds the threshold, it launches a hedge on an idle account, lets the first to emit content continue, cancels the loser, and returns the winner or last failure
 func raceFirstEvent(ctx context.Context, pool *balancer.AccountPool, model string, client *gemini.Client, accountID string, release func(), run attemptRunner, onEvent func(gemini.Event) error, target *hedgeTarget) (generationResult, string, error) {
 	trace := logging.FromContext(ctx)
 	gate := &outputGate{}
@@ -352,8 +352,8 @@ func raceFirstEvent(ctx context.Context, pool *balancer.AccountPool, model strin
 	primaryWins := func() (generationResult, string, error) {
 		if hedgeDone != nil {
 			hedge.cancel()
-			trace.HedgeSuperseded(hedge.accountID, time.Since(hedge.started), "原请求先返回首事件")
-			trace.Progress("INFO", primary.accountID, "原请求胜出，取消备用请求", "备用账号", hedge.accountID)
+			trace.HedgeSuperseded(hedge.accountID, time.Since(hedge.started), "Primary request returned first event first")
+			trace.Progress("INFO", primary.accountID, "Primary request won; cancelling hedge request", "hedge_account", hedge.accountID)
 		}
 		<-primary.done
 		primary.rethrow()
@@ -365,10 +365,10 @@ func raceFirstEvent(ctx context.Context, pool *balancer.AccountPool, model strin
 		if primaryDone != nil {
 			primary.cancel()
 			firstEvents.observe(model, time.Now(), waited)
-			reason = "首事件等待 " + waited.Round(time.Second).String() + " 后被备用请求取代"
+			reason = "Superseded by hedge request after waiting " + waited.Round(time.Second).String() + " for first event"
 		}
 		trace.AdoptHedge(hedge.trace, reason)
-		trace.Progress("INFO", hedge.accountID, "备用请求胜出", "原请求已等待", waited.Round(time.Millisecond))
+		trace.Progress("INFO", hedge.accountID, "Hedge request won", "primary_waited", waited.Round(time.Millisecond))
 		<-hedge.done
 		hedge.rethrow()
 		return hedge.result, hedge.accountID, hedge.err
@@ -391,7 +391,7 @@ func raceFirstEvent(ctx context.Context, pool *balancer.AccountPool, model strin
 			primaryClaimed, primaryDone, check = nil, nil, nil
 			target.excluded[primary.accountID] = struct{}{}
 			trace.AttemptFailed(primary.accountID, upstreamStatus(primary.err), primary.err, false)
-			trace.Progress("WARN", primary.accountID, "原请求失败，等待备用请求", "备用账号", hedge.accountID, "原因", logging.SanitizeError(primary.err.Error()))
+			trace.Progress("WARN", primary.accountID, "Primary request failed; waiting for hedge request", "hedge_account", hedge.accountID, "reason", logging.SanitizeError(primary.err.Error()))
 		case <-hedgeDone:
 			hedge.rethrow()
 			if hedge.err == nil {
@@ -401,7 +401,7 @@ func raceFirstEvent(ctx context.Context, pool *balancer.AccountPool, model strin
 				return hedge.result, hedge.accountID, hedge.err
 			}
 			hedgeClaimed, hedgeDone = nil, nil
-			trace.HedgeSuperseded(hedge.accountID, time.Since(hedge.started), "备用请求失败："+logging.SanitizeError(hedge.err.Error()))
+			trace.HedgeSuperseded(hedge.accountID, time.Since(hedge.started), "Hedge request failed: "+logging.SanitizeError(hedge.err.Error()))
 		case <-check:
 			check = nil
 			if activeHedges.Add(1) > hedgeLimit {
@@ -422,7 +422,7 @@ func raceFirstEvent(ctx context.Context, pool *balancer.AccountPool, model strin
 			gate.mu.Lock()
 			gate.racing = true
 			gate.mu.Unlock()
-			trace.Progress("WARN", hedgeAccountID, "备用请求发起", "原请求已等待", time.Since(primary.started).Round(time.Millisecond), "阈值", target.delay.Round(time.Millisecond), "原账号", accountID)
+			trace.Progress("WARN", hedgeAccountID, "Hedge request started", "primary_waited", time.Since(primary.started).Round(time.Millisecond), "threshold", target.delay.Round(time.Millisecond), "primary_account", accountID)
 			hedge = startAttempt(logging.WithRequest(ctx, trace.Hedge()), pool, gate, hedgeClient, hedgeAccountID, hedgeRelease, true, target.run, onEvent, model)
 			hedgeClaimed, hedgeDone = hedge.claimed, hedge.done
 		}

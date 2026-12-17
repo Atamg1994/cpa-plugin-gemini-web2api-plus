@@ -6,7 +6,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// enableVirtualTerminal 为 Windows 控制台开启 ANSI 转义序列处理
+// enableVirtualTerminal enables ANSI escape sequence processing on the Windows console.
 func enableVirtualTerminal(file *os.File) bool {
 	handle := windows.Handle(file.Fd())
 	var mode uint32
@@ -19,7 +19,7 @@ func enableVirtualTerminal(file *os.File) bool {
 	return windows.SetConsoleMode(handle, mode|windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING) == nil
 }
 
-// disableQuickEdit 关闭标准输入控制台的快速编辑模式，鼠标点击控制台窗口时输出照常写入
+// disableQuickEdit disables Quick Edit mode on the stdin console so mouse clicks do not pause log output.
 func disableQuickEdit() {
 	handle := windows.Handle(os.Stdin.Fd())
 	var mode uint32

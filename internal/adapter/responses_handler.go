@@ -20,7 +20,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// ResponsesTool 表示 Responses API 函数工具
+// ResponsesTool represents a Responses API function or built-in tool
 type ResponsesTool struct {
 	Type              string          `json:"type"`
 	Name              string          `json:"name"`
@@ -47,7 +47,7 @@ type ResponsesTool struct {
 	Environment       json.RawMessage `json:"environment,omitempty"`
 }
 
-// ResponsesRequest 表示 OpenAI Responses 请求
+// ResponsesRequest represents an OpenAI Responses API request
 type ResponsesRequest struct {
 	Model              string          `json:"model"`
 	Input              json.RawMessage `json:"input"`
@@ -69,7 +69,7 @@ type ResponsesRequest struct {
 	Metadata           json.RawMessage `json:"metadata,omitempty"`
 }
 
-// ResponsesHandler 处理 OpenAI Responses API，store 不为 false 的响应写入账本库，background 为 true 时立即返回 queued
+// ResponsesHandler handles OpenAI Responses API requests: persists responses to the store unless store=false, and returns queued immediately when background=true
 func ResponsesHandler(pool *balancer.AccountPool, store *requestdb.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var request ResponsesRequest
@@ -92,7 +92,7 @@ func ResponsesHandler(pool *balancer.AccountPool, store *requestdb.Store) gin.Ha
 			return
 		}
 		if len(request.Input) == 0 && strings.TrimSpace(request.Instructions) == "" {
-			writeOpenAIError(c, http.StatusBadRequest, "invalid_request", "input 与 instructions 不能同时为空")
+			writeOpenAIError(c, http.StatusBadRequest, "invalid_request", "input and instructions cannot both be empty")
 			return
 		}
 		if err := continuationInputError("X-Conversation-ID", c.GetHeader("X-Conversation-ID")); err != nil {
@@ -257,7 +257,7 @@ func ResponsesHandler(pool *balancer.AccountPool, store *requestdb.Store) gin.Ha
 	}
 }
 
-// responsesPrompt 返回 Responses 请求的提示词构造函数：请求可由响应链重建时用重建后的完整输入
+// responsesPrompt returns a prompt builder for a Responses request, using the rebuilt full input when reconstructed from a response chain
 func responsesPrompt(c *gin.Context, request ResponsesRequest, rebuilt *ResponsesRequest, sessionKey string, bridge ToolBridge) func(*gemini.Client, bool) (string, []gemini.FileData, error) {
 	if rebuilt != nil {
 		request = *rebuilt
@@ -304,7 +304,7 @@ func responsesMessages(raw json.RawMessage, definitions []ToolDefinition) ([]Cha
 	}
 	var items []json.RawMessage
 	if err := json.Unmarshal(raw, &items); err != nil {
-		return nil, fmt.Errorf("input 必须是字符串或输入项数组")
+		return nil, fmt.Errorf("input must be a string or an array of input items")
 	}
 	messages := make([]ChatMessage, 0, len(items))
 	for index, item := range items {
@@ -372,7 +372,7 @@ func responsesMessages(raw json.RawMessage, definitions []ToolDefinition) ([]Cha
 		case "reasoning", "configuration_update", "additional_tools":
 		case "compaction_trigger":
 			if index != len(items)-1 {
-				return nil, fmt.Errorf("compaction_trigger 必须是最后一个输入项")
+				return nil, fmt.Errorf("compaction_trigger must be the last input item")
 			}
 		case "tool_search_call":
 			if envelope.Execution == "server" {
@@ -406,13 +406,13 @@ func responsesMessages(raw json.RawMessage, definitions []ToolDefinition) ([]Cha
 			}
 			messages = append(messages, ChatMessage{Role: "assistant", Content: content})
 		default:
-			return nil, fmt.Errorf("不支持的 input item 类型 %q", envelope.Type)
+			return nil, fmt.Errorf("unsupported input item type %q", envelope.Type)
 		}
 	}
 	return messages, nil
 }
 
-// agentMessageContent 把 Codex 智能体间消息的内容转为 input_text 片段，encrypted_content 中是本服务模型写出的消息原文
+// agentMessageContent converts Codex inter-agent message content into input_text parts; encrypted_content holds the raw message text produced by our model
 func agentMessageContent(raw json.RawMessage) (json.RawMessage, error) {
 	var content []struct {
 		Type             string `json:"type"`
@@ -430,13 +430,13 @@ func agentMessageContent(raw json.RawMessage) (json.RawMessage, error) {
 		case "encrypted_content":
 			parts = append(parts, gin.H{"type": "input_text", "text": part.EncryptedContent})
 		default:
-			return nil, fmt.Errorf("不支持的内容类型 %q", part.Type)
+			return nil, fmt.Errorf("unsupported content type %q", part.Type)
 		}
 	}
 	return json.Marshal(parts)
 }
 
-// computerScreenshotContent 把 computer_call_output 的截图转为 input_image 内容段
+// computerScreenshotContent converts a computer_call_output screenshot into an input_image content part
 func computerScreenshotContent(output json.RawMessage) (json.RawMessage, error) {
 	var screenshot struct {
 		Type     string `json:"type"`
@@ -452,11 +452,11 @@ func computerScreenshotContent(output json.RawMessage) (json.RawMessage, error) 
 
 func responseImageContent(result string) (json.RawMessage, error) {
 	if strings.TrimSpace(result) == "" {
-		return nil, fmt.Errorf("image_generation_call 缺少 result")
+		return nil, fmt.Errorf("image_generation_call is missing result")
 	}
 	data, err := decodeBase64(result)
 	if err != nil {
-		return nil, fmt.Errorf("image_generation_call.result 不是有效 base64: %w", err)
+		return nil, fmt.Errorf("image_generation_call.result is not valid base64: %w", err)
 	}
 	mimeType := http.DetectContentType(data)
 	return json.Marshal([]gin.H{
@@ -478,7 +478,7 @@ func responsesToolBridge(request ResponsesRequest) (ToolBridge, error) {
 	}
 	addFunction := func(tool ResponsesTool, namespace string) error {
 		if tool.Name == "" {
-			return fmt.Errorf("function 工具 name 不能为空")
+			return fmt.Errorf("function tool name cannot be empty")
 		}
 		if tool.Type == "custom" {
 			bridge.Definitions = append(bridge.Definitions, customToolDefinition(tool, namespace))
@@ -508,7 +508,7 @@ func responsesToolBridge(request ResponsesRequest) (ToolBridge, error) {
 		case "namespace":
 			for _, inner := range tool.Tools {
 				if inner.Type != "function" && inner.Type != "custom" {
-					return ToolBridge{}, fmt.Errorf("namespace %q 中不支持的工具 %q", tool.Name, inner.Type)
+					return ToolBridge{}, fmt.Errorf("unsupported tool %q in namespace %q", inner.Type, tool.Name)
 				}
 				if err := addFunction(inner, tool.Name); err != nil {
 					return ToolBridge{}, err
@@ -527,7 +527,7 @@ func responsesToolBridge(request ResponsesRequest) (ToolBridge, error) {
 			bridge.AspectRatio = tool.Size
 		case "file_search", "mcp", "programmatic_tool_calling":
 		default:
-			return ToolBridge{}, fmt.Errorf("不支持的 Responses 工具 %q", tool.Type)
+			return ToolBridge{}, fmt.Errorf("unsupported Responses tool %q", tool.Type)
 		}
 	}
 	if len(request.Text) > 0 && string(request.Text) != "null" {
@@ -545,14 +545,14 @@ func responsesToolBridge(request ResponsesRequest) (ToolBridge, error) {
 		case "json_schema":
 			bridge.JSONSchema = textConfig.Format.Schema
 			if len(bridge.JSONSchema) == 0 || string(bridge.JSONSchema) == "null" {
-				return ToolBridge{}, fmt.Errorf("text.format.schema 不能为空")
+				return ToolBridge{}, fmt.Errorf("text.format.schema cannot be empty")
 			}
 			bridge.SchemaUnchecked = textConfig.Format.Strict == nil || !*textConfig.Format.Strict
 		case "json_object":
 			bridge.JSONSchema = json.RawMessage(`{"type":"object"}`)
 		case "", "text":
 		default:
-			return ToolBridge{}, fmt.Errorf("不支持的 text.format.type %q", textConfig.Format.Type)
+			return ToolBridge{}, fmt.Errorf("unsupported text.format.type %q", textConfig.Format.Type)
 		}
 	}
 	if err := restrictAllowedTools(&bridge, request.ToolChoice); err != nil {
@@ -567,19 +567,19 @@ func responsesToolBridge(request ResponsesRequest) (ToolBridge, error) {
 	switch choice {
 	case "image_generation":
 		if !bridge.ImageGeneration {
-			return ToolBridge{}, fmt.Errorf("tool_choice 选择了未声明的 image_generation")
+			return ToolBridge{}, fmt.Errorf("tool_choice selected undeclared image_generation")
 		}
 		bridge.RequireImageGeneration = true
 		hostedChoice = true
 	case "code_interpreter":
 		if !bridge.CodeExecution {
-			return ToolBridge{}, fmt.Errorf("tool_choice 选择了未声明的 code_interpreter")
+			return ToolBridge{}, fmt.Errorf("tool_choice selected undeclared code_interpreter")
 		}
 		bridge.RequireCodeExecution = true
 		hostedChoice = true
 	case "web_search", "web_search_preview":
 		if !bridge.WebSearch {
-			return ToolBridge{}, fmt.Errorf("tool_choice 选择了未声明的 web_search")
+			return ToolBridge{}, fmt.Errorf("tool_choice selected undeclared web_search")
 		}
 		bridge.RequireWebSearch = true
 		hostedChoice = true
@@ -758,7 +758,7 @@ func responsesConversationID(raw json.RawMessage) (string, error) {
 		ID string `json:"id"`
 	}
 	if err := json.Unmarshal(raw, &reference); err != nil || reference.ID == "" {
-		return "", fmt.Errorf("conversation 必须是字符串或包含 id 的对象")
+		return "", fmt.Errorf("conversation must be a string or an object with an id")
 	}
 	return reference.ID, nil
 }
@@ -774,11 +774,11 @@ func responseShell(id string, model string, created int64, status string) gin.H 
 }
 
 type responseSequenceWriter struct {
-	// mu 串行化处理函数与保活协程的事件写出，保证序号连续
+	// mu serializes event emission across the handler and keepalive goroutine to keep sequence numbers contiguous
 	mu       sync.Mutex
 	writer   http.ResponseWriter
 	sequence int
-	// startAt 是开始写出的事件序号，流式取回保存的响应时为 starting_after 加 1
+	// startAt is the sequence number at which writing begins (starting_after + 1 when streaming a stored response)
 	startAt          int
 	responseID       string
 	model            string
@@ -786,7 +786,7 @@ type responseSequenceWriter struct {
 	outputOrder      []string
 	outputIndexes    map[string]int
 	reasoningStarted bool
-	// reasoningText 是已发出的思考摘要，reasoningDone 表示正文开始前已结束思考项，之后到达的思考不再发出
+	// reasoningText holds emitted reasoning summary text; reasoningDone indicates the reasoning item closed before message text started, ignoring any later thought events
 	reasoningText      strings.Builder
 	reasoningDone      bool
 	messagePartStarted bool
@@ -814,7 +814,7 @@ func (w *responseSequenceWriter) emit(eventType string, payload gin.H) error {
 	return streamio.Flush(w.writer)
 }
 
-// startWith 发送 response.created 与 response.in_progress，后台响应的 created 状态为 queued
+// startWith emits response.created and response.in_progress (created status is queued for background responses)
 func (w *responseSequenceWriter) startWith(responseID string, model string, created int64, status string, request ResponsesRequest) error {
 	w.responseID = responseID
 	w.model = model
@@ -830,7 +830,7 @@ func (w *responseSequenceWriter) startWith(responseID string, model string, crea
 	return w.emit("response.in_progress", gin.H{"response": running})
 }
 
-// progress 在上游静默时以下一个序号重发 response.in_progress
+// progress re-emits response.in_progress with the next sequence number during upstream silence
 func (w *responseSequenceWriter) progress() {
 	_ = w.emit("response.in_progress", gin.H{"response": responseShell(w.responseID, w.model, w.created, "in_progress")})
 }
@@ -863,7 +863,7 @@ func (w *responseSequenceWriter) imageProgress(phase gemini.Phase) error {
 	return nil
 }
 
-// reasoningDelta 发出一段思考摘要；正文已开始后到达的思考不再发出，与官方一样一项结束后才开始下一项
+// reasoningDelta emits a reasoning summary delta; thoughts arriving after message text begins are ignored, matching official behavior where items close sequentially
 func (w *responseSequenceWriter) reasoningDelta(delta string) error {
 	if w.reasoningDone || w.messagePartStarted {
 		return nil
@@ -883,7 +883,7 @@ func (w *responseSequenceWriter) reasoningDelta(delta string) error {
 	return w.emit("response.reasoning_summary_text.delta", gin.H{"item_id": id, "output_index": index, "summary_index": 0, "delta": delta})
 }
 
-// textDelta 发出一段正文，正文开始前先结束已发出的思考项
+// textDelta emits a message text delta, closing any open reasoning item before text begins
 func (w *responseSequenceWriter) textDelta(delta string) error {
 	if w.reasoningStarted && !w.reasoningDone {
 		if err := w.closeReasoning(); err != nil {
@@ -904,7 +904,7 @@ func (w *responseSequenceWriter) textDelta(delta string) error {
 	return w.emit("response.output_text.delta", gin.H{"item_id": id, "output_index": index, "content_index": 0, "delta": delta, "logprobs": []interface{}{}})
 }
 
-// closeReasoning 以已发出的思考摘要结束思考项
+// closeReasoning closes the reasoning item with the emitted reasoning summary
 func (w *responseSequenceWriter) closeReasoning() error {
 	w.reasoningDone = true
 	id := "rs_" + w.responseID
@@ -929,7 +929,7 @@ func (w *responseSequenceWriter) ensureOutputItem(id string, item gin.H) (int, e
 	return index, nil
 }
 
-// fail 写出 response.failed 并返回其 error 对象
+// fail emits response.failed and returns its error object
 func (w *responseSequenceWriter) fail(c *gin.Context, err error) gin.H {
 	failure := responsesFailure(c, err)
 	if !w.failed {
@@ -941,7 +941,7 @@ func (w *responseSequenceWriter) fail(c *gin.Context, err error) gin.H {
 	return failure
 }
 
-// settleOutput 补发暂缓的思考与正文，再按已发出的事件确定最终输出：输出项按发出顺序排列，正文开始前已结束的思考项只保留已发出的摘要；保存与 finishOutput 写出的都是这一对象
+// settleOutput flushes buffered thoughts and text, then finalizes output items in emission order (preserving only the emitted summary for reasoning items closed before message text started); both storage and finishOutput use this object
 func (w *responseSequenceWriter) settleOutput(response gin.H, accumulator *EventAccumulator, projection *streamProjection) error {
 	primary := accumulator.Primary()
 	if projection.includeThought && projection.bufferThought && primary.Thought != "" {
@@ -977,7 +977,7 @@ func (w *responseSequenceWriter) settleOutput(response gin.H, accumulator *Event
 	return nil
 }
 
-// finishOutput 写出各输出项的其余事件与 response.completed 或 response.incomplete，正文开始前已结束的思考项不再写出
+// finishOutput emits remaining events for each output item followed by response.completed or response.incomplete, skipping reasoning items already closed before text started
 func (w *responseSequenceWriter) finishOutput(response gin.H) error {
 	output, _ := response["output"].([]gin.H)
 	for _, item := range output {

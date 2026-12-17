@@ -1,4 +1,4 @@
-// Package logging 提供运行日志事件、控制台输出、请求跟踪与事件订阅
+// Package logging provides runtime log events, console output, request tracing, and event subscriptions.
 package logging
 
 import (
@@ -15,19 +15,19 @@ import (
 	"gopkg.in/natefinch/lumberjack.v2"
 )
 
-// historyLimit 是保留供管理端回放的最近事件数，切片累积到两倍时压缩回这个数
+// historyLimit is the number of recent events retained for admin playback; the slice is compacted back to this limit when it reaches 2x.
 const historyLimit = 2000
 
-// subscriberBuffer 是单个订阅者的待发事件上限，写满时断开该订阅者
+// subscriberBuffer is the pending event limit per subscriber; slow subscribers that fill it are disconnected.
 const subscriberBuffer = 1024
 
-// 事件来源
+// Event sources.
 const (
 	SourceService = "service"
 	SourceRequest = "request"
 )
 
-// 稳定事件名
+// Stable event names.
 const (
 	EventMessage         = "runtime.message"
 	EventRequestStarted  = "request.started"
@@ -35,9 +35,9 @@ const (
 	EventRequestFinished = "request.finished"
 )
 
-// Event 是一条运行日志事件，Seq 为发布序号，Message 为事件名称，Fields 为按顺序排列的字段
+// Event is a runtime log event where Seq is the publish sequence number, Message is the event name, and Fields are ordered key-value pairs.
 type Event struct {
-	// Seq 在本进程内从 1 起按发布顺序递增
+	// Seq increments monotonically from 1 in publish order within this process.
 	Seq     int64        `json:"seq"`
 	Time    time.Time    `json:"time"`
 	Level   string       `json:"level"`
@@ -48,23 +48,23 @@ type Event struct {
 	Request *RequestInfo `json:"request,omitempty"`
 }
 
-// Field 是日志事件的一个字段，Key 为空时只有取值
+// Field is a single key-value entry on a log event; when Key is empty, only Value is shown.
 type Field struct {
 	Key   string `json:"key"`
 	Value string `json:"value"`
 }
 
-// Options 是日志输出配置
+// Options configures log output.
 type Options struct {
-	// Level 是最低输出级别，取值 debug、info、warn、error
+	// Level is the minimum output level: debug, info, warn, or error.
 	Level string
-	// Format 是控制台格式，取值 text 或 json
+	// Format is the console output format: text or json.
 	Format string
-	// Writer 是控制台输出位置
+	// Writer is the console output destination.
 	Writer io.Writer
 }
 
-// Hub 保存最近事件，把新事件写到控制台并分发给订阅者
+// Hub stores recent events, writes new events to the console, and fans them out to subscribers.
 type Hub struct {
 	mu          sync.Mutex
 	level       slog.Level
@@ -72,9 +72,9 @@ type Hub struct {
 	history     []Event
 	seq         int64
 	subscribers map[chan Event]struct{}
-	// format 是控制台格式，日志文件使用同一格式
+	// format is the console format, also used by the log file.
 	format string
-	// file 是开启时的轮转日志文件，fileWrite 把事件写入其中
+	// file is the rotating log file when enabled; fileWrite writes events to it.
 	file      *lumberjack.Logger
 	fileWrite func(Event)
 }
@@ -85,7 +85,7 @@ func newHub() *Hub {
 	return &Hub{level: slog.LevelInfo, console: func(Event) {}, subscribers: make(map[chan Event]struct{})}
 }
 
-// Setup 按配置设置默认日志输出
+// Setup configures the default log output according to options.
 func Setup(options Options) {
 	writer := options.Writer
 	if writer == nil {
@@ -103,7 +103,7 @@ func Setup(options Options) {
 	std.mu.Unlock()
 }
 
-// Level 返回日志级别名称 debug、info、warn 或 error（不区分大小写）对应的级别
+// Level returns the slog.Level corresponding to debug, info, warn, or error (case-insensitive).
 func Level(name string) slog.Level {
 	switch strings.ToLower(name) {
 	case "debug":
@@ -116,21 +116,21 @@ func Level(name string) slog.Level {
 	return slog.LevelInfo
 }
 
-// SetLevel 修改最低输出级别
+// SetLevel sets the minimum output log level.
 func SetLevel(level slog.Level) {
 	std.mu.Lock()
 	std.level = level
 	std.mu.Unlock()
 }
 
-// Enabled 报告该级别的事件是否会输出
+// Enabled reports whether events at the given level will be emitted.
 func Enabled(level slog.Level) bool {
 	std.mu.Lock()
 	defer std.mu.Unlock()
 	return level >= std.level
 }
 
-// Publish 记录事件，低于最低级别的事件丢弃
+// Publish records an event, dropping events below the minimum level.
 func Publish(event Event) {
 	level := Level(event.Level)
 	if event.Time.IsZero() {
@@ -166,7 +166,7 @@ func Publish(event Event) {
 	}
 }
 
-// Subscribe 返回最近 limit 条事件与后续事件通道，通道在订阅者跟不上或取消时关闭
+// Subscribe returns up to limit recent events and a channel for subsequent events; the channel closes when the subscriber falls behind or cancels.
 func Subscribe(limit int) ([]Event, <-chan Event, func()) {
 	std.mu.Lock()
 	defer std.mu.Unlock()
@@ -185,29 +185,29 @@ func Subscribe(limit int) ([]Event, <-chan Event, func()) {
 	return history, channel, cancel
 }
 
-// ClearThrough 删除序号不大于 seq 的保留事件
+// ClearThrough deletes retained events with sequence number <= seq.
 func ClearThrough(seq int64) {
 	std.mu.Lock()
 	std.history = slices.DeleteFunc(std.history, func(event Event) bool { return event.Seq <= seq })
 	std.mu.Unlock()
 }
 
-// Debug 记录调试事件
+// Debug logs a debug event.
 func Debug(source string, stage string, fields ...any) {
 	log(slog.LevelDebug, source, stage, fields)
 }
 
-// Info 记录状态推进与完成结果
+// Info logs state progression and completion results.
 func Info(source string, stage string, fields ...any) {
 	log(slog.LevelInfo, source, stage, fields)
 }
 
-// Warn 记录等待、切换与可恢复的失败
+// Warn logs waits, switches, and recoverable failures.
 func Warn(source string, stage string, fields ...any) {
 	log(slog.LevelWarn, source, stage, fields)
 }
 
-// Error 记录失败结果
+// Error logs failure outcomes.
 func Error(source string, stage string, fields ...any) {
 	log(slog.LevelError, source, stage, fields)
 }
@@ -219,7 +219,7 @@ func log(level slog.Level, source string, stage string, fields []any) {
 	Publish(Event{Level: levelName(level), Source: source, Message: stage, Fields: Fields(fields...)})
 }
 
-// Fields 把键值对转为有序字段，键为空字符串时只有取值
+// Fields converts key-value pairs into ordered Field entries; empty keys produce value-only fields.
 func Fields(pairs ...any) []Field {
 	if len(pairs) < 2 {
 		return nil
@@ -231,7 +231,7 @@ func Fields(pairs ...any) []Field {
 	return fields
 }
 
-// Text 返回事件的单行文字“名称 | 键=值”，键为空的字段只写值
+// Text returns a single-line representation "message | key=value", omitting the key when empty.
 func (e Event) Text() string {
 	var builder strings.Builder
 	builder.WriteString(e.Message)
@@ -246,16 +246,16 @@ func (e Event) Text() string {
 	return builder.String()
 }
 
-// FormatValue 把日志字段值格式化为短文本
+// FormatValue formats a log field value as short text.
 func FormatValue(value any) string {
 	switch typed := value.(type) {
 	case time.Duration:
 		return FormatDuration(typed)
 	case bool:
 		if typed {
-			return "是"
+			return "true"
 		}
-		return "否"
+		return "false"
 	case error:
 		return SanitizeError(typed.Error())
 	case time.Time:
@@ -264,7 +264,7 @@ func FormatValue(value any) string {
 	return fmt.Sprint(value)
 }
 
-// FormatDuration 把时长四舍五入到毫秒，超过一分钟时到 100 毫秒
+// FormatDuration rounds durations to milliseconds, or to 100ms when >= 1 minute.
 func FormatDuration(duration time.Duration) string {
 	if duration >= time.Minute {
 		return duration.Round(100 * time.Millisecond).String()

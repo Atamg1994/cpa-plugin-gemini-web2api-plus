@@ -11,16 +11,16 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/logging"
 )
 
-// ErrRequestBodyNotFound 表示请求没有保存正文
-var ErrRequestBodyNotFound = errors.New("请求正文不存在")
+// ErrRequestBodyNotFound indicates no request body was saved for the request.
+var ErrRequestBodyNotFound = errors.New("request body not found")
 
-// UsageDimensions 是用量可筛选与分组的维度，维度名同时是请求与汇总表的列名
+// UsageDimensions lists dimensions available for usage filtering and grouping; names match columns on requests and rollup tables.
 var UsageDimensions = []string{"model", "account", "protocol", "state"}
 
-// UsageFilters 按维度限定参与统计的请求，同一维度内多个取值为或关系
+// UsageFilters restricts aggregated requests by dimension; multiple values within a dimension are ORed.
 type UsageFilters map[string][]string
 
-// UsageQuery 选择用量统计的时间范围、分桶、时区、筛选与堆叠维度
+// UsageQuery specifies the time range, bucket size, timezone, filters, and stack dimension for usage stats.
 type UsageQuery struct {
 	From     time.Time
 	To       time.Time
@@ -30,7 +30,7 @@ type UsageQuery struct {
 	Stack    string
 }
 
-// UsageLatency 汇总一组请求的平均值与分位耗时
+// UsageLatency summarizes mean and percentile latencies for a set of requests.
 type UsageLatency struct {
 	AvgMS float64 `json:"avg_ms"`
 	P50MS float64 `json:"p50_ms"`
@@ -38,7 +38,7 @@ type UsageLatency struct {
 	P99MS float64 `json:"p99_ms"`
 }
 
-// UsageStats 汇总一组请求的结果、token 与耗时；成功包含工具调用
+// UsageStats summarizes outcomes, tokens, and latencies for a set of requests; tool_calls count as succeeded.
 type UsageStats struct {
 	Requests        int64        `json:"requests"`
 	Succeeded       int64        `json:"succeeded"`
@@ -55,7 +55,7 @@ type UsageStats struct {
 	LastAt          *time.Time   `json:"last_at,omitempty"`
 }
 
-// UsageBucket 保存一个时间分桶的汇总、等价 Gemini API 美元费用与有单价的请求数
+// UsageBucket holds a single time bucket's stats, equivalent Gemini API USD cost, and count of priced requests.
 type UsageBucket struct {
 	At             time.Time `json:"at"`
 	Cost           float64   `json:"cost"`
@@ -63,20 +63,20 @@ type UsageBucket struct {
 	UsageStats
 }
 
-// UsageGroup 保存一个维度取值的汇总
+// UsageGroup holds stats for one dimension value.
 type UsageGroup struct {
 	Key string `json:"key"`
 	UsageStats
 }
 
-// UsagePair 保存账户与模型组合的汇总
+// UsagePair holds stats for an account-and-model combination.
 type UsagePair struct {
 	Account string `json:"account"`
 	Model   string `json:"model"`
 	UsageStats
 }
 
-// UsageSeries 是堆叠趋势中一个维度取值逐桶的请求数与 token，Other 合并排名之外的取值
+// UsageSeries holds per-bucket request and token counts for one dimension value in a stacked chart; Other aggregates remaining values outside top ranks.
 type UsageSeries struct {
 	Key      string  `json:"key"`
 	Other    bool    `json:"other,omitempty"`
@@ -84,14 +84,14 @@ type UsageSeries struct {
 	Tokens   []int64 `json:"tokens"`
 }
 
-// UsageRecent 汇总最近几分钟的请求与 token，用于计算当前吞吐
+// UsageRecent summarizes requests and tokens over the last few minutes for current throughput.
 type UsageRecent struct {
 	Minutes  int   `json:"minutes"`
 	Requests int64 `json:"requests"`
 	Tokens   int64 `json:"tokens"`
 }
 
-// UsageReport 返回用量看板的汇总、上一周期、当前吞吐、等价费用、逐桶趋势、堆叠序列、分项与筛选候选
+// UsageReport returns summary totals, previous period, current throughput, equivalent cost, bucketed trends, stacked series, breakdowns, and filter options for the usage dashboard.
 type UsageReport struct {
 	From                   time.Time               `json:"from"`
 	To                     time.Time               `json:"to"`
@@ -113,7 +113,7 @@ type UsageReport struct {
 	Options                map[string][]string     `json:"options"`
 }
 
-// UsageRecordQuery 选择请求记录的时间范围、筛选、状态码、关键字与分页位置
+// UsageRecordQuery specifies time range, filters, status code, keyword search, and pagination cursor for request records.
 type UsageRecordQuery struct {
 	From    time.Time
 	To      time.Time
@@ -124,32 +124,32 @@ type UsageRecordQuery struct {
 	Limit   int
 }
 
-// UsageCursor 是请求记录分页位置，下一页从该记录之后的更早记录开始
+// UsageCursor identifies the pagination position for request records; the next page starts with older records after this one.
 type UsageCursor struct {
 	Time time.Time
 	ID   string
 }
 
-// encodeUsageCursor 将分页位置编码为 URL 安全的字符串
+// encodeUsageCursor encodes a pagination cursor into a URL-safe string.
 func encodeUsageCursor(cursor UsageCursor) string {
 	return base64.RawURLEncoding.EncodeToString([]byte(strconv.FormatInt(cursor.Time.UnixMilli(), 10) + "|" + cursor.ID))
 }
 
-// decodeUsageCursor 解析 encodeUsageCursor 生成的分页位置
+// decodeUsageCursor decodes a pagination cursor produced by encodeUsageCursor.
 func decodeUsageCursor(value string) (*UsageCursor, error) {
 	raw, err := base64.RawURLEncoding.DecodeString(value)
 	if err != nil {
-		return nil, fmt.Errorf("cursor 无效")
+		return nil, fmt.Errorf("invalid cursor")
 	}
 	at, id, found := strings.Cut(string(raw), "|")
 	milliseconds, err := strconv.ParseInt(at, 10, 64)
 	if !found || err != nil || id == "" {
-		return nil, fmt.Errorf("cursor 无效")
+		return nil, fmt.Errorf("invalid cursor")
 	}
 	return &UsageCursor{Time: time.UnixMilli(milliseconds).UTC(), ID: id}, nil
 }
 
-// UsageRecord 是一条已结束请求的账本记录，Model 是请求的公开模型，ProviderModel 是实际处理的模型
+// UsageRecord is a ledger entry for a completed request; Model is the requested public model and ProviderModel is the model that actually served it.
 type UsageRecord struct {
 	ID              string            `json:"id"`
 	ResponseID      string            `json:"response_id"`
@@ -175,13 +175,13 @@ type UsageRecord struct {
 	HasBody         bool              `json:"has_body"`
 }
 
-// UsageRecordPage 是按完成时间倒序的一页请求记录，NextCursor 为空表示没有更早的记录
+// UsageRecordPage is a page of request records in reverse completion order; NextCursor is empty when no older records exist.
 type UsageRecordPage struct {
 	Items      []UsageRecord `json:"items"`
 	NextCursor string        `json:"next_cursor,omitempty"`
 }
 
-// RequestBody 保存一次请求截断后的请求与响应正文及原始字节数
+// RequestBody holds the truncated request/response bodies and original byte sizes for a request.
 type RequestBody struct {
 	ID           string    `json:"id"`
 	Time         time.Time `json:"time"`

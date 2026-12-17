@@ -19,10 +19,10 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// interactionIDPrefix 是 Interactions 资源 ID 的前缀
+// interactionIDPrefix is the ID prefix for Interactions resources
 const interactionIDPrefix = "int_"
 
-// interactionRequest 是 Interactions 创建请求
+// interactionRequest represents an Interactions creation request
 type interactionRequest struct {
 	Model              string                      `json:"model"`
 	Agent              string                      `json:"agent"`
@@ -45,7 +45,7 @@ type interactionRequest struct {
 	Environment        json.RawMessage             `json:"environment"`
 }
 
-// interactionTool 是 Interactions 工具声明
+// interactionTool represents an Interactions tool declaration
 type interactionTool struct {
 	Type        string          `json:"type"`
 	Name        string          `json:"name"`
@@ -53,7 +53,7 @@ type interactionTool struct {
 	Parameters  json.RawMessage `json:"parameters"`
 }
 
-// interactionGenerationConfig 是 Interactions generation_config
+// interactionGenerationConfig represents Interactions generation_config
 type interactionGenerationConfig struct {
 	Temperature         json.RawMessage `json:"temperature"`
 	TopP                json.RawMessage `json:"top_p"`
@@ -73,7 +73,7 @@ type interactionGenerationConfig struct {
 	} `json:"image_config"`
 }
 
-// interactionContent 是输入步骤或内容块，字段按 type 取用
+// interactionContent represents an input step or content block whose fields depend on type
 type interactionContent struct {
 	Type       string               `json:"type"`
 	Text       *string              `json:"text"`
@@ -91,17 +91,17 @@ type interactionContent struct {
 	Processing json.RawMessage      `json:"processing"`
 }
 
-// interactionContentTypes 是可直接作为 input 的内容块类型
+// interactionContentTypes lists content block types that can be passed directly as input
 var interactionContentTypes = []string{"text", "image", "audio", "video", "document"}
 
-// interactionServerSteps 是服务端工具的调用与结果步骤，其结果已体现在模型输出中，转为提示词时跳过
+// interactionServerSteps lists server-side tool call/result steps whose results are already reflected in model output and skipped when building prompts
 var interactionServerSteps = []string{
 	"google_search_call", "google_search_result", "url_context_call", "url_context_result", "google_maps_call", "google_maps_result",
 	"file_search_call", "file_search_result", "mcp_server_tool_call", "mcp_server_tool_result", "retrieval_call", "retrieval_result",
 	"processing_call", "processing_result",
 }
 
-// InteractionsHandler 处理 Interactions 创建请求：previous_interaction_id 续接已保存的交互，cached_content 展开显式缓存，store 不为 false 时保存交互，background 为 true 时立即返回 in_progress 的交互、生成在后台继续
+// InteractionsHandler handles Interactions creation: continues stored interactions via previous_interaction_id, expands cached_content, stores interactions unless store=false, and returns in_progress immediately while continuing in background when background=true
 func InteractionsHandler(pool *balancer.AccountPool, store *requestdb.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var request interactionRequest
@@ -211,7 +211,7 @@ func InteractionsHandler(pool *balancer.AccountPool, store *requestdb.Store) gin
 	}
 }
 
-// interactionModel 返回请求的模型 ID：agent 为 Deep Research 代理时对应 gemini-deep-research，其余 agent 按模型 ID 查找
+// interactionModel resolves the requested model ID: maps Deep Research agents to gemini-deep-research and treats other agents as model IDs
 func interactionModel(request interactionRequest) string {
 	model := strings.TrimPrefix(strings.TrimSpace(request.Model), "models/")
 	if model != "" {
@@ -224,7 +224,7 @@ func interactionModel(request interactionRequest) string {
 	return agent
 }
 
-// interactionRun 是一次交互生成共用的参数
+// interactionRun holds shared parameters for an interaction generation run
 type interactionRun struct {
 	id              string
 	created         string
@@ -242,7 +242,7 @@ type interactionRun struct {
 	turns           []historyTurn
 }
 
-// execute 运行生成并返回带步骤、状态与用量的交互对象与生成结果的 Gemini 响应，onEvent 与 projection 非空时实时投影输出
+// execute runs generation and returns the interaction object (with steps, status, and usage) and Gemini response, streaming live projections when onEvent and projection are non-nil
 func (run interactionRun) execute(c *gin.Context, ctx context.Context, pool *balancer.AccountPool, onEvent func(gemini.Event) error, projection *streamProjection) (gin.H, gin.H, error) {
 	result, accountID, err := runGeneration(
 		ctx, pool, run.sessionKey, run.policy, run.model, run.id, generationMedia{aspectRatio: run.bridge.AspectRatio}, run.thinkingLevel, run.bridge,
@@ -269,7 +269,7 @@ func (run interactionRun) execute(c *gin.Context, ctx context.Context, pool *bal
 	return object, response, nil
 }
 
-// object 返回交互资源的标识、模型、状态与用量
+// object builds the interaction resource metadata, model, status, and usage
 func (run interactionRun) object(status string, usage *gemini.Usage) gin.H {
 	object := gin.H{"id": run.id, "object": "interaction", "created": run.created, "updated": time.Now().UTC().Format(time.RFC3339), "status": status}
 	if strings.TrimSpace(run.request.Model) == "" && run.request.Agent != "" {
@@ -294,7 +294,7 @@ func (run interactionRun) object(status string, usage *gemini.Usage) gin.H {
 	return object
 }
 
-// interactionStatus 按 Gemini 响应给出交互状态：有函数调用为 requires_action，达到输出上限为 incomplete
+// interactionStatus derives the interaction status from a Gemini response: requires_action for function calls, incomplete on MAX_TOKENS, otherwise completed
 func interactionStatus(response gin.H) string {
 	for _, part := range geminiResponseParts(response) {
 		if part["functionCall"] != nil {
@@ -308,7 +308,7 @@ func interactionStatus(response gin.H) string {
 	return "completed"
 }
 
-// geminiResponseParts 返回 Gemini 响应首个候选的内容段
+// geminiResponseParts returns the parts of the first candidate in a Gemini response
 func geminiResponseParts(response gin.H) []gin.H {
 	candidates, _ := response["candidates"].([]gin.H)
 	if len(candidates) == 0 {
@@ -319,7 +319,7 @@ func geminiResponseParts(response gin.H) []gin.H {
 	return parts
 }
 
-// interactionInputSteps 把 input 整理为步骤数组：字符串与内容块归入 user_input 步骤，相邻内容块合并为一个步骤
+// interactionInputSteps normalizes input into a step array: strings and content blocks become user_input steps, with adjacent content blocks merged into one step
 func interactionInputSteps(raw json.RawMessage) ([]json.RawMessage, error) {
 	value := strings.TrimSpace(string(raw))
 	if value == "" || value == "null" {
@@ -363,7 +363,7 @@ func interactionInputSteps(raw json.RawMessage) ([]json.RawMessage, error) {
 	return steps, nil
 }
 
-// interactionChain 返回 previous_interaction_id 链上各交互依次的输入步骤与输出步骤
+// interactionChain returns input and output steps in chronological order along the previous_interaction_id chain
 func interactionChain(ctx context.Context, store *requestdb.Store, id string) ([]json.RawMessage, error) {
 	var records [][]json.RawMessage
 	for id != "" {
@@ -387,7 +387,7 @@ func interactionChain(ctx context.Context, store *requestdb.Store, id string) ([
 	return steps, nil
 }
 
-// interactionContents 把步骤转为 Gemini contents，相邻同角色的内容合并，返回 Gemini Web 不使用的字段
+// interactionContents converts steps into Gemini contents, merging adjacent same-role parts and returning fields unused by Gemini Web
 func interactionContents(steps []json.RawMessage) ([]GeminiContent, []string, error) {
 	var contents []GeminiContent
 	var unsupported []string
@@ -468,7 +468,7 @@ func interactionContents(steps []json.RawMessage) ([]GeminiContent, []string, er
 	return contents, unsupported, nil
 }
 
-// part 把内容块转为 Gemini 内容段：文本为 text，带 data 的媒体为 inlineData，带 uri 的媒体为 fileData，并返回 Gemini Web 不使用的字段
+// part converts a content block into a Gemini part (text, inlineData for data, fileData for uri) and returns fields unused by Gemini Web
 func (content interactionContent) part() (GeminiPart, []string, error) {
 	var unsupported []string
 	if len(content.Resolution) > 0 {
@@ -508,7 +508,7 @@ func (content interactionContent) part() (GeminiPart, []string, error) {
 	return GeminiPart{}, nil, fmt.Errorf("unsupported content type %q", content.Type)
 }
 
-// interactionFunctionResult 把 function_result 的 result 转为 Gemini functionResponse：字符串为 output，对象原样使用，内容块数组的文本合并为 output、图片随结果发送，is_error 时写为 error
+// interactionFunctionResult converts a function_result's result into a Gemini functionResponse: string -> output, object verbatim, content array -> concatenated output text + attached parts, and error key when is_error is true
 func interactionFunctionResult(raw json.RawMessage, failed bool) (json.RawMessage, []GeminiPart, error) {
 	key := "output"
 	if failed {
@@ -544,7 +544,7 @@ func interactionFunctionResult(raw json.RawMessage, failed bool) (json.RawMessag
 	return raw, nil, nil
 }
 
-// geminiRequest 把交互请求转为 Gemini 生成请求，返回 Gemini Web 不使用的字段
+// geminiRequest converts an interaction request into a Gemini generateContent request and returns fields unused by Gemini Web
 func (request interactionRequest) geminiRequest(contents []GeminiContent) (GeminiGenerateContentRequest, []string, error) {
 	generate := GeminiGenerateContentRequest{Contents: contents}
 	if strings.TrimSpace(request.SystemInstruction) != "" {
@@ -692,7 +692,7 @@ func (request interactionRequest) geminiRequest(contents []GeminiContent) (Gemin
 	return generate, unsupported, nil
 }
 
-// interactionSteps 把 Gemini 响应的内容段转为交互步骤：思考为带签名的 thought，相邻的正文与媒体合并为 model_output，代码、代码结果与函数调用各为一个步骤，搜索来源写入正文的 annotations；id 为交互 ID，用于代码步骤的 ID
+// interactionSteps converts Gemini response parts into interaction steps: signed thoughts, merged model_output for adjacent text/media with grounding annotations, and individual steps for code/results/function calls; id is used for code step IDs
 func interactionSteps(parts []gin.H, citations []gemini.Citation, id string) []gin.H {
 	steps := make([]gin.H, 0, len(parts))
 	offset := 0
@@ -742,7 +742,7 @@ func interactionSteps(parts []gin.H, citations []gemini.Citation, id string) []g
 	return steps
 }
 
-// interactionContentBlock 把正文与内联媒体内容段转为内容块，其他内容段返回 nil
+// interactionContentBlock converts text and inline media parts into content blocks, returning nil for other parts
 func interactionContentBlock(part gin.H) gin.H {
 	if text, ok := part["text"].(string); ok {
 		return gin.H{"type": "text", "text": text}
@@ -754,14 +754,14 @@ func interactionContentBlock(part gin.H) gin.H {
 	return nil
 }
 
-// codeStepIDs 为代码与代码结果步骤编号，代码结果的 call_id 为其前最近一次代码的 ID
+// codeStepIDs assigns IDs to code execution call/result steps, linking each result's call_id to the most recent code step ID
 type codeStepIDs struct {
 	prefix string
 	count  int
 	last   string
 }
 
-// step 把代码、代码结果与函数调用内容段转为独立步骤，其他内容段返回 nil
+// step converts code, code result, and function call parts into standalone steps, returning nil for other parts
 func (ids *codeStepIDs) step(part gin.H) gin.H {
 	switch {
 	case part["functionCall"] != nil:
@@ -784,7 +784,7 @@ func (ids *codeStepIDs) step(part gin.H) gin.H {
 	return nil
 }
 
-// interactionMediaType 返回 MIME 类型对应的内容块类型
+// interactionMediaType returns the content block type corresponding to a MIME type
 func interactionMediaType(mimeType string) string {
 	kind, _, _ := strings.Cut(mimeType, "/")
 	if kind == "image" || kind == "audio" || kind == "video" {
@@ -793,7 +793,7 @@ func interactionMediaType(mimeType string) string {
 	return "document"
 }
 
-// interactionAnnotations 返回落在一段正文内的搜索来源，offset 为该段正文在回答正文中的起始字符位置
+// interactionAnnotations returns search citations falling within a text block, where offset is the rune start position of that block in the reply text
 func interactionAnnotations(text string, offset int, citations []gemini.Citation) []gin.H {
 	length := len([]rune(text))
 	var annotations []gin.H
@@ -807,7 +807,7 @@ func interactionAnnotations(text string, offset int, citations []gemini.Citation
 	return annotations
 }
 
-// saveInteraction 在 store 不为 false 时保存交互对象与输入步骤，后台交互另记 background
+// saveInteraction persists the interaction object and input steps when store is not false, recording background flag for background interactions
 func saveInteraction(ctx context.Context, store *requestdb.Store, run interactionRun, object gin.H) {
 	if store == nil || run.request.Store != nil && !*run.request.Store {
 		return
@@ -823,11 +823,11 @@ func saveInteraction(ctx context.Context, store *requestdb.Store, run interactio
 		ID: run.id, CreatedAt: created, PreviousID: run.request.PreviousID, Background: run.request.Background,
 		Status: status, Response: encoded, Input: input,
 	}); err != nil {
-		logging.Warn(logging.SourceRequest, "保存响应失败", "响应", run.id, "错误", err)
+		logging.Warn(logging.SourceRequest, "Failed to save response", "response", run.id, "error", err)
 	}
 }
 
-// failedInteraction 返回以错误结束的交互对象
+// failedInteraction returns an interaction object that terminated with an error
 func failedInteraction(c *gin.Context, run interactionRun, err error) gin.H {
 	object := run.object("failed", nil)
 	object["errors"] = []gin.H{{"code": geminiUpstreamStatus(err), "message": publicMessage(c, err.Error())}}

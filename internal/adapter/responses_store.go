@@ -23,19 +23,19 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// responseJob 是进行中的后台响应
+// responseJob represents an in-flight background response
 type responseJob struct {
 	cancel    func()
 	cancelled bool
 }
 
-// responseJobs 保存进行中的后台响应，取消时据此停止生成
+// responseJobs tracks in-flight background responses so cancellation can stop their generation
 var responseJobs = struct {
 	sync.Mutex
 	jobs map[string]*responseJob
 }{jobs: make(map[string]*responseJob)}
 
-// cancelResponseJob 停止进行中的后台响应，返回该响应是否仍在运行
+// cancelResponseJob stops an in-flight background response and reports whether it was still running
 func cancelResponseJob(id string) bool {
 	responseJobs.Lock()
 	job := responseJobs.jobs[id]
@@ -50,14 +50,14 @@ func cancelResponseJob(id string) bool {
 	return true
 }
 
-// startResponseJob 登记进行中的后台任务，cancel 停止它的生成
+// startResponseJob registers an in-flight background job whose generation is stopped by cancel
 func startResponseJob(id string, cancel func()) {
 	responseJobs.Lock()
 	responseJobs.jobs[id] = &responseJob{cancel: cancel}
 	responseJobs.Unlock()
 }
 
-// finishResponseJob 移除后台响应并返回它是否已被取消
+// finishResponseJob removes a background response job and reports whether it had been cancelled
 func finishResponseJob(id string) bool {
 	responseJobs.Lock()
 	defer responseJobs.Unlock()
@@ -66,8 +66,8 @@ func finishResponseJob(id string) bool {
 	return job != nil && job.cancelled
 }
 
-// startBackgroundJob 在独立的请求跟踪中于新协程运行后台任务 id，客户端的请求结束后任务继续，cancelResponseJob 可停止它
-// run 以脱离请求取消的 ctx 与复制的请求上下文 background 执行，返回保存结果的 save 与错误；错误按上游状态记入请求跟踪，任务没有被取消时调用 save，最后把这次请求写入账本
+// startBackgroundJob runs background job id in a new goroutine with an independent request trace so work continues after the client request finishes and can be stopped via cancelResponseJob.
+// run executes with a non-cancellable ctx and cloned background Gin context, returning save and err; errors are recorded in the trace, save runs if uncancelled, and the request is recorded to the ledger.
 func startBackgroundJob(c *gin.Context, store *requestdb.Store, id string, kind string, model string, inputs int, tools int, run func(ctx context.Context, background *gin.Context) (save func(), err error)) {
 	trace, ctx := logging.NewRequest(context.WithoutCancel(c.Request.Context()), c.Request.Method, c.Request.URL.Path, c.ClientIP())
 	trace.Begin(kind, model, false, inputs, tools)
@@ -88,7 +88,7 @@ func startBackgroundJob(c *gin.Context, store *requestdb.Store, id string, kind 
 	}()
 }
 
-// detachStream 让后台流式请求在客户端断开后继续生成：返回脱离请求取消的上下文并把 id 登记为可取消的后台任务，写往客户端的输出在断开后丢弃；处理结束时调用返回的 done
+// detachStream lets a background streaming request continue after client disconnect: returns a detached context, registers id as a cancellable job, discards writes after disconnect, and cleans up via the returned done func
 func detachStream(c *gin.Context, id string) (context.Context, func()) {
 	requestContext := c.Request.Context()
 	ctx, cancel := context.WithCancelCause(context.WithoutCancel(requestContext))
@@ -101,12 +101,12 @@ func detachStream(c *gin.Context, id string) (context.Context, func()) {
 	}
 }
 
-// storesResponse 判断响应是否保存：store 不为 false 或以后台模式创建
+// storesResponse reports whether a response should be persisted (store is not false or created in background mode)
 func (request ResponsesRequest) storesResponse() bool {
 	return request.Store == nil || *request.Store || request.Background
 }
 
-// applyRequestFields 把请求的后台模式、保存选项与 metadata 写入响应对象
+// applyRequestFields writes request background mode, store option, and metadata onto the response object
 func applyRequestFields(response gin.H, request ResponsesRequest) {
 	response["background"] = request.Background
 	response["store"] = request.storesResponse()
@@ -144,7 +144,7 @@ func applyRequestFields(response gin.H, request ResponsesRequest) {
 	}
 }
 
-// responsesInputItems 把请求输入整理为带 ID 的输入项：字符串输入与字符串内容转为内容数组，缺少 ID 的项按位置编号
+// responsesInputItems normalizes request input into items with IDs: converts string input/content into content arrays and assigns positional IDs to items missing one
 func responsesInputItems(raw json.RawMessage, responseID string) json.RawMessage {
 	var text string
 	if json.Unmarshal(raw, &text) == nil {
@@ -194,7 +194,7 @@ func responsesInputItems(raw json.RawMessage, responseID string) json.RawMessage
 	return encoded
 }
 
-// saveResponse 保存响应对象与输入项
+// saveResponse persists the response object and input items
 func saveResponse(ctx context.Context, store *requestdb.Store, request ResponsesRequest, id string, created int64, response gin.H) {
 	if store == nil || !request.storesResponse() {
 		return
@@ -209,11 +209,11 @@ func saveResponse(ctx context.Context, store *requestdb.Store, request Responses
 		ID: id, CreatedAt: time.Unix(created, 0), PreviousID: request.PreviousResponseID, Background: request.Background,
 		Status: status, Response: encoded, Input: responsesInputItems(request.Input, id), Conversation: conversation,
 	}); err != nil {
-		logging.Warn(logging.SourceRequest, "保存响应失败", "响应", id, "错误", err)
+		logging.Warn(logging.SourceRequest, "Failed to save response", "response", id, "error", err)
 	}
 }
 
-// startBackgroundResponse 保存 queued 响应并立即返回，生成在独立的请求跟踪中进行，结果写入账本库
+// startBackgroundResponse saves a queued response and returns immediately while generation runs in an independent trace and writes results to the store
 func startBackgroundResponse(c *gin.Context, pool *balancer.AccountPool, store *requestdb.Store, request ResponsesRequest, run responsesRun) {
 	shell := responseShell(run.id, config.MapModel(request.Model), run.created, "queued")
 	applyRequestFields(shell, request)
@@ -245,10 +245,10 @@ func startBackgroundResponse(c *gin.Context, pool *balancer.AccountPool, store *
 	c.JSON(http.StatusOK, fieldorder.Official("responses", shell))
 }
 
-// interruptedMessage 是服务重启前未完成的后台任务的错误说明
+// interruptedMessage is the error message recorded for background tasks interrupted by a service restart
 const interruptedMessage = "The service restarted before this background task finished."
 
-// failInterruptedResponses 把上次运行未完成的后台响应保存为 failed
+// failInterruptedResponses marks unfinished background responses from the previous run as failed
 func failInterruptedResponses(store *requestdb.Store) {
 	if store == nil {
 		return
@@ -256,7 +256,7 @@ func failInterruptedResponses(store *requestdb.Store) {
 	ctx := context.Background()
 	responses, err := store.UnfinishedResponses(ctx)
 	if err != nil {
-		logging.Warn(logging.SourceService, "读取未完成的后台响应失败", "错误", err)
+		logging.Warn(logging.SourceService, "Failed to load unfinished background responses", "error", err)
 		return
 	}
 	for _, stored := range responses {
@@ -275,12 +275,12 @@ func failInterruptedResponses(store *requestdb.Store) {
 		stored.Status = "failed"
 		stored.Response, _ = json.Marshal(fieldorder.Official(protocol, response))
 		if err := store.SaveResponse(ctx, stored); err != nil {
-			logging.Warn(logging.SourceService, "保存响应失败", "响应", stored.ID, "错误", err)
+			logging.Warn(logging.SourceService, "Failed to save response", "response", stored.ID, "error", err)
 		}
 	}
 }
 
-// saveFailedResponse 保存以错误结束的响应
+// saveFailedResponse persists a response that ended in error
 func saveFailedResponse(ctx context.Context, store *requestdb.Store, request ResponsesRequest, id string, created int64, failure gin.H) {
 	if finishResponseJob(id) {
 		return
@@ -291,13 +291,13 @@ func saveFailedResponse(ctx context.Context, store *requestdb.Store, request Res
 	saveResponse(ctx, store, request, id, created, response)
 }
 
-// detachedWriter 在客户端断开后丢弃写入，后台流式响应据此在断开后继续生成并保存结果
+// detachedWriter discards writes after client disconnect so background streaming responses can finish generating and save results
 type detachedWriter struct {
 	gin.ResponseWriter
 	gone bool
 }
 
-// Write 写入输出，客户端断开后丢弃
+// Write writes output, discarding after client disconnect
 func (w *detachedWriter) Write(data []byte) (int, error) {
 	if !w.gone {
 		if _, err := w.ResponseWriter.Write(data); err != nil {
@@ -307,12 +307,12 @@ func (w *detachedWriter) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
-// WriteString 写入输出，客户端断开后丢弃
+// WriteString writes string output, discarding after client disconnect
 func (w *detachedWriter) WriteString(data string) (int, error) {
 	return w.Write([]byte(data))
 }
 
-// FlushError 刷新输出，客户端断开后不执行
+// FlushError flushes output, becoming a no-op after client disconnect
 func (w *detachedWriter) FlushError() error {
 	if !w.gone && http.NewResponseController(w.ResponseWriter).Flush() != nil {
 		w.gone = true
@@ -320,12 +320,12 @@ func (w *detachedWriter) FlushError() error {
 	return nil
 }
 
-// Flush 刷新输出，客户端断开后不执行
+// Flush flushes output, becoming a no-op after client disconnect
 func (w *detachedWriter) Flush() {
 	_ = w.FlushError()
 }
 
-// responsesRun 是一次 Responses 生成共用的参数
+// responsesRun holds shared parameters for a Responses generation run
 type responsesRun struct {
 	id              string
 	created         int64
@@ -339,7 +339,7 @@ type responsesRun struct {
 	turns           []historyTurn
 }
 
-// storedResponseOrNotFound 读取保存的响应，不存在时写入 404
+// storedResponseOrNotFound loads a stored response or writes 404 if not found
 func storedResponseOrNotFound(c *gin.Context, store *requestdb.Store, id string) (requestdb.StoredResponse, bool) {
 	if store == nil {
 		writeResponseNotFound(c, id)
@@ -357,15 +357,15 @@ func storedResponseOrNotFound(c *gin.Context, store *requestdb.Store, id string)
 	return stored, true
 }
 
-// writeResponseNotFound 返回响应不存在的 404
+// writeResponseNotFound writes a 404 for a missing response
 func writeResponseNotFound(c *gin.Context, id string) {
 	writeOpenAIError(c, http.StatusNotFound, "not_found", fmt.Sprintf("Response with id '%s' not found.", id))
 }
 
-// responsePollInterval 是流式取回进行中的后台响应时重新读取账本库的间隔
+// responsePollInterval is the store polling interval when streaming an in-progress background response
 const responsePollInterval = 500 * time.Millisecond
 
-// ResponseRetrieveHandler 返回保存的响应对象；stream=true 时等后台响应结束，再按创建时的流式事件回放，starting_after 之前的事件不输出
+// ResponseRetrieveHandler returns a stored response object; when stream=true, waits for background completion and replays creation-time SSE events after starting_after
 func ResponseRetrieveHandler(store *requestdb.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		id := c.Param("response")
@@ -419,7 +419,7 @@ func ResponseRetrieveHandler(store *requestdb.Store) gin.HandlerFunc {
 	}
 }
 
-// replayOpening 输出保存的响应的开场事件 response.created 与 response.in_progress，返回接着输出其余事件的写出器与保存的响应对象
+// replayOpening emits opening events response.created and response.in_progress for a stored response and returns the writer and stored response object
 func replayOpening(writer http.ResponseWriter, stored requestdb.StoredResponse, startingAfter int) (*responseSequenceWriter, gin.H, error) {
 	var decoded map[string]any
 	if err := json.Unmarshal(stored.Response, &decoded); err != nil {
@@ -442,7 +442,7 @@ func replayOpening(writer http.ResponseWriter, stored requestdb.StoredResponse, 
 	return w, response, w.emit("response.in_progress", gin.H{"response": running})
 }
 
-// replayResponse 按创建时的流式事件顺序输出保存的响应：created、in_progress、各输出项的事件，最后为 completed 或 failed
+// replayResponse replays a stored response in creation-time SSE order: created, in_progress, output item events, and completed or failed
 func replayResponse(writer http.ResponseWriter, stored requestdb.StoredResponse, startingAfter int) error {
 	w, response, err := replayOpening(writer, stored, startingAfter)
 	if err != nil {
@@ -451,7 +451,7 @@ func replayResponse(writer http.ResponseWriter, stored requestdb.StoredResponse,
 	return w.replayOutput(response)
 }
 
-// replayOutput 接着开场事件输出保存的响应的各输出项事件与 completed 或 failed
+// replayOutput emits output item events and completed or failed after the opening events of a stored response
 func (w *responseSequenceWriter) replayOutput(response gin.H) error {
 	if response["status"] == "failed" {
 		return w.emit("response.failed", gin.H{"response": response})
@@ -459,7 +459,7 @@ func (w *responseSequenceWriter) replayOutput(response gin.H) error {
 	return w.finishOutput(response)
 }
 
-// ginValue 把 JSON 解码出的对象转为 gin.H、对象数组转为 []gin.H，供流式写出器按创建时的类型读取
+// ginValue converts decoded JSON maps into gin.H and object slices into []gin.H for the streaming writer
 func ginValue(value any) any {
 	switch typed := value.(type) {
 	case map[string]any:
@@ -489,7 +489,7 @@ func ginValue(value any) any {
 	return value
 }
 
-// ResponseDeleteHandler 删除保存的响应，进行中的后台响应同时停止
+// ResponseDeleteHandler deletes a stored response and stops any in-flight background generation
 func ResponseDeleteHandler(store *requestdb.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		id := c.Param("response")
@@ -505,7 +505,7 @@ func ResponseDeleteHandler(store *requestdb.Store) gin.HandlerFunc {
 	}
 }
 
-// ResponseCancelHandler 取消后台响应：进行中的响应停止生成并标为 cancelled，已结束的响应原样返回
+// ResponseCancelHandler cancels an in-progress background response and marks it cancelled, or returns finished responses unchanged
 func ResponseCancelHandler(store *requestdb.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		id := c.Param("response")
@@ -538,7 +538,7 @@ func ResponseCancelHandler(store *requestdb.Store) gin.HandlerFunc {
 	}
 }
 
-// responseItems 返回保存的响应的输出项
+// responseItems returns the output items of a stored response
 func responseItems(stored requestdb.StoredResponse) []json.RawMessage {
 	var response struct {
 		Output []json.RawMessage `json:"output"`
@@ -547,7 +547,7 @@ func responseItems(stored requestdb.StoredResponse) []json.RawMessage {
 	return response.Output
 }
 
-// itemID 返回条目的 id
+// itemID returns the id field of an item
 func itemID(raw json.RawMessage) string {
 	var head struct {
 		ID string `json:"id"`
@@ -556,7 +556,7 @@ func itemID(raw json.RawMessage) string {
 	return head.ID
 }
 
-// rebuiltResponsesRequest 返回把已保存的前文与本次输入合并为完整输入的请求，以及 instructions 是否与最近一个前序响应不同；前文为 previous_response_id 的响应链，续接官网会话开关关闭时也可为 conversation 中保存的全部响应，没有保存时请求为 nil
+// rebuiltResponsesRequest returns a request combining stored prior history with the current input, and whether instructions differ from the most recent prior response (using previous_response_id chain, or all stored conversation responses when continuation is off; returns nil if unstored)
 func rebuiltResponsesRequest(ctx context.Context, store *requestdb.Store, request ResponsesRequest, conversationID string) (*ResponsesRequest, bool) {
 	if store == nil {
 		return nil, false
@@ -596,7 +596,7 @@ func rebuiltResponsesRequest(ctx context.Context, store *requestdb.Store, reques
 	return &rebuilt, stored.Instructions != request.Instructions
 }
 
-// responseChainItems 返回生成该响应时的全部输入项：续接链上各前序响应的输入与输出，以及本次输入
+// responseChainItems returns all input items for a response: inputs and outputs of each ancestor along the continuation chain plus the current input
 func responseChainItems(ctx context.Context, store *requestdb.Store, stored requestdb.StoredResponse) []json.RawMessage {
 	var items []json.RawMessage
 	_ = json.Unmarshal(stored.Input, &items)
@@ -617,7 +617,7 @@ func responseChainItems(ctx context.Context, store *requestdb.Store, stored requ
 	return slices.Concat(segments...)
 }
 
-// ResponseInputItemsHandler 按 after、before、limit 与 order 分页返回生成该响应时的输入项，未知的游标返回空页
+// ResponseInputItemsHandler lists input items for a response paginated by after, before, limit, and order (returning an empty page for unknown cursors)
 func ResponseInputItemsHandler(store *requestdb.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		limit := 20
@@ -674,7 +674,7 @@ func ResponseInputItemsHandler(store *requestdb.Store) gin.HandlerFunc {
 	}
 }
 
-// ResponsesInputTokensHandler 以与生成相同的提示词编码计算 Responses 请求的输入 token，续接时计入会话已有上下文，不续接会话时计入已保存的前文
+// ResponsesInputTokensHandler computes input tokens for a Responses request using the generation prompt encoding, counting active session context on continuation or stored prior context otherwise
 func ResponsesInputTokensHandler(pool *balancer.AccountPool, store *requestdb.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var request ResponsesRequest

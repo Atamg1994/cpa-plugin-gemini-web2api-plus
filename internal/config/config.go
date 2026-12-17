@@ -10,13 +10,13 @@ import (
 	"time"
 )
 
-// MinLogTotalMB 是日志目录总量上限的最小值，容纳当前文件与一个轮转文件
+// MinLogTotalMB is the minimum log directory size cap, enough to hold the active file plus one rotated file.
 const MinLogTotalMB = 20
 
-// PredefinedGemsSelector 在 HIDDEN_MODELS 中表示官网 CNgdBe 类型 3 的全部 Google 预置 Gem
+// PredefinedGemsSelector represents all Google predefined Gems (type 3 in official CNgdBe) in HIDDEN_MODELS.
 const PredefinedGemsSelector = "predefined-gems"
 
-// Defaults 是默认配置项参考值
+// Defaults holds reference default configuration values.
 var Defaults = map[string]string{
 	"ACCOUNT_COOLDOWN": "2m", "SESSION_TTL": "30m", "INIT_TIMEOUT": "20s", "MODEL_MAPPING": "", "HIDDEN_MODELS": "gemini-canvas,gemini-guided-learning," + PredefinedGemsSelector,
 	"GEMINI_SAVE_HISTORY": "false", "GEMINI_CONTINUE_SESSION": "false",
@@ -27,22 +27,22 @@ var Defaults = map[string]string{
 	"ACCOUNT_ORDER": "", "MODEL_ACCOUNTS": "",
 }
 
-// Config 保存插件运行期所需的全部配置
+// Config holds all configuration required by the plugin at runtime.
 type Config struct {
 	AuthStatePaths  []string
 	ProxyURL        string
 	AccountCooldown time.Duration
 	SessionTTL      time.Duration
 	InitTimeout     time.Duration
-	ModelMapping map[string]string
-	// HiddenModels 是在公开 API 中关闭的模型 ID 或 predefined-gems 列表
+	ModelMapping    map[string]string
+	// HiddenModels lists model IDs or predefined-gems disabled in the public API.
 	HiddenModels []string
 	SaveHistory  bool
-	// ContinueSession 为真时后续请求续接已登记的网页会话，为假时每个请求新建网页会话
+	// ContinueSession continues an existing registered web session when true, or starts a new web session per request when false.
 	ContinueSession bool
-	// NonstreamKeepalive 为真时非流式请求等待结果期间每 10 秒写出一个换行
+	// NonstreamKeepalive writes a newline every 10 seconds while waiting for a non-streaming response when true.
 	NonstreamKeepalive bool
-	// FakeStream 为真时流式请求收齐完整结果后再按流式输出
+	// FakeStream collects the full response before streaming it out when true.
 	FakeStream            bool
 	LogLevel              string
 	LogFormat             string
@@ -56,6 +56,7 @@ type Config struct {
 	FirstEventHedge       string
 	FirstEventHedgeModels []string
 }
+
 var (
 	modelMapping = map[string]string{}
 	mappingMu    sync.RWMutex
@@ -70,7 +71,7 @@ func init() {
 	SetHiddenModels(NormalizeHiddenModels(Defaults["HIDDEN_MODELS"]))
 }
 
-// NormalizeHiddenModels 解析逗号分隔的隐藏模型名单，规范为小写、去前缀与去重排序后的切片
+// NormalizeHiddenModels parses a comma-separated hidden model list into a lowercase, prefix-stripped, deduplicated, and sorted slice.
 func NormalizeHiddenModels(value string) []string {
 	items := SplitList(value)
 	result := make([]string, 0, len(items))
@@ -84,12 +85,12 @@ func NormalizeHiddenModels(value string) []string {
 	return slices.Compact(result)
 }
 
-// FormatHiddenModels 返回隐藏模型名单写入配置的规范逗号分隔字符串
+// FormatHiddenModels returns a canonical comma-separated string of hidden models for configuration storage.
 func FormatHiddenModels(models []string) string {
 	return strings.Join(NormalizeHiddenModels(strings.Join(models, ",")), ",")
 }
 
-// SetHiddenModels 替换当前生效的隐藏模型名单
+// SetHiddenModels replaces the active hidden model list.
 func SetHiddenModels(models []string) {
 	normalized := NormalizeHiddenModels(strings.Join(models, ","))
 	set := make(map[string]bool, len(normalized))
@@ -108,14 +109,14 @@ func SetHiddenModels(models []string) {
 	hiddenMu.Unlock()
 }
 
-// HiddenModels 返回当前生效的隐藏模型名单副本
+// HiddenModels returns a copy of the active hidden model list.
 func HiddenModels() []string {
 	hiddenMu.RLock()
 	defer hiddenMu.RUnlock()
 	return slices.Clone(hiddenModelList)
 }
 
-// IsModelHidden 判断指定模型 ID 或 Google 预置 Gem 是否在设置中关闭
+// IsModelHidden reports whether a model ID or Google predefined Gem is disabled in settings.
 func IsModelHidden(id string, predefinedGem bool) bool {
 	key := normalizeHiddenEntry(id)
 	hiddenMu.RLock()
@@ -126,7 +127,7 @@ func IsModelHidden(id string, predefinedGem bool) bool {
 	return key != "" && hiddenModelSet[key]
 }
 
-// normalizeHiddenEntry 去掉首尾空白、models/ 或 google/ 前缀与 [1m] 后缀并转为小写
+// normalizeHiddenEntry trims whitespace, strips models/ or google/ prefixes and [1m] suffix, and lowercases.
 func normalizeHiddenEntry(value string) string {
 	value = strings.ToLower(strings.TrimSpace(value))
 	value = strings.TrimSuffix(value, "[1m]")
@@ -134,7 +135,7 @@ func normalizeHiddenEntry(value string) string {
 	return strings.TrimPrefix(value, "google/")
 }
 
-// SetModelMapping 替换当前模型别名映射
+// SetModelMapping replaces the active model alias mapping.
 func SetModelMapping(mapping map[string]string) {
 	mappingMu.Lock()
 	defer mappingMu.Unlock()
@@ -142,14 +143,14 @@ func SetModelMapping(mapping map[string]string) {
 	modelMapping = maps.Clone(mapping)
 }
 
-// ModelAliases 返回当前模型别名映射的副本
+// ModelAliases returns a copy of the active model alias mapping.
 func ModelAliases() map[string]string {
 	mappingMu.RLock()
 	defer mappingMu.RUnlock()
 	return maps.Clone(modelMapping)
 }
 
-// MapModel 去掉首尾空白、models/ 与 google/ 前缀和 Claude Code 1M 上下文模式的 [1m] 后缀后返回别名对应的真实模型标识
+// MapModel trims whitespace, strips models/ and google/ prefixes and the Claude Code 1M context [1m] suffix, and resolves any alias to its target model ID.
 func MapModel(model string) string {
 	model = strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(model), "models/"), "google/"), "[1m]")
 	mappingMu.RLock()
@@ -161,7 +162,7 @@ func MapModel(model string) string {
 	return model
 }
 
-// SplitList 按逗号拆分列表配置，去掉各项首尾空白与空项
+// SplitList splits a comma-separated list setting, trimming whitespace and omitting empty items.
 func SplitList(value string) []string {
 	parts := strings.Split(value, ",")
 	result := make([]string, 0, len(parts))
@@ -174,29 +175,29 @@ func SplitList(value string) []string {
 	return result
 }
 
-// ValidateFirstEventHedge 检查首事件备用请求方式是 off、auto 或正整数秒
+// ValidateFirstEventHedge checks that the first-event hedge setting is "off", "auto", or a positive integer number of seconds.
 func ValidateFirstEventHedge(value string) error {
 	if value == "off" || value == "auto" {
 		return nil
 	}
 	if seconds, err := strconv.Atoi(value); err != nil || seconds < 1 {
-		return fmt.Errorf("取 off、auto 或正整数秒")
+		return fmt.Errorf("must be off, auto, or a positive integer number of seconds")
 	}
 	return nil
 }
 
-// ParseModelAccounts 解析逗号分隔的“模型 ID:账号|账号”绑定，无效项与重复的模型跳过并返回错误，其余绑定照常返回
+// ParseModelAccounts parses comma-separated "model_id:account|account" bindings, skipping invalid or duplicate model entries and returning an error while still returning valid bindings.
 func ParseModelAccounts(value string) (map[string][]string, error) {
 	accounts := make(map[string][]string)
 	var problem error
 	for _, item := range SplitList(value) {
 		model, ids, ok := accountBinding(item)
 		if !ok {
-			problem = fmt.Errorf("每一项写成 模型 ID:账号|账号")
+			problem = fmt.Errorf("each entry must be formatted as model_id:account|account")
 			continue
 		}
 		if _, exists := accounts[model]; exists {
-			problem = fmt.Errorf("同一模型重复")
+			problem = fmt.Errorf("duplicate model entry")
 			continue
 		}
 		accounts[model] = ids
@@ -204,7 +205,7 @@ func ParseModelAccounts(value string) (map[string][]string, error) {
 	return accounts, problem
 }
 
-// accountBinding 以最后一个冒号拆分“名称:账号|账号”，名称或账号为空时 ok 为假
+// accountBinding splits "name:account|account" at the last colon; ok is false if name or accounts are empty.
 func accountBinding(item string) (name string, ids []string, ok bool) {
 	index := strings.LastIndexByte(item, ':')
 	if index < 0 {
@@ -219,19 +220,19 @@ func accountBinding(item string) (name string, ids []string, ok bool) {
 	return name, ids, name != "" && len(ids) > 0
 }
 
-// ParseModelMapping 解析逗号分隔的“别名:模型 ID”映射
+// ParseModelMapping parses comma-separated "alias:model_id" mappings.
 func ParseModelMapping(value string) (map[string]string, error) {
 	mapping := make(map[string]string)
 	for _, pair := range SplitList(value) {
 		parts := strings.SplitN(pair, ":", 2)
 		if len(parts) != 2 {
-			return nil, fmt.Errorf("MODEL_MAPPING 项 %q 缺少冒号", pair)
+			return nil, fmt.Errorf("MODEL_MAPPING entry %q is missing a colon", pair)
 		}
 
 		source := strings.TrimSpace(parts[0])
 		target := strings.TrimSpace(parts[1])
 		if source == "" || target == "" {
-			return nil, fmt.Errorf("MODEL_MAPPING 项 %q 的模型名不能为空", pair)
+			return nil, fmt.Errorf("MODEL_MAPPING entry %q cannot have empty model names", pair)
 		}
 		mapping[source] = target
 	}

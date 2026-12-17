@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-// localTimezone 返回本机的 IANA 时区名，依次取 TZ、/etc/localtime 的链接目标与 /etc/timezone
+// localTimezone returns the host's IANA timezone name, checking TZ, /etc/localtime symlink target, and /etc/timezone in order.
 func localTimezone() string {
 	if zone := ianaTimezone(os.Getenv("TZ")); zone != "" {
 		return zone
@@ -29,7 +29,7 @@ func localTimezone() string {
 	return fallbackTimezone
 }
 
-// ianaTimezone 返回 value 中可加载的 IANA 时区名，不是时区名时返回空
+// ianaTimezone returns a loadable IANA timezone name from value, or empty if invalid.
 func ianaTimezone(value string) string {
 	value = strings.TrimSpace(strings.TrimPrefix(value, ":"))
 	if value == "" {

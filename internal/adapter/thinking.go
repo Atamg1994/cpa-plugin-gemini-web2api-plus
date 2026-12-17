@@ -11,30 +11,30 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
 )
 
-// reasoningOptions 表示 OpenAI reasoning 配置
+// reasoningOptions holds OpenAI reasoning configuration
 type reasoningOptions struct {
 	Effort  string `json:"effort"`
 	Summary string `json:"summary"`
 }
 
-// geminiThinkingConfig 表示 Gemini 原生思考配置
+// geminiThinkingConfig holds native Gemini thinking configuration
 type geminiThinkingConfig struct {
 	ThinkingBudget  *protoInt `json:"thinkingBudget,omitempty"`
 	ThinkingLevel   string    `json:"thinkingLevel,omitempty"`
 	IncludeThoughts bool      `json:"includeThoughts,omitempty"`
 }
 
-// protoInt 是 proto3 JSON 的整数字段，接受数字与字符串两种写法
+// protoInt is a proto3 JSON integer field accepting both numbers and decimal strings
 type protoInt int
 
-// UnmarshalJSON 解码数字或十进制字符串
+// UnmarshalJSON decodes a JSON number or decimal string
 func (value *protoInt) UnmarshalJSON(raw []byte) error {
 	parsed, err := strconv.Atoi(strings.Trim(string(raw), `"`))
 	*value = protoInt(parsed)
 	return err
 }
 
-// reasoningEffortLevel 将外部思考强度映射到网页模型菜单的三档思考强度
+// reasoningEffortLevel maps external reasoning effort to the three web model thinking levels
 func reasoningEffortLevel(effort string) (gemini.ThinkingLevel, error) {
 	switch strings.ToLower(strings.TrimSpace(effort)) {
 	case "", "none", "minimal", "low", "auto", "thinking_level_unspecified":
@@ -44,11 +44,11 @@ func reasoningEffortLevel(effort string) (gemini.ThinkingLevel, error) {
 	case "high", "xhigh", "max":
 		return gemini.ThinkingHigh, nil
 	default:
-		return gemini.ThinkingLow, fmt.Errorf("不支持的思考强度 %q", effort)
+		return gemini.ThinkingLow, fmt.Errorf("unsupported reasoning effort %q", effort)
 	}
 }
 
-// reasoningRawOptions 读取 OpenAI reasoning 配置
+// reasoningRawOptions parses OpenAI reasoning configuration
 func reasoningRawOptions(raw json.RawMessage) (reasoningOptions, error) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return reasoningOptions{}, nil
@@ -59,12 +59,12 @@ func reasoningRawOptions(raw json.RawMessage) (reasoningOptions, error) {
 	}
 	var effort string
 	if err := json.Unmarshal(raw, &effort); err != nil {
-		return reasoningOptions{}, fmt.Errorf("思考配置格式无效")
+		return reasoningOptions{}, fmt.Errorf("invalid reasoning configuration format")
 	}
 	return reasoningOptions{Effort: effort}, nil
 }
 
-// openAIChatThinkingSettings 读取 Chat Completions 思考强度和摘要策略
+// openAIChatThinkingSettings extracts thinking level and thought-summary settings for Chat Completions
 func openAIChatThinkingSettings(request ChatRequest) (gemini.ThinkingLevel, bool, error) {
 	options, err := reasoningRawOptions(request.Reasoning)
 	if err != nil {
@@ -89,11 +89,11 @@ func openAIChatThinkingSettings(request ChatRequest) (gemini.ThinkingLevel, bool
 		includeThoughts = false
 	case "auto", "concise", "detailed":
 	default:
-		return gemini.ThinkingLow, false, fmt.Errorf("不支持的 reasoning.summary %q", options.Summary)
+		return gemini.ThinkingLow, false, fmt.Errorf("unsupported reasoning.summary %q", options.Summary)
 	}
 	if thinking := request.ExtraBody.Google.ThinkingConfig; thinking != nil {
 		if thinking.ThinkingLevel != "" && thinking.ThinkingBudget != nil {
-			return gemini.ThinkingLow, false, fmt.Errorf("thinking_level 与 thinking_budget 不能同时使用")
+			return gemini.ThinkingLow, false, fmt.Errorf("thinking_level and thinking_budget cannot be used together")
 		}
 		if thinking.ThinkingLevel != "" {
 			if mode, err = reasoningEffortLevel(thinking.ThinkingLevel); err != nil {
@@ -114,7 +114,7 @@ func openAIChatThinkingSettings(request ChatRequest) (gemini.ThinkingLevel, bool
 	return mode, includeThoughts, nil
 }
 
-// thinkingBudgetLevel 把思考预算映射到网页思考强度：不超过 1024 为 Low，不超过 8192 为 Medium，更高为 High，0 与 -1 为 Low
+// thinkingBudgetLevel maps a thinking budget to a web thinking level: <= 1024 -> Low, <= 8192 -> Medium, higher -> High; 0 and -1 -> Low
 func thinkingBudgetLevel(budget int) gemini.ThinkingLevel {
 	switch {
 	case budget <= 1024:
@@ -126,7 +126,7 @@ func thinkingBudgetLevel(budget int) gemini.ThinkingLevel {
 	}
 }
 
-// responsesThinkingSettings 读取 Responses API 思考强度和摘要策略
+// responsesThinkingSettings extracts thinking level and thought-summary settings for Responses API
 func responsesThinkingSettings(request ResponsesRequest) (gemini.ThinkingLevel, bool, error) {
 	options, err := reasoningRawOptions(request.Reasoning)
 	if err != nil {
@@ -146,11 +146,11 @@ func responsesThinkingSettings(request ResponsesRequest) (gemini.ThinkingLevel, 
 		}
 		return mode, true, nil
 	default:
-		return gemini.ThinkingLow, false, fmt.Errorf("不支持的 reasoning.summary %q", options.Summary)
+		return gemini.ThinkingLow, false, fmt.Errorf("unsupported reasoning.summary %q", options.Summary)
 	}
 }
 
-// configuredEffort 返回输入项中最后一个 configuration_update 设置的思考强度
+// configuredEffort returns the reasoning effort from the last configuration_update item in input
 func configuredEffort(input json.RawMessage) string {
 	var items []struct {
 		Type      string `json:"type"`
@@ -168,7 +168,7 @@ func configuredEffort(input json.RawMessage) string {
 	return effort
 }
 
-// claudeThinkingSettings 读取 Claude Messages 思考强度和摘要策略
+// claudeThinkingSettings extracts thinking level and thought-summary settings for Claude Messages
 func claudeThinkingSettings(request claude.ClaudeRequest) (gemini.ThinkingLevel, bool, error) {
 	if request.Thinking == nil {
 		if request.OutputConfig == nil {
@@ -191,11 +191,11 @@ func claudeThinkingSettings(request claude.ClaudeRequest) (gemini.ThinkingLevel,
 		mode, err := reasoningEffortLevel(request.OutputConfig.Effort)
 		return mode, includeThoughts && err == nil, err
 	default:
-		return gemini.ThinkingLow, false, fmt.Errorf("不支持的 thinking.type %q", request.Thinking.Type)
+		return gemini.ThinkingLow, false, fmt.Errorf("unsupported thinking.type %q", request.Thinking.Type)
 	}
 }
 
-// geminiRequestThinkingSettings 读取 Gemini generationConfig 思考强度和摘要策略
+// geminiRequestThinkingSettings extracts thinking level and thought-summary settings from Gemini generationConfig
 func geminiRequestThinkingSettings(request GeminiGenerateContentRequest) (gemini.ThinkingLevel, bool, error) {
 	if len(request.GenerationConfig) == 0 || string(request.GenerationConfig) == "null" {
 		return gemini.ThinkingLow, false, nil
@@ -210,7 +210,7 @@ func geminiRequestThinkingSettings(request GeminiGenerateContentRequest) (gemini
 		return gemini.ThinkingLow, false, nil
 	}
 	if config.ThinkingConfig.ThinkingLevel != "" && config.ThinkingConfig.ThinkingBudget != nil {
-		return gemini.ThinkingLow, false, fmt.Errorf("thinkingLevel 与 thinkingBudget 不能同时使用")
+		return gemini.ThinkingLow, false, fmt.Errorf("thinkingLevel and thinkingBudget cannot be used together")
 	}
 	if config.ThinkingConfig.ThinkingLevel != "" {
 		mode, err := reasoningEffortLevel(config.ThinkingConfig.ThinkingLevel)
@@ -222,7 +222,7 @@ func geminiRequestThinkingSettings(request GeminiGenerateContentRequest) (gemini
 	return unspecifiedThinkingLevel(config.ThinkingConfig.IncludeThoughts), config.ThinkingConfig.IncludeThoughts, nil
 }
 
-// unspecifiedThinkingLevel 返回请求未指定思考强度时的网页强度，要求输出思考摘要时为 High，否则为官网默认的 Low
+// unspecifiedThinkingLevel returns the web thinking level when unspecified in the request: High if thought summaries are requested, otherwise the upstream default Low
 func unspecifiedThinkingLevel(includeThoughts bool) gemini.ThinkingLevel {
 	if includeThoughts {
 		return gemini.ThinkingHigh
@@ -230,13 +230,13 @@ func unspecifiedThinkingLevel(includeThoughts bool) gemini.ThinkingLevel {
 	return gemini.ThinkingLow
 }
 
-// modelSuffix 是模型名末尾 (值) 或 @think=值 给出的思考设置，level 为 0 表示没有后缀
+// modelSuffix represents thinking overrides from a trailing (value) or @think=value suffix on the model name; level 0 means no suffix
 type modelSuffix struct {
 	level      gemini.ThinkingLevel
 	noThoughts bool
 }
 
-// takeModelSuffix 从模型名中去掉末尾的 (值) 或 @think=值 思考后缀并返回其思考设置
+// takeModelSuffix strips a trailing (value) or @think=value thinking suffix from model and returns its settings
 func takeModelSuffix(model *string) (modelSuffix, error) {
 	var value string
 	if base, think, ok := strings.Cut(*model, "@think="); ok {
@@ -254,12 +254,12 @@ func takeModelSuffix(model *string) (modelSuffix, error) {
 	}
 	level, err := reasoningEffortLevel(value)
 	if err != nil || value == "" || value == "thinking_level_unspecified" {
-		return modelSuffix{}, fmt.Errorf("模型名思考后缀 %q 必须是 none、auto、minimal、low、medium、high、xhigh、max、-1 或非负整数思考预算", value)
+		return modelSuffix{}, fmt.Errorf("model thinking suffix %q must be none, auto, minimal, low, medium, high, xhigh, max, -1, or a non-negative integer thinking budget", value)
 	}
 	return modelSuffix{level: level, noThoughts: value == "none"}, nil
 }
 
-// apply 用后缀覆盖请求体给出的思考强度与思考摘要设置
+// apply overrides the request-body thinking level and thought-summary setting with suffix settings
 func (s modelSuffix) apply(level gemini.ThinkingLevel, includeThoughts bool) (gemini.ThinkingLevel, bool) {
 	if s.level == 0 {
 		return level, includeThoughts

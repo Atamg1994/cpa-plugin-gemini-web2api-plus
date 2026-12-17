@@ -12,13 +12,13 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// knownSpeaker 是 known_speaker_names[] 与 known_speaker_references[] 给出的一位说话人及其参考音频
+// knownSpeaker holds a speaker name and reference audio from known_speaker_names[] and known_speaker_references[]
 type knownSpeaker struct {
 	name string
 	file gemini.FileData
 }
 
-// diarizedSegment 是模型返回的一段带说话人的转写
+// diarizedSegment is a speaker-attributed transcription segment returned by the model
 type diarizedSegment struct {
 	Speaker string  `json:"speaker"`
 	Start   float64 `json:"start"`
@@ -26,13 +26,13 @@ type diarizedSegment struct {
 	Text    string  `json:"text"`
 }
 
-// diarizedTranscript 是 diarized_json 要求模型返回的 JSON
+// diarizedTranscript is the JSON structure requested from the model for diarized_json
 type diarizedTranscript struct {
 	Text     string            `json:"text"`
 	Segments []diarizedSegment `json:"segments"`
 }
 
-// diarizedTranscriptSchema 返回带说话人分段转写的 JSON Schema
+// diarizedTranscriptSchema returns the JSON Schema for speaker-diarized transcription
 func diarizedTranscriptSchema() json.RawMessage {
 	schema, _ := json.Marshal(gin.H{"type": "object", "required": []string{"text", "segments"}, "properties": gin.H{
 		"text": gin.H{"type": "string"},
@@ -43,7 +43,7 @@ func diarizedTranscriptSchema() json.RawMessage {
 	return schema
 }
 
-// parseKnownSpeakers 读取 known_speaker_names[] 与 known_speaker_references[]，参考音频为 data URL
+// parseKnownSpeakers reads known_speaker_names[] and known_speaker_references[], where reference audio is a data URL
 func parseKnownSpeakers(c *gin.Context) ([]knownSpeaker, error) {
 	names := append(c.PostFormArray("known_speaker_names[]"), c.PostFormArray("known_speaker_names")...)
 	references := append(c.PostFormArray("known_speaker_references[]"), c.PostFormArray("known_speaker_references")...)
@@ -62,7 +62,7 @@ func parseKnownSpeakers(c *gin.Context) ([]knownSpeaker, error) {
 	return speakers, nil
 }
 
-// diarizationPrompt 返回要求模型按声音分段的提示，给出参考音频时按附件顺序说明每段参考录音是谁
+// diarizationPrompt returns instructions asking the model to segment by voice, identifying each reference recording by attachment order when provided
 func diarizationPrompt(speakers []knownSpeaker) string {
 	var builder strings.Builder
 	builder.WriteString("\nReturn only a JSON object whose \"text\" field is the full transcript and whose \"segments\" field lists consecutive sentences, each with \"speaker\", \"start\" and \"end\" times in seconds from the beginning of the audio, and \"text\"; ")
@@ -78,7 +78,7 @@ func diarizationPrompt(speakers []knownSpeaker) string {
 	return builder.String()
 }
 
-// parseDiarizedTranscript 按 JSON Schema 解析模型返回的带说话人分段转写
+// parseDiarizedTranscript parses the speaker-diarized transcript returned by the model against the JSON Schema
 func parseDiarizedTranscript(bridge ToolBridge, text string) (diarizedTranscript, error) {
 	var transcript diarizedTranscript
 	parsed, _, err := bridge.Parse(text)
@@ -88,7 +88,7 @@ func parseDiarizedTranscript(bridge ToolBridge, text string) (diarizedTranscript
 	return transcript, err
 }
 
-// streamDiarizedTranscription 以 transcript.text.segment 与 transcript.text.done 事件流式输出带说话人的转写
+// streamDiarizedTranscription streams speaker-attributed transcription using transcript.text.segment and transcript.text.done events
 func streamDiarizedTranscription(c *gin.Context, pool *balancer.AccountPool, request transcriptionRequest, id string, bridge ToolBridge, prepare func(*gemini.Client, bool) (string, []gemini.FileData, error)) {
 	setSSEHeaders(c)
 	defer startKeepalive(c, openAIKeepalive)()
@@ -113,7 +113,7 @@ func streamDiarizedTranscription(c *gin.Context, pool *balancer.AccountPool, req
 	_ = writeSSEJSON(c.Writer, gin.H{"type": "transcript.text.done", "text": transcript.Text, "usage": transcriptionUsage(result.Accumulator.Usage, request.file)})
 }
 
-// diarizedTranscription 返回 OpenAI diarized_json 形状的转写结果
+// diarizedTranscription returns the transcription result in OpenAI diarized_json format
 func diarizedTranscription(request transcriptionRequest, transcript diarizedTranscript, usage gin.H) gin.H {
 	duration := request.audioDuration
 	for _, segment := range transcript.Segments {
@@ -122,7 +122,7 @@ func diarizedTranscription(request transcriptionRequest, transcript diarizedTran
 	return gin.H{"task": "transcribe", "duration": duration, "text": transcript.Text, "segments": diarizedSegments(transcript.Segments), "usage": usage}
 }
 
-// diarizedSegments 把模型返回的分段转为 transcript.text.segment 项
+// diarizedSegments converts model-returned segments into transcript.text.segment items
 func diarizedSegments(segments []diarizedSegment) []gin.H {
 	items := make([]gin.H, 0, len(segments))
 	for index, segment := range segments {

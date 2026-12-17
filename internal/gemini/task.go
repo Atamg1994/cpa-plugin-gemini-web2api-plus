@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 )
 
-// onboardTask 在账号未完成 Task 首次使用确认时，按官网 Continue 按钮把偏好 222 写为真；返回值表示生成请求之后还需发送服务条款同意
+// onboardTask sets preference 222 to true via the web Continue button flow if the account has not completed Task onboarding; returns true if terms acceptance must also be sent after the generate request.
 func (c *Client) onboardTask(ctx context.Context, bootstrap Bootstrap, model Model, level ThinkingLevel) (bool, error) {
 	if bootstrap.Preferences.Bool(preferenceTaskOnboarded) {
 		return false, nil
@@ -29,7 +29,7 @@ func (c *Client) onboardTask(ctx context.Context, bootstrap Bootstrap, model Mod
 	return true, nil
 }
 
-// acceptTaskTerms 按官网 Task 首次使用流程发送 UVb0T 服务条款同意：条款版本 0、界面语言、首页 thykhd 令牌、条款类别 12
+// acceptTaskTerms sends UVb0T terms acceptance for Task onboarding: terms version 0, UI language, home page thykhd token, terms category 12.
 func (c *Client) acceptTaskTerms(ctx context.Context, bootstrap Bootstrap, model Model, level ThinkingLevel) error {
 	request, err := json.Marshal([]any{0, bootstrap.Language, bootstrap.TermsToken, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, 12, nil, nil, 2})
 	if err != nil {

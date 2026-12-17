@@ -11,23 +11,23 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
 )
 
-// apiKeyContextKey 是请求上下文中所用 API key 的键
+// apiKeyContextKey is the context key for the API key used by the request.
 type apiKeyContextKey struct{}
 
-// ContextWithAPIKey 返回带有请求所用 API key 的上下文，账号池只在该 key 绑定的账号中选号
+// ContextWithAPIKey returns a context carrying the request's API key so the pool only selects accounts bound to that key.
 func ContextWithAPIKey(ctx context.Context, key string) context.Context {
 	return context.WithValue(ctx, apiKeyContextKey{}, key)
 }
 
-// promptTokensContextKey 是请求上下文中请求输入 token 数的键
+// promptTokensContextKey is the context key for the request's input token count.
 type promptTokensContextKey struct{}
 
-// ContextWithPromptTokens 返回带有请求输入 token 数的上下文，tokens 为正时账号池不选上下文窗口装不下它的账号与访客会话
+// ContextWithPromptTokens returns a context carrying the request's input token count; when positive, the pool excludes accounts and the guest session whose context window cannot fit it.
 func ContextWithPromptTokens(ctx context.Context, tokens *atomic.Int64) context.Context {
 	return context.WithValue(ctx, promptTokensContextKey{}, tokens)
 }
 
-// SetAPIKeyAccounts 设置各 API key 可用的账号 ID，未列出的 key 可用全部账号
+// SetAPIKeyAccounts sets the allowed account IDs per API key; unlisted keys may use all accounts.
 func (p *AccountPool) SetAPIKeyAccounts(accounts map[string][]string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -35,7 +35,7 @@ func (p *AccountPool) SetAPIKeyAccounts(accounts map[string][]string) {
 	p.notifyLocked()
 }
 
-// scopeExcluded 返回并入请求范围之外账号与访客会话的排除集合：请求指定了处理账号时只留该账号，否则按 API key 与目标模型的绑定和上下文窗口能否装下请求排除，都不排除时原样返回
+// scopeExcluded returns excluded combined with accounts and the guest session outside the request's scope: if the request pins an account, only that account remains; otherwise filters by API key binding, model binding, and context window capacity, returning excluded unchanged if none apply.
 func (p *AccountPool) scopeExcluded(ctx context.Context, modelID string, excluded map[string]struct{}) map[string]struct{} {
 	key, _ := ctx.Value(apiKeyContextKey{}).(string)
 	p.mu.Lock()
@@ -75,7 +75,7 @@ func (p *AccountPool) scopeExcluded(ctx context.Context, modelID string, exclude
 	return result
 }
 
-// AllowsAccountForModel 报告 accountID 是否在请求上下文及目标模型的绑定账号范围内
+// AllowsAccountForModel reports whether accountID is within the request context's API key scope and target model binding.
 func (p *AccountPool) AllowsAccountForModel(ctx context.Context, accountID string, modelID string) bool {
 	var key string
 	if ctx != nil {
@@ -92,7 +92,7 @@ func (p *AccountPool) AllowsAccountForModel(ctx context.Context, accountID strin
 	return true
 }
 
-// SetModelAccounts 设置各模型可用的账号 ID，未列出的模型可用全部账号
+// SetModelAccounts sets the allowed account IDs per model; unlisted models may use all accounts.
 func (p *AccountPool) SetModelAccounts(accounts map[string][]string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -103,7 +103,7 @@ func (p *AccountPool) SetModelAccounts(accounts map[string][]string) {
 	p.notifyLocked()
 }
 
-// modelBinding 返回模型绑定的账号：绑定中的模型 ID 与 modelID 都换成改名后的当前 ID 再比较，调用方持有 p.mu
+// modelBinding returns the accounts bound to a model, comparing both bound model IDs and modelID after resolving renames to canonical IDs; caller holds p.mu.
 func (p *AccountPool) modelBinding(modelID string) ([]string, bool) {
 	current := gemini.CanonicalModelID(modelID)
 	for model, ids := range p.modelAccounts {
@@ -114,7 +114,7 @@ func (p *AccountPool) modelBinding(modelID string) ([]string, bool) {
 	return nil, false
 }
 
-// SetAccountOrder 设置 fill-first 依次使用的账号 ID，未列出的账号排在后面并保持登记顺序
+// SetAccountOrder sets the account ID preference order for fill-first; unlisted accounts follow in registration order.
 func (p *AccountPool) SetAccountOrder(accountIDs []string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -123,7 +123,7 @@ func (p *AccountPool) SetAccountOrder(accountIDs []string) {
 	p.notifyLocked()
 }
 
-// sortLocked 按 order 排列账号，未列出的账号按登记顺序排在后面，调用方持有 p.mu
+// sortLocked sorts accounts according to p.order, with unlisted accounts following in registration order; caller holds p.mu.
 func (p *AccountPool) sortLocked() {
 	rank := func(entry *accountEntry) int {
 		if index := slices.Index(p.order, entry.AccountID); index >= 0 {
@@ -136,7 +136,7 @@ func (p *AccountPool) sortLocked() {
 	})
 }
 
-// TryAcquireIdle 立即占用一个没有进行中请求、可调度该模型且未排除的账号的请求槽，都没有时再试 fallback 账号的其余请求槽；没有可用请求槽时客户端为空
+// TryAcquireIdle immediately acquires a request slot on an idle, schedulable, non-excluded account for the model, falling back to remaining slots on fallback if none are idle; returns nil client if no slot is available.
 func (p *AccountPool) TryAcquireIdle(ctx context.Context, modelID string, excludedAccountIDs map[string]struct{}, fallback string) (*gemini.Client, string, func()) {
 	outside := p.scopeExcluded(ctx, modelID, nil)
 	p.mu.Lock()

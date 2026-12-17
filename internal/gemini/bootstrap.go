@@ -8,25 +8,25 @@ import (
 	"time"
 )
 
-// Bootstrap 表示首页和模型目录共同产生的运行参数
+// Bootstrap holds runtime parameters extracted from the home page and model catalog.
 type Bootstrap struct {
-	// SNlM0e 为登录会话的表单令牌，访客会话为空
+	// SNlM0e is the form token for signed-in sessions; empty for guest sessions.
 	SNlM0e string
 	BL     string
 	FSID   string
-	// Language 为首页 TuX5cc 给出的账号界面语言，用于 hl 与生成载荷语言槽
+	// Language is the account UI language from TuX5cc on the home page, used for hl and the generate payload language slot.
 	Language string
-	// Email 为首页 oPEP7c 给出的当前登录邮箱
+	// Email is the currently signed-in email from oPEP7c on the home page.
 	Email string
-	// UploadURL、UploadPushID、UploadClientContext 为首页 h1eoVe、qKIAYe、Ylro7b 给出的附件上传端点与请求头
+	// UploadURL, UploadPushID, and UploadClientContext are the upload endpoint and request headers from h1eoVe, qKIAYe, and Ylro7b on the home page.
 	UploadURL           string
 	UploadPushID        string
 	UploadClientContext string
-	// UploadTermsWindow 为首页实验 45725082 给出的上传条款确认有效期
+	// UploadTermsWindow is the upload terms acceptance validity period from experiment 45725082 on the home page.
 	UploadTermsWindow time.Duration
-	// TermsToken 为首页 thykhd 给出的服务条款同意令牌
+	// TermsToken is the terms-of-service acceptance token from thykhd on the home page.
 	TermsToken string
-	// APIKey、ServerToken 为首页 d2zJAe、PI9WOb 给出的生成会话 API key 与服务端令牌
+	// APIKey and ServerToken are the generate session API key and server token from d2zJAe and PI9WOb on the home page.
 	APIKey      string
 	ServerToken string
 	Catalog     ModelCatalog
@@ -50,13 +50,13 @@ var (
 	tokenPattern  = regexp.MustCompile(`"PI9WOb":"([^"]+)"`)
 )
 
-// ErrSignedOut 表示账号会话已失效且未能续签，需要重新导入
-var ErrSignedOut = errors.New("Gemini Web 会话已失效")
+// ErrSignedOut indicates that the account session has expired and could not be renewed, requiring re-import.
+var ErrSignedOut = errors.New("Gemini Web session has expired")
 
-// errBootstrapSignedOut 表示首页缺少只签发给登录会话的 SNlM0e
-var errBootstrapSignedOut = errors.New("Gemini 页面显示未登录")
+// errBootstrapSignedOut indicates that the home page lacks SNlM0e, which is only issued to signed-in sessions.
+var errBootstrapSignedOut = errors.New("Gemini page shows signed out")
 
-// parseBootstrap 从当前首页提取所有必需动态参数，访客首页没有 SNlM0e
+// parseBootstrap extracts all required dynamic parameters from the home page; guest home pages do not have SNlM0e.
 func parseBootstrap(html string) (Bootstrap, error) {
 	bootstrap := Bootstrap{
 		SNlM0e:   firstMatch(html, snlM0ePattern),
@@ -76,27 +76,27 @@ func parseBootstrap(html string) (Bootstrap, error) {
 		bootstrap.UploadTermsWindow = time.Duration(seconds) * time.Second
 	}
 	if bootstrap.BL == "" {
-		return Bootstrap{}, fmt.Errorf("Gemini 页面缺少 cfb2h，官网页面可能已更新")
+		return Bootstrap{}, fmt.Errorf("Gemini page is missing cfb2h; the official page may have changed")
 	}
 	if bootstrap.FSID == "" {
-		return Bootstrap{}, fmt.Errorf("Gemini 页面缺少 FdrFJe，官网页面可能已更新")
+		return Bootstrap{}, fmt.Errorf("Gemini page is missing FdrFJe; the official page may have changed")
 	}
 	if bootstrap.Language == "" {
-		return Bootstrap{}, fmt.Errorf("Gemini 页面缺少 TuX5cc，官网页面可能已更新")
+		return Bootstrap{}, fmt.Errorf("Gemini page is missing TuX5cc; the official page may have changed")
 	}
 	if bootstrap.APIKey == "" {
-		return Bootstrap{}, fmt.Errorf("Gemini 页面缺少 d2zJAe，官网页面可能已更新")
+		return Bootstrap{}, fmt.Errorf("Gemini page is missing d2zJAe; the official page may have changed")
 	}
 	if bootstrap.ServerToken == "" {
-		return Bootstrap{}, fmt.Errorf("Gemini 页面缺少 PI9WOb，官网页面可能已更新")
+		return Bootstrap{}, fmt.Errorf("Gemini page is missing PI9WOb; the official page may have changed")
 	}
 	return bootstrap, nil
 }
 
-// jsEscapePattern 匹配首页脚本字符串字面量中的 \uXXXX 转义
+// jsEscapePattern matches \uXXXX escapes in home page script string literals.
 var jsEscapePattern = regexp.MustCompile(`\\u[0-9a-fA-F]{4}`)
 
-// firstMatch 返回首个匹配到的首页脚本字符串，\uXXXX 转义还原为字符，与页面脚本读到的值相同
+// firstMatch returns the first matching script string from the home page, unescaping \uXXXX to match the value read by page scripts.
 func firstMatch(value string, patterns ...*regexp.Regexp) string {
 	for _, pattern := range patterns {
 		matches := pattern.FindStringSubmatch(value)

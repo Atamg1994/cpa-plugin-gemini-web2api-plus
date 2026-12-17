@@ -11,13 +11,13 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/logging"
 )
 
-// turnPollInterval 是读取会话中后台生成回答的轮询间隔
+// turnPollInterval is the polling interval for reading background-generated turns from a conversation.
 var turnPollInterval = 30 * time.Second
 
-// turnMissingPolls 是会话中连续读不到本轮回答时放弃等待的轮询次数
+// turnMissingPolls is the number of consecutive missing-turn polls before giving up.
 const turnMissingPolls = 4
 
-// deepResearch 按官网流程发送研究计划轮，以计划卡片的确认按钮文字发送确认轮，再轮询会话直到报告完成；计划、确认回复与研究进度作为思考输出，完成后的回答与报告作为正文输出；计划轮没有计划卡片时该轮回答即为结果
+// deepResearch runs the web Deep Research flow: send the research plan turn, confirm using the plan card's confirm button label, then poll the conversation until the report completes; the plan, confirmation reply, and research progress are emitted as thoughts, and the final answer and report as text. If the plan turn has no plan card, its reply is the final result.
 func (c *Client) deepResearch(ctx context.Context, request GenerateRequest, model Model, emit func(Event) error) error {
 	if request.Conversation == nil {
 		request.Conversation = NewConversationState()
@@ -53,7 +53,7 @@ func (c *Client) deepResearch(ctx context.Context, request GenerateRequest, mode
 	return c.awaitTurn(ctx, request.Conversation, nil, model, model.thinkingLevel(request.ThinkingLevel), thoughts.progress, nil, emit)
 }
 
-// researchThoughts 把 Deep Research 计划轮与确认轮的正文、研究进度转成思考增量
+// researchThoughts converts body text and research progress from Deep Research plan and confirmation turns into thought deltas.
 type researchThoughts struct {
 	emit    func(Event) error
 	written bool
@@ -61,7 +61,7 @@ type researchThoughts struct {
 	seen    map[string]struct{}
 }
 
-// turn 转发计划轮与确认轮的会话与元数据事件，正文改为思考，轮次之间以空行分隔
+// turn forwards session and metadata events from plan and confirmation turns, converts body text to thoughts, and separates turns with a blank line.
 func (r *researchThoughts) turn(event Event) error {
 	switch event.Kind {
 	case EventText:
@@ -83,7 +83,7 @@ func (r *researchThoughts) turn(event Event) error {
 	return nil
 }
 
-// progress 把研究卡片 candidate[12]["58"] 中新出现的步骤与来源标题作为思考输出
+// progress emits newly appearing steps and source titles from the research card candidate[12]["58"] as thoughts.
 func (r *researchThoughts) progress(candidate []any) error {
 	if r.seen == nil {
 		r.seen = make(map[string]struct{})
@@ -110,7 +110,7 @@ func (r *researchThoughts) progress(candidate []any) error {
 	return nil
 }
 
-// awaitTurn 以 hNvQHb 轮询会话中本轮回答，读到后按生成流解析该回答：调用方仍持有账号请求槽时轮询期间让出、返回前重新占用并调用让出协调器的恢复函数，请求槽已被首事件等待让出时保持让出；连续 turnMissingPolls 次读不到本轮回答时返回可重试错误；decoder 为已输出部分回答的生成流解码器，为 nil 时从头输出；progress 接收进行中的候选，researchConfirm 非空时写入该回答计划卡片的确认按钮文字
+// awaitTurn polls the conversation turn via hNvQHb and decodes the completed reply through the stream decoder: if the caller still holds an account request slot, the slot is yielded while polling and re-acquired before returning via the yield controller's restore hook (staying yielded if already yielded by first-event waiting); returns a retryable error after turnMissingPolls consecutive polls without the turn; decoder may be non-nil if partial text was already emitted, or nil to emit from the start; progress receives in-flight candidates, and researchConfirm receives the plan card confirm button label when non-nil.
 func (c *Client) awaitTurn(ctx context.Context, state *ConversationState, decoder *FrameDecoder, model Model, level ThinkingLevel, progress func([]any) error, researchConfirm *string, emit func(Event) error) error {
 	trace := logging.FromContext(ctx)
 	trace.Background(model.ID)
@@ -153,7 +153,7 @@ func (c *Client) awaitTurn(ctx context.Context, state *ConversationState, decode
 			language: bootstrap.Language, extension: "[0]", mode: model.Mode, variant: model.Variant, level: level,
 		})
 		if err != nil && errors.Is(err, ErrTransport) && ctx.Err() == nil {
-			trace.Stage("后台生成轮询网络错误，下次重试", "次数", polls, "原因", err)
+			trace.Stage("background generation poll network error, will retry", "attempt", polls, "reason", err)
 			continue
 		}
 		if err != nil {
@@ -162,7 +162,7 @@ func (c *Client) awaitTurn(ctx context.Context, state *ConversationState, decode
 		turns, _ := arrayAt(payload, 0)
 		if !slices.ContainsFunc(turns, func(turn any) bool { rid, _ := stringAt(turn, 0, 1); return rid == session.RID }) {
 			if missing++; missing >= turnMissingPolls {
-				return retryableProtocolError("官网会话中没有本次请求的回答", nil)
+				return retryableProtocolError("Gemini Web conversation does not contain a reply for this request", nil)
 			}
 			continue
 		}
@@ -174,7 +174,7 @@ func (c *Client) awaitTurn(ctx context.Context, state *ConversationState, decode
 			candidate, _ := valueAt(turn, 3, 0, 0)
 			values, _ := candidate.([]any)
 			if phase, _ := intAt(candidate, 8, 0); Phase(phase) != PhaseComplete {
-				trace.Stage("后台生成轮询", "次数", polls, "已等待", time.Since(started).Truncate(time.Second))
+				trace.Stage("background generation poll", "attempt", polls, "elapsed", time.Since(started).Truncate(time.Second))
 				if progress != nil {
 					if err := progress(values); err != nil {
 						return err

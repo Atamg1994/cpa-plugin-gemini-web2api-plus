@@ -6,13 +6,13 @@ import (
 	"strings"
 )
 
-// GemModelPrefix 是 Gem 在公开模型目录中的 ID 前缀
+// GemModelPrefix is the public model ID prefix for Gems in the catalog.
 const GemModelPrefix = "gem-"
 
-// listGemsRPC 是官网读取 Gem 列表的 batchexecute RPC
+// listGemsRPC is the batchexecute RPC used by the web frontend to list Gems.
 const listGemsRPC = "CNgdBe"
 
-// Gem 是官网的一个 Gem：系统预置或账号自建
+// Gem represents a Gemini Web Gem, either system-predefined or user-created.
 type Gem struct {
 	ID          string
 	Name        string
@@ -20,7 +20,7 @@ type Gem struct {
 	Predefined  bool
 }
 
-// fetchGems 按官网页面加载的顺序读取 Gem 列表，列表类型 2 为账号自建，1 为账号可用的其他 Gem，3 为 Gems 管理页的 Google 预置 Gem
+// fetchGems loads Gems in the same order as the web page: list type 2 for user-created Gems, 1 for other Gems available to the account, and 3 for Google-predefined Gems on the Gems manager page.
 func (c *Client) fetchGems(ctx context.Context, bootstrap Bootstrap) ([]Gem, error) {
 	var gems []Gem
 	for _, kind := range []struct {
@@ -42,7 +42,7 @@ func (c *Client) fetchGems(ctx context.Context, bootstrap Bootstrap) ([]Gem, err
 	return gems, nil
 }
 
-// parseGems 解析 CNgdBe 载荷第 3 项的 Gem 行：[ID, [名称, 说明], [指令]]
+// parseGems parses Gem rows from item 3 of the CNgdBe payload: [ID, [name, description], [instructions]].
 func parseGems(payload []any, predefined bool) []Gem {
 	rows, _ := arrayAt(payload, 2)
 	gems := make([]Gem, 0, len(rows))
@@ -60,7 +60,7 @@ func parseGems(payload []any, predefined bool) []Gem {
 	return gems
 }
 
-// gems 返回目录中的 Gem
+// gems returns all Gems in the catalog.
 func (c ModelCatalog) gems() []Gem {
 	var gems []Gem
 	for _, model := range c.models {
@@ -71,7 +71,7 @@ func (c ModelCatalog) gems() []Gem {
 	return gems
 }
 
-// addGems 以账号默认模型为底把 Gem 加入目录，公开 ID 为 gem-<Gem ID>，同一 Gem 出现在多个列表时只加入第一次
+// addGems adds Gems to the catalog based on the account's default model with public ID gem-<Gem ID>; if the same Gem appears in multiple lists, only the first occurrence is added.
 func (c *ModelCatalog) addGems(gems []Gem) {
 	if c.defaultIndex < 0 || c.defaultIndex >= len(c.models) {
 		return

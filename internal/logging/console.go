@@ -13,7 +13,7 @@ import (
 	"golang.org/x/term"
 )
 
-// ANSI 颜色
+// ANSI colors.
 const (
 	colorReset   = "\x1b[0m"
 	colorDim     = "\x1b[2m"
@@ -26,12 +26,12 @@ const (
 	colorCyan    = "\x1b[36m"
 )
 
-// maxSourceWidth 是来源列对齐的最大宽度
+// maxSourceWidth is the maximum column width for aligning the source column.
 const maxSourceWidth = 32
 
 var sourceWidth atomic.Int32
 
-// SetSourceWidth 按最长的账号 ID 设置控制台来源列宽度
+// SetSourceWidth sets the console source column width based on the longest account ID.
 func SetSourceWidth(sources []string) {
 	width := len(SourceService)
 	for _, source := range sources {
@@ -43,17 +43,17 @@ func SetSourceWidth(sources []string) {
 type textConsole struct {
 	writer io.Writer
 	color  bool
-	// timeLayout 是每行开头的时间格式
+	// timeLayout is the timestamp format at the start of each line.
 	timeLayout string
 }
 
-// consoleTimeLayout 与 fileTimeLayout 是终端与日志文件每行开头的时间格式，日志文件带年份与时区偏移
+// consoleTimeLayout and fileTimeLayout are the line-prefix timestamp formats for console and log files; log files include year and timezone offset.
 const (
 	consoleTimeLayout = "01-02 15:04:05.000"
 	fileTimeLayout    = "2006-01-02 15:04:05.000 -07:00"
 )
 
-// newTextConsole 创建可读文本控制台，输出到终端且未设置 NO_COLOR 时着色
+// newTextConsole creates a human-readable text console, enabling ANSI color when writing to a terminal unless NO_COLOR is set.
 func newTextConsole(writer io.Writer, timeLayout string) *textConsole {
 	color := false
 	if file, ok := writer.(*os.File); ok && os.Getenv("NO_COLOR") == "" && term.IsTerminal(int(file.Fd())) {
@@ -62,8 +62,8 @@ func newTextConsole(writer io.Writer, timeLayout string) *textConsole {
 	return &textConsole{writer: writer, color: color, timeLayout: timeLayout}
 }
 
-// reasonKey 是另起一行显示的失败原因字段
-const reasonKey = "原因"
+// reasonKey is the failure reason field displayed on its own line.
+const reasonKey = "reason"
 
 func (c *textConsole) write(event Event) {
 	var line strings.Builder
@@ -161,7 +161,7 @@ func padRight(text string, width int) string {
 	return text + strings.Repeat(" ", width-count)
 }
 
-// newJSONConsole 创建逐行 JSON 控制台
+// newJSONConsole creates a line-delimited JSON console.
 func newJSONConsole(writer io.Writer) func(Event) {
 	handler := slog.NewJSONHandler(writer, &slog.HandlerOptions{Level: slog.LevelDebug})
 	return func(event Event) {
@@ -178,15 +178,15 @@ func newJSONConsole(writer io.Writer) func(Event) {
 	}
 }
 
-// urlQueryPattern 匹配 URL 的查询串
+// urlQueryPattern matches query strings in URLs.
 var urlQueryPattern = regexp.MustCompile(`(https?://[^\s"?]+)\?[^\s"]*`)
 
-// SanitizeError 去掉错误文本中 URL 的查询串，其中含会话参数
+// SanitizeError strips URL query strings (which may contain session parameters) from error messages.
 func SanitizeError(message string) string {
 	return urlQueryPattern.ReplaceAllString(message, "$1")
 }
 
-// ShortID 返回请求 ID 在控制台显示的前 6 位
+// ShortID returns the first 6 characters of a request ID for console display.
 func ShortID(id string) string {
 	id = strings.TrimPrefix(id, "req_")
 	if len(id) > 6 {

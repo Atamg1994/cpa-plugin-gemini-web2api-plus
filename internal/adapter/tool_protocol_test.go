@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-// TestToolBridgeParsesCallBlocks 验证调用块的参数取代码块原文：引号、反斜杠与换行不转义，外层代码块更长或过短、上游以反斜杠转义方括号、工具名带空格或下划线前缀、缺少参数结尾、参数不在代码块中与漏写开头围栏时都还原为声明的工具调用
+// TestToolBridgeParsesCallBlocks verifies that call block arguments extract raw code-block content without unescaping quotes, backslashes, or newlines, and handle longer/shorter outer fences, backslash-escaped brackets, spaced or underscore-prefixed tool names, missing arg end markers, unfenced args, and missing opening fences
 func TestToolBridgeParsesCallBlocks(t *testing.T) {
 	bridge := ToolBridge{Choice: "auto", Definitions: []ToolDefinition{{Name: "bash", Parameters: json.RawMessage(`{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}`)}}}
 	raw := "printf 'name=\"torrents\"'\ntype C:\\new\\table.txt \\d+"
@@ -39,7 +39,7 @@ func TestToolBridgeParsesCallBlocks(t *testing.T) {
 	}
 }
 
-// TestToolBridgeTypedArguments 验证参数原文按 Schema 类型还原：只允许字符串的参数保留原文，数字、布尔值、数组与对象取 JSON，未声明类型的参数是 JSON 时取值，原文不是声明类型时报错，HTML 字符按原样写入
+// TestToolBridgeTypedArguments verifies that raw argument values are coerced per Schema types: string-only params stay raw, number/boolean/array/object parse as JSON, untyped params parse valid JSON, mismatched types error, and HTML characters remain unescaped
 func TestToolBridgeTypedArguments(t *testing.T) {
 	bridge := ToolBridge{Choice: "auto", Definitions: []ToolDefinition{{Name: "search", Parameters: json.RawMessage(`{"type":"object","properties":{
 		"path":{"type":"string"},"limit":{"type":"integer"},"recursive":{"type":"boolean"},"globs":{"type":"array","items":{"type":"string"}},
@@ -64,33 +64,33 @@ func TestToolBridgeTypedArguments(t *testing.T) {
 		t.Fatalf("arguments %s", calls[0].Arguments)
 	}
 	if _, _, err := bridge.Parse(call("limit", "ten")); err == nil {
-		t.Fatal("原文不是整数的 integer 参数应返回错误")
+		t.Fatal("integer parameter with non-integer raw text should return an error")
 	}
 	_, calls, err = bridge.Parse(call("limit", "1.0"))
 	if err != nil || string(calls[0].Arguments) != `{"limit":1.0}` {
-		t.Fatalf("1.0 是 JSON Schema 的整数：%s err %v", argumentsOf(calls), err)
+		t.Fatalf("1.0 is a valid JSON Schema integer: %s err %v", argumentsOf(calls), err)
 	}
 	_, calls, err = bridge.Parse(call("limit", "123456789012345678901234567890"))
 	if err != nil || string(calls[0].Arguments) != `{"limit":123456789012345678901234567890}` {
-		t.Fatalf("超出 int64 的整数：%s err %v", argumentsOf(calls), err)
+		t.Fatalf("integer exceeding int64: %s err %v", argumentsOf(calls), err)
 	}
 	referenced := ToolBridge{Choice: "auto", Definitions: []ToolDefinition{{Name: "search", Parameters: json.RawMessage(`{"type":"object","$defs":{"text":{"type":"string"}},"properties":{
 		"id":{"$ref":"#/$defs/text"},"all":{"allOf":[{"type":"string"}]},"fixed":{"const":"7"}}}`)}}}
 	_, calls, err = referenced.Parse(call("id", "123", "all", "true", "fixed", "7"))
 	if err != nil || string(calls[0].Arguments) != `{"all":"true","fixed":"7","id":"123"}` {
-		t.Fatalf("$ref、allOf 与 const 声明的字符串应保留原文：%s err %v", argumentsOf(calls), err)
+		t.Fatalf("$ref, allOf, and const string types should preserve raw text: %s err %v", argumentsOf(calls), err)
 	}
 	circular := ToolBridge{Choice: "auto", Definitions: []ToolDefinition{{Name: "search", Parameters: json.RawMessage(`{"type":"object","properties":{"a":{"$ref":"#/properties/a"}}}`)}}}
 	if _, _, err := circular.Parse(call("a", "1")); err == nil {
-		t.Fatal("自引用的 Schema 应由校验报错")
+		t.Fatal("self-referencing Schema should fail validation")
 	}
 	_, calls, err = bridge.Parse(call("path", "a < b && c > d"))
 	if err != nil || string(calls[0].Arguments) != `{"path":"a < b && c > d"}` {
-		t.Fatalf("HTML 字符应按原样写入 arguments：%s err %v", calls[0].Arguments, err)
+		t.Fatalf("HTML characters should be preserved verbatim in arguments: %s err %v", calls[0].Arguments, err)
 	}
 }
 
-// argumentsOf 返回第一个调用的参数，没有调用时为空
+// argumentsOf returns the first call's arguments, or empty if there are no calls
 func argumentsOf(calls []ToolCall) string {
 	if len(calls) == 0 {
 		return ""
@@ -98,10 +98,10 @@ func argumentsOf(calls []ToolCall) string {
 	return string(calls[0].Arguments)
 }
 
-// TestToolCallHistoryRoundTrip 验证历史工具调用写成调用块后按同一协议解析回原参数，代码块按参数中最长的反引号串加长，null 写为 null
+// TestToolCallHistoryRoundTrip verifies that historical tool calls formatted as call blocks parse back to identical arguments, extending code fences past the longest backtick run and preserving null
 func TestToolCallHistoryRoundTrip(t *testing.T) {
 	bridge := ToolBridge{Choice: "auto", Definitions: []ToolDefinition{{Name: "write_file", Parameters: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"mode":{"type":"integer"},"tags":{"type":"array"}}}`)}}}
-	arguments := `{"content":"# 标题\n` + "````" + `go\nfmt.Println(\"a\\\\b\")\n` + "````" + `\n[/Arg]\n[/Call]\n<TemplateWidget a=\"b\">","mode":420,"note":null,"path":"C:\\new\\x.md","tags":["a","b"]}`
+	arguments := `{"content":"# Title\n` + "````" + `go\nfmt.Println(\"a\\\\b\")\n` + "````" + `\n[/Arg]\n[/Call]\n<TemplateWidget a=\"b\">","mode":420,"note":null,"path":"C:\\new\\x.md","tags":["a","b"]}`
 	var builder strings.Builder
 	writeCallBlock(&builder, "write_file", json.RawMessage(arguments))
 	_, calls, err := bridge.Parse(builder.String())
@@ -116,7 +116,7 @@ func TestToolCallHistoryRoundTrip(t *testing.T) {
 	}
 }
 
-// TestSplitCallGateHoldsCallMarkers 验证调用块开头在任意两个切分点分片到达时都不进入正文，末尾的反斜杠与普通方括号在下一分片后照常输出
+// TestSplitCallGateHoldsCallMarkers verifies that call block start markers never leak into emitted text regardless of chunk boundaries, while trailing backslashes and plain brackets emit normally once disambiguated
 func TestSplitCallGateHoldsCallMarkers(t *testing.T) {
 	for _, marker := range []string{"[Call:bash]", `\[Call:bash\]`, `\[Call\:bash\]`, "[ Call : bash ]"} {
 		text := "intro " + marker + "\n"
@@ -132,45 +132,45 @@ func TestSplitCallGateHoldsCallMarkers(t *testing.T) {
 					output += safe
 				}
 				if !found || output != "intro" {
-					t.Fatalf("%q 切分于 %d、%d：输出 %q，暂扣 %q，found %v", marker, first, second, output, held, found)
+					t.Fatalf("%q split at %d, %d: output %q, held %q, found %v", marker, first, second, output, held, found)
 				}
 			}
 		}
 	}
 	safe, held, _ := splitCallGate("", `path C:\`)
 	if safe != "path C:" || held != `\` {
-		t.Fatalf("末尾反斜杠应暂扣：%q %q", safe, held)
+		t.Fatalf("trailing backslash should be held: %q %q", safe, held)
 	}
 	safe, held, _ = splitCallGate("", held+`new [x] done`)
 	if safe != `\new [x] done` || held != "" {
-		t.Fatalf("反斜杠不属于调用块时应输出：%q %q", safe, held)
+		t.Fatalf("backslash not starting a call block should be emitted: %q %q", safe, held)
 	}
 }
 
-// TestCallAfterUnclosedBacktick 验证没有闭合的反引号是普通字符，其后的调用块照常解析，同一行闭合的行内代码中的调用块是示例
+// TestCallAfterUnclosedBacktick verifies that unclosed backticks act as plain characters before call blocks, while call blocks inside closed same-line inline code are treated as examples
 func TestCallAfterUnclosedBacktick(t *testing.T) {
 	bridge := ToolBridge{Choice: "auto", Definitions: []ToolDefinition{{Name: "echo", Parameters: json.RawMessage(`{"type":"object"}`)}}}
-	text, calls, err := bridge.Parse("好的 ( ´ ▽ ` )ﾉ[Call:echo]\n[/Call]\n[Call:echo]\n[/Call]")
-	if err != nil || len(calls) != 2 || text != "好的 ( ´ ▽ ` )ﾉ" {
-		t.Fatalf("正文 %q 调用 %d 错误 %v", text, len(calls), err)
+	text, calls, err := bridge.Parse("ok ( ´ ▽ ` )ﾉ[Call:echo]\n[/Call]\n[Call:echo]\n[/Call]")
+	if err != nil || len(calls) != 2 || text != "ok ( ´ ▽ ` )ﾉ" {
+		t.Fatalf("text %q calls %d err %v", text, len(calls), err)
 	}
-	for _, sample := range []string{"写法 ` x [Call:echo] y ` 完毕", "`` a ` [Call:echo] ``"} {
+	for _, sample := range []string{"syntax ` x [Call:echo] y ` done", "`` a ` [Call:echo] ``"} {
 		text, calls, err := bridge.Parse(sample)
 		if err != nil || len(calls) != 0 || text != sample {
-			t.Fatalf("样本 %q: 正文 %q 调用 %d 错误 %v", sample, text, len(calls), err)
+			t.Fatalf("sample %q: text %q calls %d err %v", sample, text, len(calls), err)
 		}
 	}
 }
 
-// TestSplitCallGateWaitsForLineAfterUnclosedBacktick 验证未闭合反引号之后的调用块开头暂扣到所在行有结果：行结束时是调用，反引号闭合时是示例，分片位置不影响输出
+// TestSplitCallGateWaitsForLineAfterUnclosedBacktick verifies that a call marker after an unclosed backtick is held until the line resolves (call at newline, example on closing backtick) regardless of chunk boundaries
 func TestSplitCallGateWaitsForLineAfterUnclosedBacktick(t *testing.T) {
 	cases := []struct {
 		text   string
 		output string
 		found  bool
 	}{
-		{"好 ( ` )ﾉ[Call:echo]\n", "好 ( ` )ﾉ", true},
-		{"写法 ` x [Call:echo] y ` 完毕\n", "写法 ` x [Call:echo] y ` 完毕", false},
+		{"ok ( ` )ﾉ[Call:echo]\n", "ok ( ` )ﾉ", true},
+		{"syntax ` x [Call:echo] y ` done\n", "syntax ` x [Call:echo] y ` done", false},
 	}
 	for _, item := range cases {
 		for first := 1; first < len(item.text); first++ {
@@ -184,48 +184,48 @@ func TestSplitCallGateWaitsForLineAfterUnclosedBacktick(t *testing.T) {
 				}
 			}
 			if found != item.found || output != item.output {
-				t.Fatalf("%q 切分于 %d：输出 %q，暂扣 %q，found %v", item.text, first, output, held, found)
+				t.Fatalf("%q split at %d: output %q, held %q, found %v", item.text, first, output, held, found)
 			}
 		}
 	}
 }
 
-// TestToolBridgeToleratesInvalidCalls 验证请求没有强制工具调用时，未声明的工具调用与写坏的调用块按正文结束处理，强制工具调用或没有正文时仍返回错误，合法的调用块照常解析
+// TestToolBridgeToleratesInvalidCalls verifies that undeclared or malformed call blocks finish as plain text when tools are optional, still error when required or lacking preceding text, and valid calls parse normally
 func TestToolBridgeToleratesInvalidCalls(t *testing.T) {
 	definitions := []ToolDefinition{{Name: "echo", Parameters: json.RawMessage(`{"type":"object","properties":{"text":{"type":"string"}}}`)}}
-	undeclared := "这是回答。[Call:google:search]\n[Arg:query]\n```\nx\n```\n[/Arg]\n[/Call]"
-	incomplete := "这是回答。[Call:echo]\n[Arg:text]\n```\n还没写完"
+	undeclared := "Here is the reply.[Call:google:search]\n[Arg:query]\n```\nx\n```\n[/Arg]\n[/Call]"
+	incomplete := "Here is the reply.[Call:echo]\n[Arg:text]\n```\nunfinished"
 	for _, tc := range []struct{ name, choice, reply string }{
-		{"未声明的工具", "auto", undeclared},
-		{"写坏的调用块", "auto", incomplete},
-		{"客户端恢复历史时的未声明工具", "", undeclared},
+		{"undeclared tool", "auto", undeclared},
+		{"malformed call block", "auto", incomplete},
+		{"undeclared tool during client history recovery", "", undeclared},
 	} {
 		bridge := ToolBridge{Choice: tc.choice, Definitions: definitions}
 		text, calls, err := bridge.Parse(tc.reply)
-		if err != nil || len(calls) != 0 || text != "这是回答。" {
-			t.Fatalf("%s：正文 %q 调用 %+v 错误 %v", tc.name, text, calls, err)
+		if err != nil || len(calls) != 0 || text != "Here is the reply." {
+			t.Fatalf("%s: text %q calls %+v err %v", tc.name, text, calls, err)
 		}
 	}
 	for _, tc := range []struct{ name, choice, reply string }{
-		{"required 时未声明的工具", "required", undeclared},
-		{"指定工具时写坏的调用块", "function:echo", incomplete},
+		{"undeclared tool when required", "required", undeclared},
+		{"malformed call block when explicit tool", "function:echo", incomplete},
 	} {
 		bridge := ToolBridge{Choice: tc.choice, Definitions: definitions}
 		if _, _, err := bridge.Parse(tc.reply); err == nil {
-			t.Fatalf("%s：强制工具调用时应返回错误", tc.name)
+			t.Fatalf("%s: should return error when tool call is required", tc.name)
 		}
 	}
-	if _, _, err := (ToolBridge{Choice: "auto", Definitions: definitions}).Parse(undeclared[len("这是回答。"):]); err == nil {
-		t.Fatal("调用块之前没有正文时，未声明的工具调用应返回错误")
+	if _, _, err := (ToolBridge{Choice: "auto", Definitions: definitions}).Parse(undeclared[len("Here is the reply."):]); err == nil {
+		t.Fatal("undeclared tool call with no preceding text should return an error")
 	}
 	bridge := ToolBridge{Choice: "auto", Definitions: definitions}
-	text, calls, err := bridge.Parse("好的。[Call:echo]\n[Arg:text]\n```\nhi\n```\n[/Arg]\n[/Call]")
-	if err != nil || text != "好的。" || len(calls) != 1 || calls[0].Name != "echo" {
-		t.Fatalf("合法调用：正文 %q 调用 %+v 错误 %v", text, calls, err)
+	text, calls, err := bridge.Parse("OK.[Call:echo]\n[Arg:text]\n```\nhi\n```\n[/Arg]\n[/Call]")
+	if err != nil || text != "OK." || len(calls) != 1 || calls[0].Name != "echo" {
+		t.Fatalf("valid call: text %q calls %+v err %v", text, calls, err)
 	}
 }
 
-// TestResponsesToolSearch 验证 Responses 的 tool_search 工具声明、tool_search_call 投影与历史消息往返
+// TestResponsesToolSearch verifies Responses tool_search declaration, tool_search_call projection, and history round-trip
 func TestResponsesToolSearch(t *testing.T) {
 	req := ResponsesRequest{
 		Tools: []ResponsesTool{{

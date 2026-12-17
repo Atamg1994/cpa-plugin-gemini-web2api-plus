@@ -23,10 +23,10 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/logging"
 )
 
-// channelURL 是官网生成使用的 processSession WebChannel 地址
+// channelURL is the processSession WebChannel endpoint used by Gemini Web for generation.
 const channelURL = "https://geminiweb-pa.clients6.google.com/v1/processSession"
 
-// channelHeaderOrder 是 Chrome 稳定版页面 processSession 请求的请求头顺序
+// channelHeaderOrder is the header order used by Chrome stable for processSession page requests.
 var channelHeaderOrder = []string{
 	"content-length", "sec-ch-ua-full-version-list", "sec-ch-ua-platform", "sec-ch-ua",
 	"sec-ch-ua-bitness", "sec-ch-ua-model", "sec-ch-ua-mobile", "sec-ch-ua-form-factors",
@@ -37,32 +37,32 @@ var channelHeaderOrder = []string{
 	"accept-encoding", "accept-language", "cookie", "priority",
 }
 
-// channelSessionPattern 匹配握手响应中的会话 SID
+// channelSessionPattern matches the session SID in the handshake response.
 var channelSessionPattern = regexp.MustCompile(`\["c","([^"]+)"`)
 
-// channelEndMessage 是官网在回答结束或停止回答时发送的结束消息
+// channelEndMessage is the end-of-turn message sent by the web frontend when a response finishes or stops.
 var channelEndMessage = []any{nil, nil, nil, []any{1}}
 
-// channelCommitted 是 payload[25] 中表示回答已提交的状态值，Task 等回答在它之后才给出完成的候选与收尾帧
+// channelCommitted is the status value in payload[25] indicating the response is committed; Task and similar turns emit completed candidates and the closing frame only after this.
 const channelCommitted = "response_committed"
 
-// channel 是一次生成使用的 processSession 会话
+// channel represents a processSession session for a single generation.
 type channel struct {
 	client     *Client
 	gsessionid string
 	sid        string
 
 	mu sync.Mutex
-	// rid 是下一个上行请求的序号，ofs 是已发送的消息数，aid 是已收到的最后一个下行数组 ID
+	// rid is the next uplink request sequence number, ofs is the count of sent messages, and aid is the last received downlink array ID.
 	rid   int
 	ofs   int
 	aid   int
 	ended bool
-	// responded 表示已取得第一个长轮询的响应头
+	// responded indicates that the response headers for the first long-poll have been received.
 	responded bool
 }
 
-// streamRecord 是生成流中的一条记录：生成载荷、Bard 错误码、上游状态错误或本轮收尾
+// streamRecord is a single record in the generation stream: generation payload, Bard error code, upstream status error, or turn completion.
 type streamRecord struct {
 	payload  []any
 	bardCode int
@@ -70,7 +70,7 @@ type streamRecord struct {
 	end      bool
 }
 
-// channelHeaders 返回握手时与会话绑定的 $httpHeaders：登录会话带 SAPISIDHASH 授权与账号序号，扩展头写成 base64 protobuf，消息按 JSPB 编码
+// channelHeaders returns the session-bound $httpHeaders for the handshake: signed-in sessions include SAPISIDHASH authorization and authuser index, extension headers are base64-encoded protobuf, and messages are JSPB-encoded.
 func (c *Client) channelHeaders(bootstrap Bootstrap, modelHeader []byte, requestID string) string {
 	var lines []string
 	if !c.guest {
@@ -89,7 +89,7 @@ func (c *Client) channelHeaders(bootstrap Bootstrap, modelHeader []byte, request
 	return strings.Join(lines, "\r\n") + "\r\n"
 }
 
-// sapisidHash 按官网页面以 SAPISID、__Secure-1PAPISID 与 __Secure-3PAPISID 计算 Authorization 值
+// sapisidHash computes the Authorization header from SAPISID, __Secure-1PAPISID, and __Secure-3PAPISID just like the Gemini Web page.
 func (c *Client) sapisidHash(now time.Time) string {
 	stamp := strconv.FormatInt(now.Unix(), 10)
 	hash := func(name string) string {
@@ -102,7 +102,7 @@ func (c *Client) sapisidHash(now time.Time) string {
 	return "SAPISIDHASH " + hash("SAPISID") + " SAPISID1PHASH " + hash("__Secure-1PAPISID") + " SAPISID3PHASH " + hash("__Secure-3PAPISID")
 }
 
-// encodeJSPB 把 JSPB 数组按下标 n 对应字段 n+1 编码为 protobuf：null 省略，整数写 varint，字符串写长度字段，整数切片写 packed 字段，其余数组写嵌套消息
+// encodeJSPB encodes a JSPB array into protobuf where index n maps to field n+1: nulls are omitted, integers are varints, strings are length-delimited, int slices are packed, and nested slices are nested messages.
 func encodeJSPB(values []any) []byte {
 	var out []byte
 	for index, value := range values {
@@ -136,7 +136,7 @@ func encodeJSPB(values []any) []byte {
 	return out
 }
 
-// channelZX 按页面脚本 goog.string.getRandomString 生成 zx 参数：两个小于 2^31 的随机数转 36 进制后相连，第二个先与当前毫秒时间按 32 位异或再取绝对值
+// channelZX generates the zx parameter like goog.string.getRandomString: two base-36 numbers from integers < 2^31 concatenated, with the second 32-bit XORed with the current millisecond timestamp and made non-negative.
 func channelZX() string {
 	const limit = 1 << 31
 	mixed := int64(int32(rand.Int64N(limit)) ^ int32(time.Now().UnixMilli()))
@@ -146,12 +146,12 @@ func channelZX() string {
 	return strconv.FormatInt(rand.Int64N(limit), 36) + strconv.FormatInt(mixed, 36)
 }
 
-// channelEscape 按页面 encodeURIComponent 编码查询参数与表单值
+// channelEscape encodes query parameters and form values using encodeURIComponent semantics.
 func channelEscape(value string) string {
 	return formEscaper.Replace(url.QueryEscape(value))
 }
 
-// channelRequest 以 Chrome 页面 processSession 请求的请求头发出请求并吸收响应 Cookie，beacon 为页面 sendBeacon 发出的 terminate
+// channelRequest sends a processSession request with Chrome headers and absorbs response cookies; beacon=true sends a terminate request via sendBeacon semantics.
 func (c *Client) channelRequest(ctx context.Context, method, query, body string, beacon bool) (*http.Response, error) {
 	var reader io.Reader
 	if method == http.MethodPost {
@@ -184,7 +184,7 @@ func (c *Client) channelRequest(ctx context.Context, method, query, body string,
 	req.Header[http.PHeaderOrderKey] = pseudoHeaderOrder
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, transportProtocolError("连接生成会话", err)
+		return nil, transportProtocolError("connecting to generate session", err)
 	}
 	if err := c.absorbResponseCookies(req.URL, resp); err != nil {
 		resp.Body.Close()
@@ -193,7 +193,7 @@ func (c *Client) channelRequest(ctx context.Context, method, query, body string,
 	return resp, nil
 }
 
-// openChannel 以握手请求建立 processSession 会话，headers 为与会话绑定的 $httpHeaders
+// openChannel establishes a processSession session via handshake, with session-bound $httpHeaders.
 func (c *Client) openChannel(ctx context.Context, headers string) (*channel, error) {
 	rid := rand.IntN(100000)
 	query := "VER=8&RID=" + strconv.Itoa(rid) + "&CVER=22&X-HTTP-Session-Id=gsessionid&%24httpHeaders=" + channelEscape(headers) + "&zx=" + channelZX() + "&t=1"
@@ -203,21 +203,21 @@ func (c *Client) openChannel(ctx context.Context, headers string) (*channel, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, responseStatusError(resp, "建立生成会话")
+		return nil, responseStatusError(resp, "opening generate session")
 	}
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, transportProtocolError("建立生成会话", err)
+		return nil, transportProtocolError("opening generate session", err)
 	}
 	match := channelSessionPattern.FindSubmatch(body)
 	gsessionid := resp.Header.Get("X-HTTP-Session-Id")
 	if match == nil || gsessionid == "" {
-		return nil, retryableProtocolError(fmt.Sprintf("建立生成会话时官网没有返回会话: %s", body), nil)
+		return nil, retryableProtocolError(fmt.Sprintf("Gemini Web did not return a session when opening generate session: %s", body), nil)
 	}
 	return &channel{client: c, gsessionid: gsessionid, sid: string(match[1]), rid: rid + 1}, nil
 }
 
-// send 在一个上行请求中依次发送 JSPB 编码的 messages
+// send transmits JSPB-encoded messages sequentially in a single uplink request.
 func (ch *channel) send(ctx context.Context, messages ...any) error {
 	ch.mu.Lock()
 	var body strings.Builder
@@ -240,13 +240,13 @@ func (ch *channel) send(ctx context.Context, messages ...any) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return responseStatusError(resp, "发送生成请求")
+		return responseStatusError(resp, "sending generate request")
 	}
 	_, err = io.Copy(io.Discard, resp.Body)
 	return err
 }
 
-// end 发送一次结束消息，服务端随后发完剩余帧与收尾帧
+// end sends a single end-of-turn message so the server flushes remaining frames and the closing frame.
 func (ch *channel) end(ctx context.Context) error {
 	ch.mu.Lock()
 	ended := ch.ended
@@ -258,17 +258,17 @@ func (ch *channel) end(ctx context.Context) error {
 	return ch.send(ctx, channelEndMessage)
 }
 
-// close 在本轮结束后按官网页面的顺序发送结束消息并关闭会话
+// close sends the end-of-turn message and terminates the session in the same order as the web frontend.
 func (ch *channel) close() {
 	ctx, cancel := context.WithTimeout(context.Background(), stopTimeout)
 	defer cancel()
 	if err := ch.end(ctx); err != nil {
-		logging.Warn(ch.client.accountID, "关闭生成会话失败", "原因", err)
+		logging.Warn(ch.client.accountID, "failed to close generate session", "reason", err)
 	}
 	ch.terminate()
 }
 
-// terminate 以页面 sendBeacon 的形式关闭会话
+// terminate closes the session using page sendBeacon semantics.
 func (ch *channel) terminate() {
 	ctx, cancel := context.WithTimeout(context.Background(), stopTimeout)
 	defer cancel()
@@ -278,13 +278,13 @@ func (ch *channel) terminate() {
 	ch.mu.Unlock()
 	resp, err := ch.client.channelRequest(ctx, http.MethodPost, query, "", true)
 	if err != nil {
-		logging.Warn(ch.client.accountID, "关闭生成会话失败", "原因", err)
+		logging.Warn(ch.client.accountID, "failed to close generate session", "reason", err)
 		return
 	}
 	resp.Body.Close()
 }
 
-// records 长轮询下行帧并依次交给 yield：生成载荷、错误与收尾；本轮在续接令牌帧、收尾帧或服务端关闭会话时结束
+// records long-polls downlink frames and passes generation payloads, errors, and completion markers to yield; the turn ends on a continuation token frame, a closing frame, or server-side close.
 func (ch *channel) records(ctx context.Context, trace *logging.Request, yield func(streamRecord) error) error {
 	for {
 		ch.mu.Lock()
@@ -296,7 +296,7 @@ func (ch *channel) records(ctx context.Context, trace *logging.Request, yield fu
 		}
 		if resp.StatusCode != http.StatusOK {
 			resp.Body.Close()
-			return responseStatusError(resp, "接收回答")
+			return responseStatusError(resp, "receiving response")
 		}
 		if !ch.responded {
 			ch.responded = true
@@ -310,7 +310,7 @@ func (ch *channel) records(ctx context.Context, trace *logging.Request, yield fu
 	}
 }
 
-// readFrames 读取一次长轮询的全部帧，帧为“长度\nJSON”首尾相接，长度按 UTF-16 码元计，因此按 JSON 值边界切分；done 表示本轮已收尾或会话已关闭
+// readFrames reads all frames from a single long-poll response ("length\nJSON" concatenated, where length counts UTF-16 code units, so frames are split by JSON value boundaries); done indicates the turn ended or the session closed.
 func (ch *channel) readFrames(ctx context.Context, reader io.Reader, trace *logging.Request, yield func(streamRecord) error) (bool, error) {
 	decoder := json.NewDecoder(reader)
 	for {
@@ -319,11 +319,11 @@ func (ch *channel) readFrames(ctx context.Context, reader io.Reader, trace *logg
 			if errors.Is(err, io.EOF) {
 				return false, nil
 			}
-			return false, transportProtocolError("接收回答", err)
+			return false, transportProtocolError("receiving response", err)
 		}
 		var items [][]json.RawMessage
 		if err := decoder.Decode(&items); err != nil {
-			return false, transportProtocolError("接收回答", err)
+			return false, transportProtocolError("receiving response", err)
 		}
 		for _, item := range items {
 			id, _ := strconv.Atoi(string(item[0]))
@@ -338,11 +338,11 @@ func (ch *channel) readFrames(ctx context.Context, reader io.Reader, trace *logg
 	}
 }
 
-// frame 处理一项下行内容：noop 为保活，close 为会话关闭，__sm__ 为上游状态，[null,null,null,[]] 为收尾帧，其余为生成消息；payload[25] 为续接令牌时本轮结束，为 response_committed 时发送结束消息并继续读到收尾帧
+// frame processes one downlink entry: noop is keep-alive, close ends the session, __sm__ is upstream status, [null,null,null,[]] is the closing frame, and others are generation messages; when payload[25] is a continuation token the turn ends, and when it is response_committed an end message is sent before reading until the closing frame.
 func (ch *channel) frame(ctx context.Context, raw json.RawMessage, trace *logging.Request, yield func(streamRecord) error) (bool, error) {
 	var content any
 	if err := json.Unmarshal(raw, &content); err != nil {
-		return false, fmt.Errorf("解析官网回答失败: %w", err)
+		return false, fmt.Errorf("failed to parse upstream response: %w", err)
 	}
 	if envelope, ok := content.(map[string]any); ok {
 		status, _ := envelope["__sm__"].(map[string]any)
@@ -384,7 +384,7 @@ func (ch *channel) frame(ctx context.Context, raw json.RawMessage, trace *loggin
 	return false, nil
 }
 
-// channelStatus 把下行帧 __sm__ 中的 google.rpc.Status 转为生成流记录：带 BardErrorInfo 时取其错误码，状态 16 为会话认证失败
+// channelStatus converts google.rpc.Status inside a __sm__ frame to a streamRecord: uses BardErrorInfo code if present; status 16 indicates session authentication failure.
 func channelStatus(status any) streamRecord {
 	if code, ok := intAt(status, 0, 0, 2, 0, 1, 0); ok {
 		return streamRecord{bardCode: code}
@@ -394,9 +394,9 @@ func channelStatus(status any) streamRecord {
 	if code == 16 {
 		return streamRecord{err: &ProtocolError{
 			HTTPStatus: http.StatusUnauthorized, Code: http.StatusUnauthorized, Retryable: true, Cause: ErrSignedOut,
-			Message: fmt.Sprintf("生成会话显示未登录（状态 16）: %s", message),
+			Message: fmt.Sprintf("generate session indicates signed out (status 16): %s", message),
 		}}
 	}
 	encoded, _ := json.Marshal(status)
-	return streamRecord{err: retryableProtocolError(fmt.Sprintf("生成会话返回错误状态 %s", encoded), nil)}
+	return streamRecord{err: retryableProtocolError(fmt.Sprintf("generate session returned error status %s", encoded), nil)}
 }

@@ -21,11 +21,11 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/tokencount"
 )
 
-// generationMedia 是请求对生成媒体的要求
+// generationMedia specifies generated media requirements for a request
 type generationMedia struct {
-	// requireImage 表示请求必须返回生成图片
+	// requireImage indicates the request must return a generated image
 	requireImage bool
-	// aspectRatio 为生成媒体的宽高比
+	// aspectRatio specifies the aspect ratio for generated media
 	aspectRatio string
 }
 
@@ -36,9 +36,9 @@ type generationResult struct {
 	ResponseID     string
 	Model          string
 	ProviderModel  string
-	// StopSequence 是截断正文的停止序列
+	// StopSequence is the stop sequence that truncated the text
 	StopSequence string
-	// Truncated 表示输出达到请求的输出上限后被截断
+	// Truncated indicates output was truncated after reaching the requested output token limit
 	Truncated bool
 }
 
@@ -49,7 +49,7 @@ func (e adapterEmitError) Unwrap() error { return e.err }
 
 type accountContextError struct {
 	err *gemini.ProtocolError
-	// tokens 是这次请求需要的输入 token 数，账号池据此排除上下文窗口同样装不下请求的其他账号
+	// tokens is the required input token count when a new session fails due to context window limits, used to skip accounts with insufficient context windows
 	tokens int
 }
 
@@ -63,43 +63,43 @@ type sessionAccountChangedError struct {
 func (e *sessionAccountChangedError) Error() string { return e.err.Error() }
 func (e *sessionAccountChangedError) Unwrap() error { return e.err }
 
-// outputMismatchError 是回答不符合请求要求的输出形式时的可重试错误，validation 表示结构化输出没有通过解析或校验，correction 表示回答声称工具不可用、重新生成时附带纠正说明
+// outputMismatchError is a retryable error when a reply violates requested output format: validation means structured output failed parsing/validation; correction means the reply claimed tools are unavailable and regeneration appends a correction note
 type outputMismatchError struct {
 	err        *gemini.ProtocolError
 	validation bool
 	correction bool
 }
 
-// correctableKey 是请求上下文中报告本次回答能否作废并带纠正说明重新生成的函数
+// correctableKey is the context key for reporting whether the current reply can be discarded and regenerated with a correction note
 type correctableKey struct{}
 
-// toolOpeningHoldBytes 是带工具的回答开头扣住正文的字节数，期间没有出现声称或拒答的谓语才开始实时输出
+// toolOpeningHoldBytes is the number of leading text bytes held back on tool-enabled replies; real-time streaming begins only if no tool-refusal predicate appears within this window
 const toolOpeningHoldBytes = 600
 
 func (e *outputMismatchError) Error() string { return e.err.Error() }
 func (e *outputMismatchError) Unwrap() error { return e.err }
 
-// errSnapshotDiverged 是上游改写了已发给客户端的内容且找不到继续输出的位置时的错误，生成循环据此按已发出内容接续生成
-var errSnapshotDiverged = &gemini.ProtocolError{HTTPStatus: 502, Message: "Gemini Web 改写了已发出的内容"}
+// errSnapshotDiverged indicates upstream rewrote content already sent to the client and no continuation point could be found, triggering resumption from sent content
+var errSnapshotDiverged = &gemini.ProtocolError{HTTPStatus: 502, Message: "Gemini Web rewrote already-emitted content"}
 
 type streamProjection struct {
 	bridge        ToolBridge
 	bufferText    bool
 	bufferThought bool
-	// gateCalls 表示正文扣到结束时仍实时输出调用块之前的部分
+	// gateCalls holds text until end-of-reply while still streaming the portion before call blocks in real time
 	gateCalls bool
-	// heldText 是已到达但可能属于调用块开头的正文尾部
+	// heldText is trailing text that arrived and might belong to the start of a call block
 	heldText string
-	// holdOpening 表示正文开头仍扣住，用于在发出前识别声称工具不可用的回答
+	// holdOpening indicates the opening text is still held to detect false claims that tools are unavailable before streaming begins
 	holdOpening    bool
 	includeThought bool
-	// sentText 是已发出的正文
+	// sentText accumulates already-emitted text
 	sentText strings.Builder
-	// sentThought 是已发出的思考
+	// sentThought accumulates already-emitted thought text
 	sentThought strings.Builder
-	// textRunes 是已发出的正文在当前正文快照中的 rune 位置
+	// textRunes is the rune offset of already-emitted text within the current text snapshot
 	textRunes int
-	// textRewritten 表示上游改写过已发出的正文
+	// textRewritten indicates upstream rewrote already-emitted text
 	textRewritten bool
 	visibleOutput bool
 }
@@ -175,7 +175,7 @@ func (p *streamProjection) project(event gemini.Event, emit func(gemini.Event) e
 	return p.send(event, emit)
 }
 
-// keepSentText 在上游改写过已发出内容时把最终正文换成客户端收到的内容加上尚未发出的部分
+// keepSentText replaces final text with client-received text plus unsent remainder if upstream rewrote already-emitted content
 func (p *streamProjection) keepSentText(output *CandidateOutput) {
 	if !p.textRewritten {
 		return
@@ -184,7 +184,7 @@ func (p *streamProjection) keepSentText(output *CandidateOutput) {
 	output.Text = p.sentText.String() + string(text[min(p.textRunes, len(text)):])
 }
 
-// send 发出一段增量并记录已发出的内容
+// send emits a delta and records the emitted content
 func (p *streamProjection) send(event gemini.Event, emit func(gemini.Event) error) error {
 	if err := emit(event); err != nil {
 		return err
@@ -199,7 +199,7 @@ func (p *streamProjection) send(event gemini.Event, emit func(gemini.Event) erro
 	return nil
 }
 
-// realign 把改写快照的事件换算成已发出内容之后的追加，并把发出位置移到已发出内容在新快照中的结尾，已发出内容保持客户端收到的原文，找不到结尾时 aligned 为 false
+// realign converts a rewritten snapshot event into an append after already-emitted content and updates the emit cursor while keeping client-received text intact; aligned is false if the end cannot be located
 func (p *streamProjection) realign(event gemini.Event) (result gemini.Event, aligned bool) {
 	sent := p.sentText.String()
 	if event.Kind == gemini.EventThought {
@@ -220,13 +220,13 @@ func (p *streamProjection) realign(event gemini.Event) (result gemini.Event, ali
 }
 
 const (
-	// alignWindow 是重新定位时比较的已发出内容末尾的最大 rune 数
+	// alignWindow is the maximum number of trailing runes of sent content compared during realignment
 	alignWindow = 200
-	// alignMinimum 是认定为同一段内容的最短末尾 rune 数
+	// alignMinimum is the minimum trailing rune count required to identify matching content
 	alignMinimum = 8
 )
 
-// alignedLength 返回已发出内容的结尾在新快照中的 rune 位置：已发出内容仍是快照前缀时为其长度，否则取其末尾在快照中最接近原位置的匹配，没有匹配时 aligned 为 false
+// alignedLength returns the rune offset of the end of sent in snapshot: len(sent) if still a prefix, or the match of its tail closest to the original position; aligned is false if unmatched
 func alignedLength(sent, snapshot []rune) (position int, aligned bool) {
 	prefix := 0
 	for prefix < len(sent) && prefix < len(snapshot) && sent[prefix] == snapshot[prefix] {
@@ -257,26 +257,26 @@ func alignedLength(sent, snapshot []rune) (position int, aligned bool) {
 	return 0, false
 }
 
-// partialOutput 是上一次生成已发给客户端的内容，下一次生成接在它之后输出
+// partialOutput stores content already sent to the client on the previous attempt so the next attempt continues after it
 type partialOutput struct {
 	text    string
 	thought string
 }
 
-// resume 返回已发出的内容并恢复生成开始时的暂扣状态，暂扣的正文作废
+// resume returns already-emitted content and resets buffering/gating state to generation-start defaults, discarding held text
 func (p *streamProjection) resume() partialOutput {
 	fresh := newStreamProjection(p.bridge, p.includeThought)
 	p.bufferText, p.bufferThought, p.gateCalls, p.heldText = fresh.bufferText, fresh.bufferThought, fresh.gateCalls, ""
 	return partialOutput{text: p.sentText.String(), thought: p.sentThought.String()}
 }
 
-// assistantTurnStart 是转录末尾留出的助手轮开头
+// assistantTurnStart opens the assistant turn at the end of a transcript
 const assistantTurnStart = "<|im_start|>assistant\n"
 
-// resumeInstruction 是接着已发出内容生成时写在助手轮之前的系统说明
-const resumeInstruction = "上一次回答在输出途中被网络中断，下面的助手轮是已经发给用户的内容。从中断处的下一个字符接着写，不要重复已写内容，不要加任何说明。"
+// resumeInstruction is the system instruction placed before the assistant turn when resuming after already-emitted content
+const resumeInstruction = "The previous reply was interrupted by a network error mid-output; the assistant turn below contains what has already been sent to the user. Continue from the exact next character after the interruption without repeating what was already written or adding any explanation."
 
-// resumedPrompt 把已发出的正文写在提示词末尾的助手轮中，模型从中断处接着写
+// resumedPrompt places already-emitted text into the trailing assistant turn so the model continues from the interruption point
 func resumedPrompt(prompt, sent string) string {
 	prompt, transcript := strings.CutSuffix(prompt, assistantTurnStart)
 	if !transcript {
@@ -285,7 +285,7 @@ func resumedPrompt(prompt, sent string) string {
 	return prompt + "<|im_start|>system\n" + resumeInstruction + "\n<|im_end|>\n" + assistantTurnStart + sent
 }
 
-// correctedPrompt 把纠正说明作为系统块写在提示词末尾的助手轮之前，单条消息的提示词接在末尾
+// correctedPrompt inserts a correction note as a system block before the trailing assistant turn, or appends it to a single-message prompt
 func correctedPrompt(prompt, correction string) string {
 	if body, transcript := strings.CutSuffix(prompt, assistantTurnStart); transcript {
 		return body + "<|im_start|>system\n" + correction + "\n<|im_end|>\n" + assistantTurnStart
@@ -293,16 +293,16 @@ func correctedPrompt(prompt, correction string) string {
 	return prompt + "\n\n" + correction
 }
 
-// resumeAligner 去掉接续生成开头对已发出正文的复述
+// resumeAligner strips repeated prefixes of already-emitted text at the start of a resumed generation
 type resumeAligner struct {
 	sent    string
 	decided bool
 	skip    int
-	// held 是仍可能是复述而暂扣的快照
+	// held is a snapshot held while it might still be a repetition of already-emitted text
 	held string
 }
 
-// align 返回生成快照中接在已发出正文之后的部分，快照仍可能是复述时 ok 为 false
+// align returns the portion of snapshot following already-emitted text, or ok=false while snapshot might still be a repetition
 func (a *resumeAligner) align(snapshot string) (rest string, ok bool) {
 	if !a.decided {
 		if strings.Contains(a.sent, snapshot) {
@@ -314,7 +314,7 @@ func (a *resumeAligner) align(snapshot string) (rest string, ok bool) {
 	return snapshot[min(a.skip, len(snapshot)):], true
 }
 
-// decide 按快照开头与已发出正文结尾的重合确定跳过的长度
+// decide determines how many bytes to skip based on overlap between the end of sent text and start of snapshot
 func (a *resumeAligner) decide(snapshot string) {
 	a.decided = true
 	for size := min(len(a.sent), len(snapshot)); size >= alignMinimum && a.skip == 0; size-- {
@@ -324,7 +324,7 @@ func (a *resumeAligner) decide(snapshot string) {
 	}
 }
 
-// finish 在生成结束时结算暂扣的快照，返回其中接在已发出正文之后的部分
+// finish flushes any held snapshot when generation ends, returning the portion following already-emitted text
 func (a *resumeAligner) finish() string {
 	if a.decided || a.held == "" {
 		return ""
@@ -333,10 +333,10 @@ func (a *resumeAligner) finish() string {
 	return a.held[min(a.skip, len(a.held)):]
 }
 
-// partialCallPattern 匹配正文末尾可能是调用块开头前缀的部分
+// partialCallPattern matches a trailing substring that could be the prefix of a call block start marker
 var partialCallPattern = regexp.MustCompile(`\\?\[\s*(?:C(?:a(?:l(?:l\s*(?:\\?(?::[^\]\r\n\\]*\\?)?)?)?)?)?)?$|\\$`)
 
-// splitCallGate 把 sent 之后待输出的正文分为可以输出的部分与暂扣的尾部：代码以外出现调用块开头时从调用块起全部暂扣，前面有未闭合的反引号串时所在行写完才报告 call，其余情况立即报告；否则暂扣可能是调用块开头前缀的尾部与末尾空白
+// splitCallGate splits pending text after sent into safe-to-emit text and held tail: holds everything from a non-code call block start (reporting call once an unclosed backtick line finishes, or immediately otherwise), or holds a possible call-start prefix and trailing whitespace
 func splitCallGate(sent, text string) (safe string, held string, call bool) {
 	cut := len(text)
 	if callStartPattern.MatchString(text) {
@@ -353,19 +353,19 @@ func splitCallGate(sent, text string) (safe string, held string, call bool) {
 	return text[:cut], text[cut:], call
 }
 
-// sessionPolicy 是带会话键的请求在会话未登记或无法续接时的处理方式
+// sessionPolicy controls how a request with a session key behaves when the session is unregistered or cannot be continued
 type sessionPolicy int
 
 const (
-	// sessionCreate 在会话键未登记时新建会话并登记到该键
+	// sessionCreate creates a new session and registers it under the key if unregistered
 	sessionCreate sessionPolicy = iota
-	// sessionContinue 只续接已登记的会话
+	// sessionContinue only continues an already-registered session
 	sessionContinue
-	// sessionRebuild 续接已登记的会话，会话未登记或无法续接时在首个可见输出前以重建的完整历史新建会话
+	// sessionRebuild continues a registered session, or starts a new session with rebuilt full history before the first visible output if unregistered or lost
 	sessionRebuild
 )
 
-// previousResponsePolicy 返回只有会话标识的请求的处理方式：带 previous_response_id 时只续接已登记的会话
+// previousResponsePolicy returns the policy for requests identified only by session ID: continue only when previous_response_id is set
 func previousResponsePolicy(previousResponseID string) sessionPolicy {
 	if previousResponseID != "" {
 		return sessionContinue
@@ -406,7 +406,7 @@ func runGeneration(
 	return result, accountID, nil
 }
 
-// cancelledError 在管理端取消请求时把失败换成 499 取消错误，其余错误原样返回
+// cancelledError turns admin-cancelled request failures into a 499 error while leaving other errors unchanged
 func cancelledError(ctx context.Context, err error) error {
 	if err != nil && errors.Is(context.Cause(ctx), logging.ErrCancelled) {
 		return &gemini.ProtocolError{HTTPStatus: logging.StatusClientClosed, Message: logging.ErrCancelled.Error()}
@@ -414,12 +414,12 @@ func cancelledError(ctx context.Context, err error) error {
 	return err
 }
 
-// accountSessionError 把账号会话失效与续签失败改为写明账号原因的 503，客户端凭据错误只由本服务 API key 校验返回 401
+// accountSessionError turns account session expiration/refresh failures into a 503 naming the account reason; client credential errors only return 401 from API key validation
 func accountSessionError(err error) error {
 	if !errors.Is(err, gemini.ErrSignedOut) {
 		return err
 	}
-	return &gemini.ProtocolError{HTTPStatus: http.StatusServiceUnavailable, Message: "Gemini 账号会话失效：" + err.Error(), Retryable: true, Cause: err}
+	return &gemini.ProtocolError{HTTPStatus: http.StatusServiceUnavailable, Message: "Gemini account session expired: " + err.Error(), Retryable: true, Cause: err}
 }
 
 func runGenerationAttempts(
@@ -466,11 +466,11 @@ func runGenerationAttempts(
 	}
 
 	excludedAccountIDs := make(map[string]struct{})
-	// promptTokens 是新会话尝试因窗口不足失败时需要的输入 token 数，之后选号跳过上下文窗口装不下它的账号
+	// promptTokens holds the input token count when a new session attempt fails due to insufficient context window, so later selection skips accounts that cannot fit it
 	var promptTokens atomic.Int64
 	ctx = balancer.ContextWithPromptTokens(ctx, &promptTokens)
 	regenerated, regenerating := 0, false
-	// 声称工具不可用的回答只在首个可见输出前、还能在新会话重新生成时作废
+	// Replies claiming tools are unavailable are only discarded and regenerated in a new session before the first visible output
 	ctx = context.WithValue(ctx, correctableKey{}, func() bool {
 		return !visibleOutput() && regenerated < regenerations && (sessionKey == "" || newSession || rebuildable)
 	})
@@ -486,7 +486,7 @@ func runGenerationAttempts(
 	var resume partialOutput
 	lastAccountID := ""
 	var lastErr error
-	// recoverAccounts 在账号都因频率限制不可用且一分钟内恢复时等待恢复并重新选号，首个可见输出之后不等待
+	// recoverAccounts waits for recovery and resets selection if all accounts are rate-limited and recover within 1 minute (never after visible output)
 	recoverAccounts := func() bool {
 		if visibleOutput() || regenerated >= regenerations || !awaitAccountRecovery(ctx, pool, requestedModel) {
 			return false
@@ -496,7 +496,7 @@ func runGenerationAttempts(
 		clear(excludedAccountIDs)
 		return true
 	}
-	// attemptsLeft 判断还能继续选号，账号都已试过且最后的错误是频率限制时先等待恢复
+	// attemptsLeft reports whether another account selection attempt can proceed, waiting for recovery first if all accounts are exhausted by rate limits
 	attemptsLeft := func() bool {
 		if len(excludedAccountIDs) < availableAccounts || regenerating {
 			return true
@@ -508,7 +508,7 @@ func runGenerationAttempts(
 		if newSession {
 			selectionKey = ""
 		}
-		trace.SetStage("等待账号")
+		trace.SetStage("Waiting for account")
 		client, accountID, releaseRequest, err := pool.AcquireForModel(ctx, selectionKey, requestedModel, excludedAccountIDs)
 		if err != nil {
 			return generationResult{}, accountID, err
@@ -526,7 +526,7 @@ func runGenerationAttempts(
 					sessionKey, newSession, requestAttempts = "", true, availableAccounts
 					continue
 				}
-				return generationResult{}, accountID, &gemini.ProtocolError{HTTPStatus: 503, Message: fmt.Sprintf("会话所在账号 %s，会话没有保存的响应链，无法在其他账号续接", pool.AccountReason(ctx, accountID, requestedModel))}
+				return generationResult{}, accountID, &gemini.ProtocolError{HTTPStatus: 503, Message: fmt.Sprintf("Session's owning account %s and the session has no stored response chain to continue on another account", pool.AccountReason(ctx, accountID, requestedModel))}
 			}
 			if (lastErr == nil || upstreamStatus(lastErr) == http.StatusTooManyRequests) && recoverAccounts() {
 				continue
@@ -567,7 +567,7 @@ func runGenerationAttempts(
 		}
 		if tokens := accountContextTokens(err); tokens > int(promptTokens.Load()) {
 			promptTokens.Store(int64(tokens))
-			trace.Progress("WARN", accountID, "排除上下文窗口装不下请求的账号", "所需 tokens", tokens)
+			trace.Progress("WARN", accountID, "Excluding account whose context window cannot fit request", "required_tokens", tokens)
 		}
 		if ctx.Err() != nil {
 			return generationResult{}, accountID, err
@@ -647,7 +647,7 @@ func runGenerationAttempts(
 	return generationResult{}, lastAccountID, lastErr
 }
 
-// awaitAccountRecovery 在账号全部冷却且最早的账号在 modelRecoveryWindow 内恢复时等到恢复，返回是否等待完成
+// awaitAccountRecovery waits until the earliest cooling-down account recovers if within modelRecoveryWindow, returning whether waiting completed
 func awaitAccountRecovery(ctx context.Context, pool *balancer.AccountPool, modelID string) bool {
 	recoverAt := pool.RetryAfter(ctx, modelID)
 	wait := time.Until(recoverAt)
@@ -662,7 +662,7 @@ func awaitAccountRecovery(ctx context.Context, pool *balancer.AccountPool, model
 	}
 }
 
-// regenerations 是生成流中断、5xx、固定失败文字或输出不符合请求要求时重新生成的次数上限，优先换用其他账号，没有其他账号时回到失败的账号；客户端已收到内容时新的生成接在已发出内容之后
+// regenerations is the max retry count on stream drop, 5xx, upstream failure text, or output mismatch; prefers switching accounts and falls back to the failing account, resuming after already-emitted content if the client received output
 const regenerations = 3
 
 func runGenerationWithClient(
@@ -700,7 +700,7 @@ func runGenerationWithClient(
 		if !ok {
 			if !allowNewSession {
 				pool.ClearSession(sessionKey)
-				return generationResult{}, &gemini.ProtocolError{HTTPStatus: 400, Message: fmt.Sprintf("未知会话标识 %q", sessionKey)}
+				return generationResult{}, &gemini.ProtocolError{HTTPStatus: 400, Message: fmt.Sprintf("unknown session identifier %q", sessionKey)}
 			}
 			conversation = gemini.NewConversationState()
 			boundAccountID = accountID
@@ -711,7 +711,7 @@ func runGenerationWithClient(
 			branch = !conversations.isLatest(snapshot)
 		}
 		if boundAccountID != accountID {
-			return generationResult{}, &sessionAccountChangedError{err: &gemini.ProtocolError{HTTPStatus: 409, Message: "会话绑定账号已变化，请开始新会话"}}
+			return generationResult{}, &sessionAccountChangedError{err: &gemini.ProtocolError{HTTPStatus: 409, Message: "Session-bound account changed; please start a new session"}}
 		}
 	}
 	defer conversations.hold(existingCID)()
@@ -734,7 +734,7 @@ func runGenerationWithClient(
 	if contextWindow := client.ContextWindow(); contextWindow > 0 && promptTokens > contextWindow {
 		contextErr := &accountContextError{err: &gemini.ProtocolError{
 			HTTPStatus: 413,
-			Message:    fmt.Sprintf("账号上下文窗口为 %d tokens，当前请求需要 %d tokens", contextWindow, promptTokens),
+			Message:    fmt.Sprintf("Account context window is %d tokens, but this request requires %d tokens", contextWindow, promptTokens),
 		}}
 		if !continuation {
 			contextErr.tokens = promptTokens
@@ -882,7 +882,7 @@ func runGenerationWithClient(
 	if err != nil && len(bridge.Definitions) > 0 && ctx.Err() == nil && callsComplete(accumulator.Primary().Text) {
 		if _, calls, parseErr := bridge.Parse(accumulator.Primary().Text); parseErr == nil && len(calls) > 0 {
 			trace.AttemptFailed(accountID, upstreamStatus(err), err, false)
-			trace.Progress("WARN", accountID, "回答写完函数调用后上游出错，按已收到的调用正常结束", "原因", err.Error())
+			trace.Progress("WARN", accountID, "Upstream errored after complete function call; finishing normally with received calls", "reason", err.Error())
 			accumulator.FinishReason, err = gemini.FinishStop, nil
 		}
 	}
@@ -901,7 +901,7 @@ func runGenerationWithClient(
 			}
 		}
 		if !generatedImage {
-			return generationResult{}, &outputMismatchError{err: &gemini.ProtocolError{HTTPStatus: 502, Message: "Gemini Web 未返回生成图片", Retryable: true}}
+			return generationResult{}, &outputMismatchError{err: &gemini.ProtocolError{HTTPStatus: 502, Message: "Gemini Web returned no generated images", Retryable: true}}
 		}
 	}
 	primary := accumulator.Primary()
@@ -911,7 +911,7 @@ func runGenerationWithClient(
 		primary = accumulator.Primary()
 	}
 	if strings.TrimSpace(primary.Text) == "" && len(primary.Codes) == 0 && len(primary.Media) == 0 && (cutter == nil || cutter.matched == "") && !truncated {
-		return generationResult{}, &outputMismatchError{err: &gemini.ProtocolError{HTTPStatus: 502, Message: "Gemini Web 完成了回答但没有正文、代码、媒体或工具调用", Retryable: true}}
+		return generationResult{}, &outputMismatchError{err: &gemini.ProtocolError{HTTPStatus: 502, Message: "Gemini Web completed the reply with no text, code, media, or tool calls", Retryable: true}}
 	}
 	if (len(bridge.Definitions) > 0 || len(bridge.JSONSchema) > 0 || len(bridge.Enum) > 0) && !truncated {
 		_, calls, err := bridge.Parse(primary.Text)
@@ -920,7 +920,7 @@ func runGenerationWithClient(
 		}
 		correctable, _ := ctx.Value(correctableKey{}).(func() bool)
 		if len(bridge.Definitions) > 0 && len(calls) == 0 && !strings.EqualFold(strings.TrimSpace(bridge.Choice), "none") && correctable != nil && correctable() && misreportsTools(primary.Text) {
-			return generationResult{}, &outputMismatchError{err: &gemini.ProtocolError{HTTPStatus: 502, Message: "回答声称工具调用次数用尽或无法使用工具", Retryable: true}, correction: true}
+			return generationResult{}, &outputMismatchError{err: &gemini.ProtocolError{HTTPStatus: 502, Message: "Reply claimed tool call quota is exhausted or tools are unavailable", Retryable: true}, correction: true}
 		}
 		if err != nil {
 			return generationResult{}, &outputMismatchError{err: &gemini.ProtocolError{HTTPStatus: 502, Message: err.Error(), Retryable: true}}
@@ -989,7 +989,7 @@ func runGenerationWithClient(
 	return result, nil
 }
 
-// estimatedUsage 按已收到的正文、代码与思考的本地计数估算用量，生成图片按 Gemini API 图片模型的输出 token 数计入回答
+// estimatedUsage estimates usage from local token counts of received text, code, and thought, counting generated images at Gemini API image-model output token rates
 func estimatedUsage(accumulator *EventAccumulator, promptTokens int) *gemini.Usage {
 	primary := accumulator.Primary()
 	completionTokens := tokencount.Text(primary.Text)
@@ -1011,7 +1011,7 @@ func estimatedUsage(accumulator *EventAccumulator, promptTokens int) *gemini.Usa
 	}
 }
 
-// generatedImageTokens 返回一张生成图片按 Gemini 3.1 Flash Image 计的输出 token 数：长边不超过 512、1024、2048 像素分别为 747、1120、1680，更大为 2520，尺寸未知时按 1024
+// generatedImageTokens returns output tokens for a generated image per Gemini 3.1 Flash Image: 747, 1120, 1680 for longest side <= 512, 1024, 2048px, 2520 if larger, or 1024-tier if dimensions unknown
 func generatedImageTokens(width, height int) int {
 	switch side := max(width, height); {
 	case side == 0 || side > 512 && side <= 1024:
@@ -1024,10 +1024,10 @@ func generatedImageTokens(width, height int) int {
 	return 2520
 }
 
-// videoSegmentSeconds 是 Create video 每次生成的视频时长
+// videoSegmentSeconds is the duration of each video generated by Create video
 const videoSegmentSeconds = 10
 
-// generatedVideoTokens 返回一段生成视频按 Gemini Omni 1.2 Flash 计的输出 token 数：短边不超过 360、720、1080 像素时每秒分别为 1931、5792、8688，更大为 17376，尺寸未知时按 720
+// generatedVideoTokens returns output tokens for a generated video per Gemini Omni 1.2 Flash: 1931, 5792, 8688 tokens/sec for shortest side <= 360, 720, 1080px, 17376 if larger, or 720p rate if dimensions unknown
 func generatedVideoTokens(width, height int) int {
 	perSecond := 17376
 	switch side := min(width, height); {
@@ -1071,7 +1071,7 @@ func isSessionAccountChanged(err error) bool {
 	return errors.As(err, &changed)
 }
 
-// accountContextTokens 返回新会话尝试因账号上下文窗口不足失败时需要的输入 token 数，其余错误为 0
+// accountContextTokens returns the required input token count when a new session attempt failed for insufficient account context window, or 0 otherwise
 func accountContextTokens(err error) int {
 	var contextErr *accountContextError
 	if errors.As(err, &contextErr) {
@@ -1080,7 +1080,7 @@ func accountContextTokens(err error) int {
 	return 0
 }
 
-// publicModelID 返回响应中的模型 ID：别名取映射目标，改名前的旧 ID 取当前 ID，gemini-default 在各就绪账号（没有账号时为访客会话）的默认模型相同时取该模型
+// publicModelID returns the public response model ID: mapped target for aliases, current ID for pre-rename IDs, or the shared default model when all ready accounts (or guest) share the same default
 func publicModelID(pool *balancer.AccountPool, requested string) string {
 	id := gemini.CanonicalModelID(config.MapModel(requested))
 	if id != gemini.DefaultModelID {
@@ -1107,7 +1107,7 @@ func publicModelID(pool *balancer.AccountPool, requested string) string {
 	return cmp.Or(resolved, id)
 }
 
-// actualProviderModel 返回上游实际回答的模型 ID：变体模型通过核对时取该变体的型号，其余按上游给出的模型名与 hash 在账号目录中查找
+// actualProviderModel returns the upstream model ID that actually served the reply: variant ID if verified, otherwise looked up in the account catalog by upstream model name or hash
 func actualProviderModel(client *gemini.Client, requested gemini.Model, metadata *gemini.EventMetadataData) string {
 	requestedModel := requested.ID
 	if metadata == nil {
@@ -1135,7 +1135,7 @@ func actualProviderModel(client *gemini.Client, requested gemini.Model, metadata
 	return requestedModel
 }
 
-// usageLimitError 判断错误是否为官网用量上限 1037 或用量用满后的模型降级，此时先读取账号用量再按其重置时刻冷却
+// usageLimitError reports whether an error is upstream usage limit 1037 or post-quota model downgrade, triggering usage fetch and reset-time cooldown
 func usageLimitError(err error) bool {
 	var protocolErr *gemini.ProtocolError
 	return errors.As(err, &protocolErr) && protocolErr.Code == 1037 || errors.Is(err, gemini.ErrModelMismatch)

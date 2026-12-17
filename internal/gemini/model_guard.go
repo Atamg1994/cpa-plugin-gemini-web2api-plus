@@ -7,10 +7,10 @@ import (
 	"time"
 )
 
-// ErrModelMismatch 表示上游实际回答的模型与请求的模型不同，常见于该模型额度用尽后的降级
-var ErrModelMismatch = errors.New("官网改用了其他模型回答")
+// ErrModelMismatch indicates that upstream responded with a different model than requested, typically due to downgrade after quota exhaustion.
+var ErrModelMismatch = errors.New("Gemini Web switched to a different model")
 
-// modelGuard 在公开任何上游事件前确认实际回答的模型，视频生成在未收到成品视频前同时暂存事件以识别额度用尽、文字拒答与没有视频的文字回答
+// modelGuard verifies the actual serving model before exposing any upstream event; for video generation, it also buffers events until a finished video arrives so quota exhaustion, text refusals, and text-only replies are detected.
 type modelGuard struct {
 	expected     Model
 	emit         func(Event) error
@@ -20,7 +20,7 @@ type modelGuard struct {
 	text         string
 	limitNotice  string
 	failureReply bool
-	// blockNotice 表示正文中出现过按输入拦截的过滤提示
+	// blockNotice indicates that an input-block filter notice appeared in the text body.
 	blockNotice  bool
 	hasVideo     bool
 	videoChecked bool
@@ -72,7 +72,7 @@ func (g *modelGuard) Emit(event Event) error {
 	return nil
 }
 
-// observeVideoEvent 记录视频生成响应的正文、额度提示、失败回复标记与成品视频事件
+// observeVideoEvent records body text, quota notices, failure-reply flags, and finished video events for video generation responses.
 func (g *modelGuard) observeVideoEvent(event Event) {
 	switch {
 	case event.Kind == EventText && event.Candidate == 0:
@@ -92,7 +92,7 @@ func (g *modelGuard) observeVideoEvent(event Event) {
 	}
 }
 
-// checkVideoReply 在视频生成没有产出成品视频时识别额度用尽、限流、文字拒答与其他文字回答，按输入拦截的回答交给 failureTextGuard 返回输入拒绝
+// checkVideoReply detects quota exhaustion, rate limiting, text refusals, or text-only replies when video generation produces no video; input-blocked replies are left to failureTextGuard to return an input-block error.
 func (g *modelGuard) checkVideoReply() error {
 	switch {
 	case g.hasVideo, g.blockNotice && g.failureReply && !isFailureText(g.text):
@@ -105,7 +105,7 @@ func (g *modelGuard) checkVideoReply() error {
 	return noVideoError(g.text)
 }
 
-// flush 把暂存事件按到达顺序转发给下游
+// flush forwards buffered events downstream in arrival order.
 func (g *modelGuard) flush() error {
 	pending := g.pending
 	g.pending = nil
@@ -128,7 +128,7 @@ func (g *modelGuard) Complete() error {
 		return &ProtocolError{
 			HTTPStatus: 502,
 			Code:       502,
-			Message:    fmt.Sprintf("官网回答没有标明实际回答的模型，请求的模型是 %s", g.expected.ID),
+			Message:    fmt.Sprintf("Gemini Web response did not identify the serving model (requested %s)", g.expected.ID),
 			Retryable:  true,
 		}
 	}
@@ -143,7 +143,7 @@ func (g *modelGuard) Emitted() bool {
 	return g.emitted
 }
 
-// ServedBy 报告上游元数据是否表明回答来自该模型：变体模型的响应带账号默认模型的 hash，按型号名核对，上游在 Low 以外的思考强度下于型号名后加档位名（如 4 Neon High）
+// ServedBy reports whether upstream metadata indicates the reply came from this model: variant model responses carry the account default model hash and are matched by model name, where upstream appends the effort label for thinking levels other than Low (e.g., 4 Neon High).
 func (m Model) ServedBy(metadata EventMetadataData) bool {
 	if m.Variant == "" {
 		return metadata.ModelHash == m.Hash
@@ -163,7 +163,7 @@ func modelMismatchError(expected Model, actual EventMetadataData) *ProtocolError
 	err := &ProtocolError{
 		HTTPStatus: 502,
 		Code:       502,
-		Message:    fmt.Sprintf("官网改用 %s 回答，请求的模型是 %s", actualName, expected.ID),
+		Message:    fmt.Sprintf("Gemini Web switched to %s instead of requested model %s", actualName, expected.ID),
 		Retryable:  true,
 		Cause:      ErrModelMismatch,
 	}

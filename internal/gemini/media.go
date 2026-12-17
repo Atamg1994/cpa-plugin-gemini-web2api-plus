@@ -21,14 +21,14 @@ import (
 
 const (
 	maxMediaRedirects = 5
-	// mediaPartialMaxAttempts 是媒体下载连续返回 206（仍在转码）时的最大请求次数，含首次请求
+	// mediaPartialMaxAttempts is the maximum number of requests when media download keeps returning HTTP 206 (still transcoding), including the first attempt.
 	mediaPartialMaxAttempts = 12
 )
 
-// mediaPartialPollInterval 是媒体下载返回 206 时的轮询等待间隔
+// mediaPartialPollInterval is the polling wait interval when media download returns HTTP 206.
 var mediaPartialPollInterval = 10 * time.Second
 
-// FetchMedia 使用账号固定身份和 Cookie 下载媒体内容，生成媒体的首跳地址带上账号在多账号 Cookie 中的序号；遇 206 转码中按间隔轮询直到 200 或达到次数上限
+// FetchMedia downloads media using the account's fixed identity and cookies, appending authuser for multi-account cookies on the first hop of generated media; on HTTP 206 (transcoding), it polls at intervals until HTTP 200 or the attempt limit.
 func (c *Client) FetchMedia(ctx context.Context, mediaURL string) ([]byte, error) {
 	initialURL, err := url.Parse(mediaURL)
 	if err != nil {
@@ -44,9 +44,9 @@ func (c *Client) FetchMedia(ctx context.Context, mediaURL string) ([]byte, error
 			return body, err
 		}
 		if attempt >= mediaPartialMaxAttempts {
-			return nil, retryableProtocolError(fmt.Sprintf("官网生成的媒体仍在转码（连续 %d 次返回 HTTP 206），暂无法下载，请稍后重试", mediaPartialMaxAttempts), nil)
+			return nil, retryableProtocolError(fmt.Sprintf("generated media is still transcoding (HTTP 206 %d times in a row); cannot download yet, please retry later", mediaPartialMaxAttempts), nil)
 		}
-		logging.FromContext(ctx).Stage("生成媒体仍在转码，等待重试下载", "次数", attempt)
+		logging.FromContext(ctx).Stage("generated media still transcoding, waiting to retry download", "attempt", attempt)
 		timer := time.NewTimer(mediaPartialPollInterval)
 		select {
 		case <-ctx.Done():
@@ -57,7 +57,7 @@ func (c *Client) FetchMedia(ctx context.Context, mediaURL string) ([]byte, error
 	}
 }
 
-// fetchMediaOnce 沿重定向与中继链下载一次媒体内容，响应为 206 时关闭连接并返回 partial 为真
+// fetchMediaOnce downloads media across redirects and relay hops once; on HTTP 206 it closes the connection and returns partial=true.
 func (c *Client) fetchMediaOnce(ctx context.Context, initialURL *url.URL, generatedMedia bool) ([]byte, bool, error) {
 	currentURL := initialURL
 	for redirects := 0; redirects <= maxMediaRedirects; redirects++ {
@@ -91,7 +91,7 @@ func (c *Client) fetchMediaOnce(ctx context.Context, initialURL *url.URL, genera
 
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
-			return nil, false, transportProtocolError("下载媒体", err)
+			return nil, false, transportProtocolError("downloading media", err)
 		}
 		if err := c.absorbResponseCookies(req.URL, resp); err != nil {
 			resp.Body.Close()
@@ -101,7 +101,7 @@ func (c *Client) fetchMediaOnce(ctx context.Context, initialURL *url.URL, genera
 			location := resp.Header.Get("Location")
 			resp.Body.Close()
 			if location == "" {
-				return nil, false, fmt.Errorf("下载媒体时重定向没有目标地址")
+				return nil, false, fmt.Errorf("media redirect missing Location header")
 			}
 			nextURL, err := currentURL.Parse(location)
 			if err != nil {
@@ -116,12 +116,12 @@ func (c *Client) fetchMediaOnce(ctx context.Context, initialURL *url.URL, genera
 		}
 		if resp.StatusCode != http.StatusOK {
 			resp.Body.Close()
-			return nil, false, responseStatusError(resp, "下载媒体")
+			return nil, false, responseStatusError(resp, "downloading media")
 		}
 		body, err := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		if err != nil {
-			return nil, false, retryableProtocolError("下载媒体时读取内容失败", err)
+			return nil, false, retryableProtocolError("failed to read media response body", err)
 		}
 		contentType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 		if generatedMedia && contentType == "text/plain" {
@@ -134,10 +134,10 @@ func (c *Client) fetchMediaOnce(ctx context.Context, initialURL *url.URL, genera
 		}
 		return body, false, nil
 	}
-	return nil, false, fmt.Errorf("下载媒体时重定向次数过多")
+	return nil, false, fmt.Errorf("too many redirects while downloading media")
 }
 
-// FetchRemoteMedia 以账号的浏览器身份与出口、不带账号 Cookie 下载客户端给出的媒体地址，每条连接只连向解析后检查过的公网地址，声明或读到的大小超过 limit 时返回错误
+// FetchRemoteMedia downloads a client-supplied media URL using the account's browser identity and egress proxy without account cookies, resolving and validating public IPs before each connection and rejecting declared or read sizes exceeding limit.
 func (c *Client) FetchRemoteMedia(ctx context.Context, mediaURL string, limit int64) ([]byte, error) {
 	currentURL, err := url.Parse(mediaURL)
 	if err != nil {
@@ -161,7 +161,7 @@ func (c *Client) FetchRemoteMedia(ctx context.Context, mediaURL string, limit in
 			location := resp.Header.Get("Location")
 			resp.Body.Close()
 			if currentURL, err = currentURL.Parse(location); err != nil || location == "" {
-				return nil, fmt.Errorf("重定向没有有效的 Location: %q", location)
+				return nil, fmt.Errorf("redirect missing valid Location: %q", location)
 			}
 			continue
 		}
@@ -170,21 +170,21 @@ func (c *Client) FetchRemoteMedia(ctx context.Context, mediaURL string, limit in
 			return nil, fmt.Errorf("HTTP %s", resp.Status)
 		}
 		if resp.ContentLength > limit {
-			return nil, fmt.Errorf("文件超过 %d 字节", limit)
+			return nil, fmt.Errorf("file exceeds %d bytes", limit)
 		}
 		data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 		if err != nil {
 			return nil, err
 		}
 		if int64(len(data)) > limit {
-			return nil, fmt.Errorf("文件超过 %d 字节", limit)
+			return nil, fmt.Errorf("file exceeds %d bytes", limit)
 		}
 		return data, nil
 	}
-	return nil, fmt.Errorf("重定向超过 %d 次", maxMediaRedirects)
+	return nil, fmt.Errorf("exceeded %d redirects", maxMediaRedirects)
 }
 
-// newMediaClient 创建下载客户端给出的媒体地址的客户端：请求身份与代理和账号相同，不带 Cookie，建立连接前解析目标主机，只连接检查过的公网地址，经代理时按该地址建隧道
+// newMediaClient creates an HTTP client for fetching client-supplied media URLs: shares the account's request identity and proxy without cookies, resolves target hosts before connecting, only connects to validated public IPs, and tunnels via proxy to the resolved IP.
 func newMediaClient(idle time.Duration, proxyURL string, major int) (tls_client.HttpClient, error) {
 	tunnel, err := NewHTTPClient(idle, proxyURL, major)
 	if err != nil {
@@ -219,7 +219,7 @@ func newMediaClient(idle time.Duration, proxyURL string, major int) (tls_client.
 	return &idleClient{HttpClient: client, idle: idle}, nil
 }
 
-// idleClient 是请求连续 idle 没有收发数据时取消的 tls-client 客户端
+// idleClient wraps a tls-client HttpClient to cancel requests after continuous idle with no I/O.
 type idleClient struct {
 	tls_client.HttpClient
 	idle time.Duration
@@ -229,7 +229,7 @@ func (c *idleClient) Do(req *http.Request) (*http.Response, error) {
 	return doIdle(c.HttpClient.Do, req, c.idle)
 }
 
-// publicAddress 解析 host 并返回第一个地址，解析结果含本机、私网、CGNAT、链路本地、组播或未指定地址时返回错误
+// publicAddress resolves host and returns the first IP, failing if any resolved address is loopback, private, CGNAT, link-local, multicast, or unspecified.
 func publicAddress(ctx context.Context, host string) (netip.Addr, error) {
 	addresses, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 	if err != nil {
@@ -237,13 +237,13 @@ func publicAddress(ctx context.Context, host string) (netip.Addr, error) {
 	}
 	for _, address := range addresses {
 		if IsDisallowedRemoteIP(address) {
-			return netip.Addr{}, fmt.Errorf("主机 %s 解析到非公网地址 %s", host, address.Unmap())
+			return netip.Addr{}, fmt.Errorf("host %s resolved to non-public address %s", host, address.Unmap())
 		}
 	}
 	return addresses[0].Unmap(), nil
 }
 
-// generatedMediaHeaderOrder 是 Chrome 稳定版页面 fetch 生成图下载链各跳的请求头顺序
+// generatedMediaHeaderOrder is the Chrome stable header order for fetching hops in the generated image download chain.
 var generatedMediaHeaderOrder = []string{
 	"sec-ch-ua-full-version-list", "sec-ch-ua-platform", "sec-ch-ua", "sec-ch-ua-bitness",
 	"sec-ch-ua-model", "sec-ch-ua-mobile", "sec-ch-ua-form-factors", "sec-ch-ua-wow64",
@@ -253,7 +253,7 @@ var generatedMediaHeaderOrder = []string{
 	"accept-encoding", "accept-language", "cookie", "priority",
 }
 
-// prepareGeneratedMediaURL 对齐 Gemini 页面生成媒体的 fetch 请求，生成图预览链补 =s1024-rj 尺寸
+// prepareGeneratedMediaURL aligns generated media URLs with Gemini Web's fetch request, appending =s1024-rj size parameter for generated image preview links.
 func prepareGeneratedMediaURL(mediaURL *url.URL) bool {
 	if mediaURL.Scheme != "https" {
 		return false
@@ -273,21 +273,21 @@ func prepareGeneratedMediaURL(mediaURL *url.URL) bool {
 	return true
 }
 
-// parseGeneratedMediaRelay 解析生成图下载链返回的下一跳
+// parseGeneratedMediaRelay parses the next-hop URL returned by the generated image download chain.
 func parseGeneratedMediaRelay(body []byte) (*url.URL, error) {
 	nextURL, err := url.Parse(strings.TrimSpace(string(body)))
 	if err != nil {
-		return nil, fmt.Errorf("解析生成媒体的地址: %w", err)
+		return nil, fmt.Errorf("parse generated media URL: %w", err)
 	}
 	host := nextURL.Hostname()
 	allowedHost := host == "lh3.googleusercontent.com" || host == "lh3.google.com" || strings.HasSuffix(host, ".usercontent.google.com")
 	if nextURL.Scheme != "https" || !allowedHost || !strings.HasPrefix(nextURL.Path, "/rd-gg-dl/") && !strings.HasPrefix(nextURL.Path, "/rd-gg/") {
-		return nil, fmt.Errorf("官网返回的生成媒体地址无法识别")
+		return nil, fmt.Errorf("unrecognized generated media URL returned by Gemini Web")
 	}
 	return nextURL, nil
 }
 
-// imageDownload 是官网“下载原图”请求 c8o8Fe 所需的生成图条目、会话标识与页面状态
+// imageDownload holds the generated image entry, conversation IDs, and page state needed for the c8o8Fe "download original image" RPC.
 type imageDownload struct {
 	entry         []any
 	cid           string
@@ -300,7 +300,7 @@ type imageDownload struct {
 	temporaryChat bool
 }
 
-// FetchMediaContent 下载媒体内容，生成图片按官网“下载原图”取推荐尺寸原图
+// FetchMediaContent downloads media content, using the web "download original image" flow to fetch the recommended-size original for generated images.
 func (c *Client) FetchMediaContent(ctx context.Context, media Media) ([]byte, error) {
 	if media.download == nil {
 		return c.FetchMedia(ctx, media.URL)
@@ -322,12 +322,12 @@ func (c *Client) FetchMediaContent(ctx context.Context, media Media) ([]byte, er
 	}
 	downloadURL, ok := stringAt(result, 0)
 	if !ok || downloadURL == "" {
-		return nil, fmt.Errorf("官网没有返回原图下载地址")
+		return nil, fmt.Errorf("Gemini Web did not return an original image download URL")
 	}
 	return c.FetchMedia(ctx, downloadURL+"=d-I")
 }
 
-// payload 按页面逐字段重建图片条目：令牌、占位链接与变体号、类别与名称与标志与生成器与思维签名、artifact ID 与图片 ID，末尾为网页来源、Temporary Chat 状态与推荐尺寸
+// payload reconstructs the image entry field by field like the web page: token, placeholder URL and variant, category/name/flag/generator/thought-signature, artifact ID and image ID, followed by web source, Temporary Chat flag, and recommended size.
 func (d imageDownload) payload() (string, error) {
 	token, _ := stringAt(d.entry, 0, 3, 5)
 	placeholder, _ := stringAt(d.entry, 1, 0)
@@ -366,7 +366,7 @@ func (d imageDownload) payload() (string, error) {
 	return pageJSON([]any{image, []any{d.rid, d.rcid, d.cid, nil, imageID}, 1, temporaryChat, 1})
 }
 
-// jspbBooleans 返回把布尔值序列化为 1、0 的副本，与页面 JSPB 序列化一致
+// jspbBooleans returns a copy with booleans serialized as 1 and 0 to match JSPB serialization on the page.
 func jspbBooleans(value any) any {
 	switch typed := value.(type) {
 	case bool:
@@ -385,7 +385,7 @@ func jspbBooleans(value any) any {
 	}
 }
 
-// generatedImageID 按页面规则由 RCID、变体号与图片序号算出 16 位图片 ID，也用于下载文件名
+// generatedImageID computes the 16-character image ID (also used for download filenames) from RCID, variant, and image index per page rules.
 func generatedImageID(rcid string, variant, index int) string {
 	var hash int32
 	for _, unit := range utf16.Encode([]rune(fmt.Sprintf("%s_%d_%d", rcid, variant, index))) {

@@ -5,21 +5,21 @@ import (
 	"slices"
 )
 
-// requestAccountContextKey 是请求上下文中指定处理账号的键
+// requestAccountContextKey is the context key for the explicitly requested account.
 type requestAccountContextKey struct{}
 
-// ContextWithAccount 返回指定处理账号的上下文，账号池只在该账号上选号
+// ContextWithAccount returns a context pinned to the specified account ID so the pool selects only that account.
 func ContextWithAccount(ctx context.Context, accountID string) context.Context {
 	return context.WithValue(ctx, requestAccountContextKey{}, accountID)
 }
 
-// requestAccount 返回请求指定的处理账号，没有指定时为空
+// requestAccount returns the account specified by the request, or empty if none.
 func requestAccount(ctx context.Context) string {
 	accountID, _ := ctx.Value(requestAccountContextKey{}).(string)
 	return accountID
 }
 
-// AccountAllowed 报告账号是否存在，以及请求所用 API key 是否可以使用它
+// AccountAllowed reports whether the account exists and whether the request's API key is permitted to use it.
 func (p *AccountPool) AccountAllowed(ctx context.Context, accountID string) (exists bool, allowed bool) {
 	key, _ := ctx.Value(apiKeyContextKey{}).(string)
 	p.mu.Lock()

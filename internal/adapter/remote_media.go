@@ -11,21 +11,21 @@ import (
 )
 
 const (
-	// remoteImageUploadLimit 是消息内联远程图片下载的内存上限（50 MiB）
+	// remoteImageUploadLimit is the memory limit for downloading inline remote images in messages (50 MiB)
 	remoteImageUploadLimit = 50 << 20
-	// remoteMediaUploadLimit 是消息内联远程音视频/文档下载的内存上限（100 MiB）
+	// remoteMediaUploadLimit is the memory limit for downloading inline remote audio/video/documents in messages (100 MiB)
 	remoteMediaUploadLimit = 100 << 20
 )
 
-// errNoMediaClient 表示没有就绪账号可以下载远程媒体
-var errNoMediaClient = errors.New("没有就绪账号可以下载远程媒体")
+// errNoMediaClient indicates no ready account is available to download remote media
+var errNoMediaClient = errors.New("no ready account available to download remote media")
 
-// fetchRemoteImage 下载客户端给出的 http(s) 图片地址，只连接公网地址，限制单图不超过 remoteImageUploadLimit
+// fetchRemoteImage downloads a client-supplied http(s) image URL over public addresses only, bounded by remoteImageUploadLimit
 func fetchRemoteImage(ctx context.Context, client *gemini.Client, rawURL string) ([]byte, error) {
 	return fetchRemoteMediaWithLimit(ctx, client, rawURL, remoteImageUploadLimit)
 }
 
-// fetchRemoteMedia 经 client 的浏览器身份与出口下载客户端给出的 http(s) 媒体地址，只连接公网地址，大小不超过 remoteMediaUploadLimit
+// fetchRemoteMedia downloads a client-supplied http(s) media URL via client's browser identity and egress over public addresses only, bounded by remoteMediaUploadLimit
 func fetchRemoteMedia(ctx context.Context, client *gemini.Client, rawURL string) ([]byte, error) {
 	return fetchRemoteMediaWithLimit(ctx, client, rawURL, remoteMediaUploadLimit)
 }
@@ -36,14 +36,15 @@ func fetchRemoteMediaWithLimit(ctx context.Context, client *gemini.Client, rawUR
 		return nil, err
 	}
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
-		return nil, fmt.Errorf("媒体地址必须是 http 或 https: %s", rawURL)
+		return nil, fmt.Errorf("media URL must use http or https: %s", rawURL)
 	}
 	if client == nil {
 		return nil, errNoMediaClient
 	}
 	return client.FetchRemoteMedia(ctx, rawURL, limit)
 }
-// countClient 返回第一个就绪账号的客户端，计数入口用它下载远程媒体
+
+// countClient returns the client of the first ready account, used by token-counting endpoints to download remote media
 func countClient(pool *balancer.AccountPool) *gemini.Client {
 	for _, account := range pool.CatalogAccounts() {
 		if account.Ready {

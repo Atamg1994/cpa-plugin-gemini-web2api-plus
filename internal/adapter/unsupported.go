@@ -10,7 +10,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// UnavailableOpenAIHandler 处理 Gemini Web 没有对应能力的 OpenAI 端点，按官方模型不可用错误返回 404 model_not_found
+// UnavailableOpenAIHandler handles OpenAI endpoints lacking Gemini Web support, returning 404 model_not_found matching the official error format
 func UnavailableOpenAIHandler(protocol string, capability string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var request struct {
@@ -28,7 +28,7 @@ func UnavailableOpenAIHandler(protocol string, capability string) gin.HandlerFun
 	}
 }
 
-// GeminiLiveHandler 处理 Gemini Live API 的 BidiGenerateContent 连接，Gemini Web 没有该能力时返回 404 NOT_FOUND
+// GeminiLiveHandler handles Gemini Live API BidiGenerateContent connections, returning 404 NOT_FOUND when unsupported by Gemini Web
 func GeminiLiveHandler(c *gin.Context) {
 	logging.FromContext(c.Request.Context()).Begin("live", "", true, 0, 0)
 	writeGeminiError(c, http.StatusNotFound, "NOT_FOUND", fmt.Sprintf(

@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Gemini-Web2API 插件控制台 · CLIProxyAPI</title>
+<title>Gemini-Web2API Plugin Console · CLIProxyAPI</title>
 <style>
   :root {
     --bg-base: #060913;
@@ -486,86 +486,86 @@
   <header class="top-header">
     <div>
       <div class="brand-row">
-        <h1>Gemini-Web2API 插件控制台</h1>
-        <span id="stateBadge" class="badge"><span class="status-dot"></span>加载中</span>
-        <span id="guestBadge" class="badge accent">访客会话: 检测中</span>
-        <button id="guestRelaunchBtn" class="secondary sm" onclick="relaunchGuestSession()" style="padding:3px 9px; font-size:11px;">重启访客</button>
-        <button id="guestStopBtn" class="secondary sm" onclick="stopGuestSession()" style="padding:3px 9px; font-size:11px;">停止访客</button>
+        <h1>Gemini-Web2API Plugin Console</h1>
+        <span id="stateBadge" class="badge"><span class="status-dot"></span>Loading</span>
+        <span id="guestBadge" class="badge accent">Guest Session: Checking</span>
+        <button id="guestRelaunchBtn" class="secondary sm" onclick="relaunchGuestSession()" style="padding:3px 9px; font-size:11px;">Relaunch Guest</button>
+        <button id="guestStopBtn" class="secondary sm" onclick="stopGuestSession()" style="padding:3px 9px; font-size:11px;">Stop Guest</button>
       </div>
       <div class="subtitle">
-        Google Gemini Web (gemini.google.com) · Chrome TLS 指纹与 Cookie/OAuth 自动轮换 · 原生支持 OpenAI / Responses / Claude / Gemini / Imagen / Veo
+        Google Gemini Web (gemini.google.com) · Chrome TLS fingerprint &amp; automatic Cookie/OAuth rotation · Native OpenAI / Responses / Claude / Gemini / Imagen / Veo
       </div>
     </div>
     <div class="auth-bar">
-      <span id="keyStatusBadge" class="badge warning">未填入管理密钥</span>
-      <input type="password" id="mgmtKey" placeholder="输入 CPA 管理密钥" style="width: 240px;" oninput="onKeyInputChanged()" />
-      <button onclick="saveKeyAndReload()">保存密钥</button>
+      <span id="keyStatusBadge" class="badge warning">Management Key Missing</span>
+      <input type="password" id="mgmtKey" placeholder="Enter CPA management key" style="width: 240px;" oninput="onKeyInputChanged()" />
+      <button onclick="saveKeyAndReload()">Save Key</button>
     </div>
   </header>
 
   <div class="stats-grid">
     <div class="glass-card stat-card">
       <div class="stat-header">
-        <span>生成服务状态</span>
+        <span>Service Status</span>
         <span class="status-dot" id="statStateDot" style="color:var(--success);"></span>
       </div>
       <div class="stat-value" id="statState">-</div>
       <div class="stat-footer">
-        <button id="serviceToggleBtn" class="success sm" onclick="toggleService()" style="width:100%;">启动服务</button>
+        <button id="serviceToggleBtn" class="success sm" onclick="toggleService()" style="width:100%;">Start Service</button>
       </div>
     </div>
 
     <div class="glass-card stat-card">
       <div class="stat-header">
-        <span>就绪 / 总账户数</span>
+        <span>Ready / Total Accounts</span>
       </div>
       <div class="stat-value" id="statAccounts">0 / 0</div>
       <div class="stat-footer">
-        <button class="secondary sm" onclick="syncAuthFiles()" style="width:100%;">同步至 CPA 凭证目录</button>
+        <button class="secondary sm" onclick="syncAuthFiles()" style="width:100%;">Sync to CPA Auth Dir</button>
       </div>
     </div>
 
     <div class="glass-card stat-card">
       <div class="stat-header">
-        <span>已发现 Gemini 模型</span>
+        <span>Discovered Gemini Models</span>
       </div>
       <div class="stat-value" id="statModels">0</div>
-      <div class="stat-footer">含 Nano Banana 2、Veo、Deep Research 等</div>
+      <div class="stat-footer">Includes Nano Banana 2, Veo, Deep Research, etc.</div>
     </div>
 
     <div class="glass-card stat-card">
       <div class="stat-header">
-        <span>冷却中 / 需重登账户</span>
+        <span>Cooldown / Auth Required</span>
       </div>
       <div class="stat-value" id="statCooldown">0 / 0</div>
-      <div class="stat-footer">支持按单账号查看结束时间并单独解除</div>
+      <div class="stat-footer">View recovery times and clear cooldowns per account</div>
     </div>
   </div>
 
   <div class="glass-card">
     <div class="section-header">
-      <h2 class="section-title">添加 / 登录 Google Gemini Web 账户</h2>
-      <span style="font-size:12px; color:var(--muted);">支持本机 Chrome 独立窗口登录（自动关闭并入库）或粘贴 Cookie 导入</span>
+      <h2 class="section-title">Add / Sign In Google Gemini Web Account</h2>
+      <span style="font-size:12px; color:var(--muted);">Launch an isolated local Chrome window (auto-closes &amp; saves) or paste Cookie / StorageState</span>
     </div>
 
     <div class="login-grid">
       <div class="method-panel recommended">
         <div>
           <div class="method-title">
-            <span>方式一：本机 Chrome 独立窗口一键登录</span>
-            <span class="badge success">推荐 · 自动提取无需手抓包</span>
+            <span>Method 1: One-Click Local Chrome Login</span>
+            <span class="badge success">Recommended · Auto Capture</span>
           </div>
           <div id="chromeLoginHint" class="method-desc">
-            将启动隔离的本机 Chrome 无痕窗口（使用独立临时目录，不读取本机已有浏览器数据），您在窗口中登录 Google 账号后插件会自动提取凭证并关闭窗口。
+            Launches an isolated local Chrome incognito window (using a separate temporary profile without touching your existing browser data). After you sign in to Google, credentials are captured automatically and the window closes.
           </div>
           <div style="margin-bottom: 12px;">
-            <label class="field-label" for="chromeLoginProxy">登录专属单账户代理（可选，留空则使用全局或直连）</label>
-            <input type="text" id="chromeLoginProxy" placeholder="例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" style="width:100%;" />
+            <label class="field-label" for="chromeLoginProxy">Dedicated Per-Account Login Proxy (optional; leave blank for global/direct)</label>
+            <input type="text" id="chromeLoginProxy" placeholder="e.g. http://127.0.0.1:7890 or socks5://127.0.0.1:1080" style="width:100%;" />
           </div>
         </div>
         <div class="row" style="margin-top:4px;">
           <button id="chromeLoginBtn" class="success" onclick="loginWithChromeBrowser()" style="width:100%; padding:10px 16px; font-weight:600;">
-            🌐 启动本机 Chrome 无痕登录
+            🌐 Launch Local Chrome Incognito Login
           </button>
         </div>
       </div>
@@ -573,23 +573,23 @@
       <div class="method-panel">
         <div>
           <div class="method-title">
-            <span>方式二：手动粘贴 Cookie / StorageState 导入</span>
-            <span class="badge">适用于无桌面 / 远程服务器</span>
+            <span>Method 2: Paste Cookie / StorageState Import</span>
+            <span class="badge">For Headless / Remote Servers</span>
           </div>
           <div class="method-desc">
-            支持粘贴请求头 Cookie（含 SAPISID 与 __Secure-1PSID）、Cookie-Editor JSON、Netscape cookies.txt 或 storage-state.json。
+            Paste Cookie header (with SAPISID &amp; __Secure-1PSID), Cookie-Editor JSON, Netscape cookies.txt, or storage-state.json.
           </div>
           <div class="row">
-            <input type="text" id="accLabel" placeholder="账户标识或邮箱 (留空自动从页面识别)" style="flex:1; min-width:170px;" />
-            <input type="text" id="cookieProxy" placeholder="此账号代理 (可选，如 http://127.0.0.1:7890)" style="flex:1; min-width:190px;" />
-            <input type="number" id="accAuthUser" placeholder="authuser" value="0" style="width:82px;" title="Google 多账号会话序号 (authuser，默认 0)" />
+            <input type="text" id="accLabel" placeholder="Account label or email (auto-detected if blank)" style="flex:1; min-width:170px;" />
+            <input type="text" id="cookieProxy" placeholder="Account proxy (optional, e.g. http://127.0.0.1:7890)" style="flex:1; min-width:190px;" />
+            <input type="number" id="accAuthUser" placeholder="authuser" value="0" style="width:82px;" title="Google multi-account session index (authuser, default 0)" />
           </div>
           <div class="row">
-            <textarea id="accCookies" rows="2" style="width:100%; font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:12px;" placeholder="在此粘贴 Cookie 请求头、Cookie-Editor JSON、cookies.txt 或 storage-state.json 内容..."></textarea>
+            <textarea id="accCookies" rows="2" style="width:100%; font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:12px;" placeholder="Paste Cookie header, Cookie-Editor JSON, cookies.txt, or storage-state.json here..."></textarea>
           </div>
         </div>
         <div class="row" style="margin-top:4px;">
-          <button onclick="importCookieAccount()" style="width:100%;">导入 Cookie / StorageState 账户</button>
+          <button onclick="importCookieAccount()" style="width:100%;">Import Cookie / StorageState Account</button>
         </div>
       </div>
     </div>
@@ -598,26 +598,26 @@
   <div class="glass-card">
     <div class="section-header">
       <div style="display:flex; align-items:center; gap:10px;">
-        <h2 class="section-title">账户池与会话状态</h2>
-        <span id="accountPoolBadge" class="badge">0 个账户</span>
+        <h2 class="section-title">Account Pool &amp; Session Status</h2>
+        <span id="accountPoolBadge" class="badge">0 accounts</span>
       </div>
-      <button class="secondary sm" onclick="loadStatus()">刷新列表</button>
+      <button class="secondary sm" onclick="loadStatus()">Refresh List</button>
     </div>
     <div class="table-wrap">
       <table>
         <thead>
           <tr>
-            <th>账户 ID / 邮箱</th>
-            <th>状态</th>
-            <th>来源 / 等级</th>
-            <th>可用模型 (窗口)</th>
-            <th>单账户代理 (支持随时修改)</th>
-            <th>冷却结束时间 / 状态摘要</th>
-            <th>操作</th>
+            <th>Account ID / Email</th>
+            <th>Status</th>
+            <th>Source / Tier</th>
+            <th>Models (Context)</th>
+            <th>Per-Account Proxy (Editable)</th>
+            <th>Cooldown End / Status Details</th>
+            <th>Actions</th>
           </tr>
         </thead>
         <tbody id="accountsBody">
-          <tr><td colspan="7" style="color:var(--muted); text-align:center; padding:24px;">暂无账户数据</td></tr>
+          <tr><td colspan="7" style="color:var(--muted); text-align:center; padding:24px;">No account data yet</td></tr>
         </tbody>
       </table>
     </div>
@@ -626,25 +626,25 @@
   <div class="glass-card">
     <div class="section-header">
       <div style="display:flex; align-items:center; gap:10px;">
-        <h2 class="section-title">冷却中账户一览</h2>
-        <span id="cooldownCountBadge" class="badge success">0 项冷却</span>
+        <h2 class="section-title">Active Cooldowns</h2>
+        <span id="cooldownCountBadge" class="badge success">0 cooldowns</span>
       </div>
-      <span style="font-size:12px; color:var(--muted);">展示各账户冷却范围、精确恢复时间、实时倒计时与完整上游原因</span>
+      <span style="font-size:12px; color:var(--muted);">Shows cooldown scope, exact recovery time, live countdown, and upstream reason</span>
     </div>
     <div id="cooldownOverviewBox">
-      <div style="color:var(--muted); font-size:13px;">当前没有处于冷却中的账户或模型</div>
+      <div style="color:var(--muted); font-size:13px;">No accounts or models are currently in cooldown</div>
     </div>
   </div>
 
   <div class="glass-card" style="margin-bottom:0;">
     <div class="section-header">
       <div style="display:flex; align-items:center; gap:10px;">
-        <h2 class="section-title">运行日志</h2>
-        <span style="font-size:12px; color:var(--muted);">最近 80 条实时事件</span>
+        <h2 class="section-title">Runtime Logs</h2>
+        <span style="font-size:12px; color:var(--muted);">Latest 80 live events</span>
       </div>
-      <button class="secondary sm" onclick="loadLogs()">刷新日志</button>
+      <button class="secondary sm" onclick="loadLogs()">Refresh Logs</button>
     </div>
-    <div class="logs" id="logsBox">等待连接...</div>
+    <div class="logs" id="logsBox">Waiting for connection...</div>
   </div>
 </div>
 
@@ -662,15 +662,15 @@ function updateKeyBadge() {
   if (!badge || !input) return;
   const k = input.value.trim();
   if (!k) {
-    badge.textContent = '未填入管理密钥';
+    badge.textContent = 'Management Key Missing';
     badge.className = 'badge warning';
     input.style.borderColor = '';
   } else if (lastRejectedKey !== null && k === lastRejectedKey) {
-    badge.textContent = '密钥无效 (已防封拦截)';
+    badge.textContent = 'Invalid Key (Blocked)';
     badge.className = 'badge danger';
     input.style.borderColor = 'var(--danger)';
   } else {
-    badge.textContent = '已配置管理密钥';
+    badge.textContent = 'Management Key Set';
     badge.className = 'badge success';
     input.style.borderColor = '';
   }
@@ -728,11 +728,11 @@ function saveKeyAndReload() {
   if (k) {
     localStorage.setItem('cpa_gemini_web2api_key', k);
     if (lastRejectedKey === k) lastRejectedKey = null;
-    showToast('管理密钥已保存，正在加载运行状态...', false);
+    showToast('Management key saved; loading status...', false);
   } else {
     localStorage.removeItem('cpa_gemini_web2api_key');
     lastRejectedKey = null;
-    showToast('已清除保存的管理密钥', false);
+    showToast('Saved management key cleared', false);
   }
   updateKeyBadge();
   loadStatus();
@@ -762,12 +762,12 @@ async function apiCall(path, method = 'GET', body = null) {
         input.focus();
         input.style.borderColor = 'var(--warning)';
       }
-      throw new Error('请先在右上角填入 CPA 管理密钥并点击「保存密钥」');
+      throw new Error('Please enter the CPA management key in the top-right and click "Save Key" first');
     }
     if (lastRejectedKey !== null && key === lastRejectedKey) {
       const input = document.getElementById('mgmtKey');
       if (input) input.focus();
-      throw new Error('当前管理密钥验证失败 (401/403)，为防止触发 CPA IP 封禁已拦截请求，请修改正确的密钥后点击「保存密钥」');
+      throw new Error('Management key authentication failed (401/403). Request blocked to prevent CPA IP ban; update the key and click "Save Key"');
     }
     headers['Authorization'] = 'Bearer ' + key;
     headers['X-Management-Key'] = key;
@@ -780,7 +780,7 @@ async function apiCall(path, method = 'GET', body = null) {
     if (isMgmtRoute && (res.status === 401 || res.status === 403)) {
       lastRejectedKey = key;
       updateKeyBadge();
-      throw new Error('CPA 管理密钥错误 (HTTP ' + res.status + ')，已停止重复请求以防止 IP 被封禁，请核对右上角管理密钥');
+      throw new Error('Invalid CPA management key (HTTP ' + res.status + '). Repeated requests stopped to prevent IP ban; verify the management key');
     }
     throw new Error(data.error || data.message || ('HTTP ' + res.status));
   }
@@ -791,12 +791,12 @@ async function loadStatus() {
   if (!getKey()) {
     const badge = document.getElementById('stateBadge');
     if (badge) {
-      badge.innerHTML = '<span class="status-dot"></span>待填入密钥';
+      badge.innerHTML = '<span class="status-dot"></span>Key Required';
       badge.className = 'badge warning';
     }
     const tbody = document.getElementById('accountsBody');
     if (tbody) {
-      tbody.innerHTML = '<tr><td colspan="7" style="color:var(--muted); text-align:center; padding:26px;">请先在页面右上角输入 CPA 管理密钥并点击「保存密钥」以加载账户池与状态</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="7" style="color:var(--muted); text-align:center; padding:26px;">Enter the CPA management key in the top-right and click "Save Key" to load accounts and status</td></tr>';
     }
     return;
   }
@@ -817,11 +817,11 @@ async function loadStatus() {
     if (toggleBtn) {
       toggleBtn.dataset.running = isRunning ? 'true' : 'false';
       if (isRunning) {
-        toggleBtn.textContent = '停止生成服务';
+        toggleBtn.textContent = 'Stop Service';
         toggleBtn.className = 'danger sm';
         toggleBtn.disabled = false;
       } else {
-        toggleBtn.textContent = '启动生成服务';
+        toggleBtn.textContent = 'Start Service';
         toggleBtn.className = 'success sm';
         toggleBtn.disabled = false;
       }
@@ -829,7 +829,7 @@ async function loadStatus() {
     const guestBadge = document.getElementById('guestBadge');
     if (guestBadge) {
       const gState = st.guest_state || 'disabled';
-      guestBadge.textContent = '访客会话: ' + gState;
+      guestBadge.textContent = 'Guest Session: ' + gState;
       guestBadge.className = 'badge ' + (gState === 'ready' ? 'success' : 'accent');
     }
 
@@ -840,7 +840,7 @@ async function loadStatus() {
     latestCooldowns = deduplicateCooldowns(data.cooldowns || []);
     const poolBadge = document.getElementById('accountPoolBadge');
     if (poolBadge) {
-      poolBadge.textContent = latestAccounts.length + ' 个账户';
+      poolBadge.textContent = latestAccounts.length + (latestAccounts.length === 1 ? ' account' : ' accounts');
     }
 
     const cooldownAccountsSet = new Set(latestCooldowns.map(c => String(c.account_id || '').toLowerCase()));
@@ -853,7 +853,7 @@ async function loadStatus() {
     renderAccounts(latestAccounts, latestCooldowns);
     renderCooldownOverview(latestCooldowns);
   } catch (e) {
-    showToast('读取状态失败: ' + e.message, true);
+    showToast('Failed to load status: ' + e.message, true);
   }
 }
 
@@ -869,7 +869,7 @@ function deduplicateCooldowns(rawList) {
         account_id: item.account_id,
         account_label: item.account_label || item.account_id,
         channel: scope === '*' ? 'all' : (item.channel || 'web'),
-        model_id: scope === '*' ? '全部模型 (全局冷却)' : (item.model_id || scope),
+        model_id: scope === '*' ? 'All Models (Global Cooldown)' : (item.model_id || scope),
         scope: scope,
         until: item.until,
         reason: item.reason || ''
@@ -893,19 +893,19 @@ function formatCooldownRemaining(untilStr) {
   const d = new Date(untilStr);
   if (isNaN(d.getTime())) return '';
   const diffSec = Math.max(0, Math.ceil((d.getTime() - Date.now()) / 1000));
-  if (diffSec <= 0) return '即将恢复';
+  if (diffSec <= 0) return 'Recovering soon';
   const h = Math.floor(diffSec / 3600);
   const m = Math.floor((diffSec % 3600) / 60);
   const s = diffSec % 60;
-  if (h > 0) return '剩余 ' + h + '小时' + m + '分' + String(s).padStart(2, '0') + '秒';
-  if (m > 0) return '剩余 ' + m + '分' + String(s).padStart(2, '0') + '秒';
-  return '剩余 ' + s + '秒';
+  if (h > 0) return h + 'h ' + m + 'm ' + String(s).padStart(2, '0') + 's left';
+  if (m > 0) return m + 'm ' + String(s).padStart(2, '0') + 's left';
+  return s + 's left';
 }
 
 function renderAccounts(accounts, cooldowns) {
   const tbody = document.getElementById('accountsBody');
   if (!accounts.length) {
-    tbody.innerHTML = '<tr><td colspan="7" style="color:var(--muted); text-align:center; padding:26px;">暂无已导入账户（当前可自动使用访客会话），请使用上方「启动 Chrome 无痕窗口登录」或粘贴 Cookie 导入</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="7" style="color:var(--muted); text-align:center; padding:26px;">No imported accounts yet (Guest session can still be used automatically). Use "Launch Local Chrome Incognito Login" or paste a Cookie above.</td></tr>';
     return;
   }
   const cdByAccount = new Map();
@@ -927,19 +927,19 @@ function renderAccounts(accounts, cooldowns) {
     if (editingProxyAccountId === acc.id) {
       proxyCell =
         '<div class="proxy-editor">' +
-          '<input type="text" id="proxyInput_' + escapeHtml(acc.id) + '" value="' + escapeHtml(editingProxyDraft) + '" placeholder="http://127.0.0.1:7890 (留空代理池)" style="width:195px; padding:5px 9px; font-size:12px;" />' +
-          '<button class="success sm" onclick="saveAccountProxy(\'' + escapeJs(acc.id) + '\')">保存</button>' +
-          '<button class="secondary sm" onclick="saveAccountProxy(\'' + escapeJs(acc.id) + '\', \'direct\')">直连</button>' +
-          '<button class="secondary sm" onclick="cancelEditProxy()">取消</button>' +
+          '<input type="text" id="proxyInput_' + escapeHtml(acc.id) + '" value="' + escapeHtml(editingProxyDraft) + '" placeholder="http://127.0.0.1:7890 (empty = pool)" style="width:195px; padding:5px 9px; font-size:12px;" />' +
+          '<button class="success sm" onclick="saveAccountProxy(\'' + escapeJs(acc.id) + '\')">Save</button>' +
+          '<button class="secondary sm" onclick="saveAccountProxy(\'' + escapeJs(acc.id) + '\', \'direct\')">Direct</button>' +
+          '<button class="secondary sm" onclick="cancelEditProxy()">Cancel</button>' +
         '</div>';
     } else {
       const proxyLabel = acc.proxy
         ? '<span style="color:#93c5fd; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px;">' + escapeHtml(acc.proxy) + '</span>'
-        : '<span style="color:var(--muted);">全局 / 直连</span>';
+        : '<span style="color:var(--muted);">Global / Direct</span>';
       proxyCell =
         '<div style="display:flex; align-items:center; justify-content:space-between; gap:10px; min-width:160px;">' +
           '<div>' + proxyLabel + '</div>' +
-          '<button class="secondary sm" onclick="openEditProxy(\'' + escapeJs(acc.id) + '\', \'' + escapeJs(acc.proxy || '') + '\')">设置代理</button>' +
+          '<button class="secondary sm" onclick="openEditProxy(\'' + escapeJs(acc.id) + '\', \'' + escapeJs(acc.proxy || '') + '\')">Set Proxy</button>' +
         '</div>';
     }
 
@@ -947,14 +947,14 @@ function renderAccounts(accounts, cooldowns) {
     for (const c of accCooldowns) {
       const endText = formatCooldownEndTime(c.until);
       const remText = formatCooldownRemaining(c.until);
-      const title = c.scope === '*' ? '全局冷却' : c.model_id;
+      const title = c.scope === '*' ? 'Global Cooldown' : c.model_id;
       detailParts.push(
         '<div class="cooldown-pill-box" title="' + escapeHtml(c.reason || '') + '">' +
           '<div class="cooldown-pill-top">' +
             '<strong style="color:#fbbf24;">' + escapeHtml(title) + '</strong>' +
             '<span class="badge warning" data-until="' + escapeHtml(c.until) + '" style="font-size:10px; padding:1px 7px;">' + escapeHtml(remText) + '</span>' +
           '</div>' +
-          '<div class="cooldown-pill-time">结束: ' + escapeHtml(endText) + '</div>' +
+          '<div class="cooldown-pill-time">Ends: ' + escapeHtml(endText) + '</div>' +
           (c.reason ? '<div class="cooldown-pill-reason">' + escapeHtml(c.reason) + '</div>' : '') +
         '</div>'
       );
@@ -963,10 +963,10 @@ function renderAccounts(accounts, cooldowns) {
     if (rawMsg && !accCooldowns.some(c => c.reason === rawMsg)) {
       detailParts.push('<div style="color:var(--muted); font-size:12px; max-width:260px;">' + escapeHtml(rawMsg) + '</div>');
     }
-    const detailHtml = detailParts.length ? detailParts.join('') : '<span style="color:var(--muted);">正常就绪</span>';
+    const detailHtml = detailParts.length ? detailParts.join('') : '<span style="color:var(--muted);">Ready</span>';
 
     const clearCooldownBtn = hasCooldown
-      ? '<button class="warning sm" onclick="clearCooldowns(\'' + escapeJs(acc.id) + '\', \'\')">清除冷却</button>'
+      ? '<button class="warning sm" onclick="clearCooldowns(\'' + escapeJs(acc.id) + '\', \'\')">Clear Cooldown</button>'
       : '';
 
     const tierText = (acc.benefit_tier || 'FREE').toUpperCase();
@@ -983,10 +983,10 @@ function renderAccounts(accounts, cooldowns) {
       '<td>' + detailHtml + '</td>' +
       '<td><div style="display:flex; gap:6px; flex-wrap:nowrap; align-items:center;">' +
         clearCooldownBtn +
-        '<button class="sm" onclick="reloginAccount(\'' + escapeJs(acc.id) + '\', \'' + escapeJs(acc.proxy || '') + '\')">无痕重登</button>' +
-        '<button class="secondary sm" onclick="refreshAccount(\'' + escapeJs(acc.id) + '\')">重新验证</button>' +
-        '<button class="secondary sm" onclick="toggleAccount(\'' + escapeJs(acc.id) + '\', ' + (!acc.enabled) + ')">' + (acc.enabled ? '禁用' : '启用') + '</button>' +
-        '<button class="danger sm" onclick="deleteAccount(\'' + escapeJs(acc.id) + '\')">删除</button>' +
+        '<button class="sm" onclick="reloginAccount(\'' + escapeJs(acc.id) + '\', \'' + escapeJs(acc.proxy || '') + '\')">Relogin</button>' +
+        '<button class="secondary sm" onclick="refreshAccount(\'' + escapeJs(acc.id) + '\')">Refresh</button>' +
+        '<button class="secondary sm" onclick="toggleAccount(\'' + escapeJs(acc.id) + '\', ' + (!acc.enabled) + ')">' + (acc.enabled ? 'Disable' : 'Enable') + '</button>' +
+        '<button class="danger sm" onclick="deleteAccount(\'' + escapeJs(acc.id) + '\')">Delete</button>' +
       '</div></td>' +
     '</tr>';
   }).join('');
@@ -1001,28 +1001,28 @@ function renderCooldownOverview(cooldowns) {
     return isNaN(t) || t > Date.now() - 1000;
   });
   if (badge) {
-    badge.textContent = active.length ? (active.length + ' 项冷却中') : '0 项冷却';
+    badge.textContent = active.length ? (active.length + ' active') : '0 cooldowns';
     badge.className = 'badge ' + (active.length ? 'warning' : 'success');
   }
   if (!active.length) {
-    box.innerHTML = '<div style="padding:14px 16px; border-radius:10px; background:rgba(16,185,129,0.07); border:1px solid rgba(52,211,153,0.18); color:#6ee7b7; font-size:13px;">所有账户与模型均处于正常可用状态，无冷却限制</div>';
+    box.innerHTML = '<div style="padding:14px 16px; border-radius:10px; background:rgba(16,185,129,0.07); border:1px solid rgba(52,211,153,0.18); color:#6ee7b7; font-size:13px;">All accounts and models are healthy with no active cooldowns</div>';
     return;
   }
   box.innerHTML = '<div class="table-wrap"><table>' +
     '<thead><tr>' +
-      '<th>账户 ID</th>' +
-      '<th>冷却范围 / 模型</th>' +
-      '<th>冷却结束时间</th>' +
-      '<th>剩余恢复倒计时</th>' +
-      '<th>冷却原因详情</th>' +
-      '<th>操作</th>' +
+      '<th>Account ID</th>' +
+      '<th>Scope / Model</th>' +
+      '<th>Cooldown Ends At</th>' +
+      '<th>Remaining</th>' +
+      '<th>Reason Details</th>' +
+      '<th>Action</th>' +
     '</tr></thead>' +
     '<tbody>' +
     active.map(c => {
       const endText = formatCooldownEndTime(c.until);
       const remText = formatCooldownRemaining(c.until);
       const scopeBadge = c.scope === '*'
-        ? '<span class="badge warning">全局冷却 (全部模型)</span>'
+        ? '<span class="badge warning">Global Cooldown (All Models)</span>'
         : '<span class="badge accent">' + escapeHtml(c.model_id) + '</span>';
       return '<tr>' +
         '<td><strong style="color:#fff;">' + escapeHtml(c.account_id) + '</strong></td>' +
@@ -1031,7 +1031,7 @@ function renderCooldownOverview(cooldowns) {
         '<td style="white-space:nowrap;"><span class="badge warning" data-until="' + escapeHtml(c.until) + '">' + escapeHtml(remText) + '</span></td>' +
         '<td style="max-width:420px; word-break:break-word; color:var(--text-secondary); font-size:12px; line-height:1.5;">' + escapeHtml(c.reason || '-') + '</td>' +
         '<td style="white-space:nowrap;">' +
-          '<button class="warning sm" onclick="clearCooldowns(\'' + escapeJs(c.account_id) + '\', \'' + escapeJs(c.scope) + '\')">清除此项冷却</button>' +
+          '<button class="warning sm" onclick="clearCooldowns(\'' + escapeJs(c.account_id) + '\', \'' + escapeJs(c.scope) + '\')">Clear Cooldown</button>' +
         '</td>' +
       '</tr>';
     }).join('') +
@@ -1063,18 +1063,18 @@ async function saveAccountProxy(accountId, overrideProxy) {
     proxy = input ? input.value.trim() : '';
   }
   try {
-    showToast('正在更新账户 ' + accountId + ' 的代理配置...', false);
+    showToast('Updating proxy for account ' + accountId + '...', false);
     await apiCall('/v0/management/gemini-web2api/accounts/update', 'POST', {
       account_id: accountId,
       proxy: proxy
     });
     editingProxyAccountId = null;
     editingProxyDraft = '';
-    showToast('账户 ' + accountId + ' 代理已更新', false);
+    showToast('Updated proxy for account ' + accountId, false);
     await loadStatus();
     loadLogs();
   } catch (e) {
-    showToast('更新代理失败: ' + e.message, true);
+    showToast('Failed to update proxy: ' + e.message, true);
   }
 }
 
@@ -1089,13 +1089,13 @@ async function toggleService() {
 
 async function startService() {
   try {
-    showToast('正在启动 Gemini-Web2API 生成服务...', false);
+    showToast('Starting Gemini-Web2API service...', false);
     await apiCall('/v0/management/gemini-web2api/service/start', 'POST', {});
-    showToast('生成服务已启动', false);
+    showToast('Service started', false);
     await loadStatus();
     loadLogs();
   } catch (e) {
-    showToast('启动失败: ' + e.message, true);
+    showToast('Start failed: ' + e.message, true);
     await loadStatus();
   }
 }
@@ -1103,34 +1103,34 @@ async function startService() {
 async function stopService() {
   try {
     await apiCall('/v0/management/gemini-web2api/service/stop', 'POST', {});
-    showToast('生成服务已停止', false);
+    showToast('Service stopped', false);
     await loadStatus();
   } catch (e) {
-    showToast('停止失败: ' + e.message, true);
+    showToast('Stop failed: ' + e.message, true);
     await loadStatus();
   }
 }
 
 async function relaunchGuestSession() {
   try {
-    showToast('正在初始化/重启访客会话...', false);
+    showToast('Initializing/relaunching guest session...', false);
     await apiCall('/v0/management/gemini-web2api/guest/relaunch', 'POST', {});
-    showToast('访客会话已重建', false);
+    showToast('Guest session relaunched', false);
     await loadStatus();
     loadLogs();
   } catch (e) {
-    showToast('重启访客失败: ' + e.message, true);
+    showToast('Guest relaunch failed: ' + e.message, true);
   }
 }
 
 async function stopGuestSession() {
   try {
     await apiCall('/v0/management/gemini-web2api/guest/stop', 'POST', {});
-    showToast('访客会话已停止', false);
+    showToast('Guest session stopped', false);
     await loadStatus();
     loadLogs();
   } catch (e) {
-    showToast('停止访客失败: ' + e.message, true);
+    showToast('Failed to stop guest session: ' + e.message, true);
   }
 }
 
@@ -1140,41 +1140,41 @@ async function loginWithChromeBrowser() {
   const proxy = proxyInput ? proxyInput.value.trim() : '';
   if (btn) {
     btn.disabled = true;
-    btn.textContent = '正在等待 Chrome 窗口完成登录...';
+    btn.textContent = 'Waiting for Chrome login window...';
   }
   try {
-    showToast('已启动本机 Chrome 独立窗口，请登录 Google 账号并进入 Gemini Web，完成后窗口将自动关闭...', false);
+    showToast('Isolated local Chrome window launched. Sign in to Google and open Gemini Web; it will close automatically when done...', false);
     const res = await apiCall('/v0/management/gemini-web2api/accounts/login-browser', 'POST', { proxy });
     const accId = res.account ? res.account.id : '';
-    showToast('Chrome 登录成功，已自动导入账户: ' + accId, false);
+    showToast('Chrome login succeeded; imported account: ' + accId, false);
     await loadStatus();
     loadLogs();
   } catch (e) {
-    showToast('Chrome 登录未完成: ' + e.message, true);
+    showToast('Chrome login incomplete: ' + e.message, true);
   } finally {
     if (btn) {
       btn.disabled = false;
-      btn.textContent = '🌐 启动本机 Chrome 无痕登录';
+      btn.textContent = '🌐 Launch Local Chrome Incognito Login';
     }
   }
 }
 
 async function reloginAccount(id, proxy) {
   try {
-    showToast('已为账户 ' + id + ' 启动本机 Chrome 独立窗口，请使用该谷歌账号完成登录...', false);
+    showToast('Launched isolated local Chrome window for account ' + id + '. Complete sign-in with that Google account...', false);
     const res = await apiCall('/v0/management/gemini-web2api/accounts/relogin', 'POST', { account_id: id, proxy: proxy || '' });
-    showToast('账户 ' + (res.account ? res.account.id : id) + ' 重新登录并更新成功！', false);
+    showToast('Account ' + (res.account ? res.account.id : id) + ' re-authenticated successfully!', false);
     await loadStatus();
     loadLogs();
   } catch (e) {
-    showToast('重新登录失败: ' + e.message, true);
+    showToast('Relogin failed: ' + e.message, true);
   }
 }
 
 async function importCookieAccount() {
   const cookies = document.getElementById('accCookies').value.trim();
   if (!cookies) {
-    showToast('请先粘贴 Cookie 或 storage-state.json 内容', true);
+    showToast('Please paste Cookie or storage-state.json content first', true);
     return;
   }
   const label = document.getElementById('accLabel').value.trim();
@@ -1182,28 +1182,28 @@ async function importCookieAccount() {
   const proxy = proxyEl ? proxyEl.value.trim() : '';
   const authUser = parseInt(document.getElementById('accAuthUser').value || '0', 10);
   try {
-    showToast('正在验证 Cookie 并导入账户...', false);
+    showToast('Validating Cookie and importing account...', false);
     const res = await apiCall('/v0/management/gemini-web2api/accounts', 'POST', {
       label, proxy, auth_user: authUser, cookies
     });
     document.getElementById('accCookies').value = '';
-    showToast('成功导入账户: ' + (res.account ? res.account.id : label), false);
+    showToast('Imported account: ' + (res.account ? res.account.id : label), false);
     loadStatus();
     loadLogs();
   } catch (e) {
-    showToast('导入失败: ' + e.message, true);
+    showToast('Import failed: ' + e.message, true);
   }
 }
 
 async function refreshAccount(id) {
   try {
-    showToast('正在重新验证账户 ' + id + ' 的会话与模型目录...', false);
+    showToast('Re-validating session and model catalog for account ' + id + '...', false);
     const res = await apiCall('/v0/management/gemini-web2api/accounts/refresh', 'POST', { account_id: id });
-    showToast('验证成功，共 ' + (res.models_count || 0) + ' 个模型', false);
+    showToast('Validated successfully (' + (res.models_count || 0) + ' models)', false);
     loadStatus();
     loadLogs();
   } catch (e) {
-    showToast('验证失败: ' + e.message, true);
+    showToast('Validation failed: ' + e.message, true);
   }
 }
 
@@ -1214,33 +1214,33 @@ async function toggleAccount(id, enabled) {
     });
     loadStatus();
   } catch (e) {
-    showToast('更新失败: ' + e.message, true);
+    showToast('Update failed: ' + e.message, true);
   }
 }
 
 async function deleteAccount(id) {
-  if (!confirm('确认删除账户 ' + id + ' 吗？')) return;
+  if (!confirm('Delete account ' + id + '?')) return;
   try {
     await apiCall('/v0/management/gemini-web2api/accounts/delete', 'POST', { account_id: id });
-    showToast('已删除账户 ' + id, false);
+    showToast('Deleted account ' + id, false);
     loadStatus();
   } catch (e) {
-    showToast('删除失败: ' + e.message, true);
+    showToast('Delete failed: ' + e.message, true);
   }
 }
 
 async function syncAuthFiles() {
   try {
     const res = await apiCall('/v0/management/gemini-web2api/accounts/sync-auth', 'POST', {});
-    showToast('已同步 ' + (res.synced || 0) + ' 个账户至 CLIProxyAPI 凭证目录', false);
+    showToast('Synced ' + (res.synced || 0) + ' account(s) to CLIProxyAPI auth directory', false);
   } catch (e) {
-    showToast('同步失败: ' + e.message, true);
+    showToast('Sync failed: ' + e.message, true);
   }
 }
 
 async function clearCooldowns(accountId, scope = '') {
   if (!accountId) {
-    showToast('请指定要清除冷却的账户', true);
+    showToast('Please specify an account to clear cooldowns', true);
     return;
   }
   try {
@@ -1248,11 +1248,11 @@ async function clearCooldowns(accountId, scope = '') {
       account_id: accountId,
       scope: scope || ''
     });
-    showToast('已清除账户 ' + accountId + (scope && scope !== '*' ? (' 模型 ' + scope) : '') + ' 的冷却状态', false);
+    showToast('Cleared cooldown for account ' + accountId + (scope && scope !== '*' ? (' model ' + scope) : ''), false);
     await loadStatus();
     loadLogs();
   } catch (e) {
-    showToast('清除冷却失败: ' + e.message, true);
+    showToast('Failed to clear cooldown: ' + e.message, true);
   }
 }
 
@@ -1268,7 +1268,7 @@ function formatLogTime(isoStr) {
 async function loadLogs() {
   if (!getKey()) {
     const box = document.getElementById('logsBox');
-    if (box) box.innerHTML = '<div style="color:var(--muted);">请先在右上角填入 CPA 管理密钥后查看实时运行日志</div>';
+    if (box) box.innerHTML = '<div style="color:var(--muted);">Enter the CPA management key in the top-right to view live runtime logs</div>';
     return;
   }
   try {
@@ -1276,7 +1276,7 @@ async function loadLogs() {
     const logs = res.logs || [];
     const box = document.getElementById('logsBox');
     if (!logs.length) {
-      box.innerHTML = '<div style="color:var(--muted);">暂无日志</div>';
+      box.innerHTML = '<div style="color:var(--muted);">No logs yet</div>';
       return;
     }
     box.innerHTML = logs.slice(-80).reverse().map(l => {

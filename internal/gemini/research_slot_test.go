@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-// TestAwaitTurnAfterSlotYield 验证请求槽已被首事件等待让出时轮询不再释放，账号仍只有一个请求槽
+// TestAwaitTurnAfterSlotYield verifies that when the request slot was already yielded while waiting for the first event, polling does not release another slot and the account keeps a single request slot.
 func TestAwaitTurnAfterSlotYield(t *testing.T) {
 	client, err := NewClient(AccountSource{Concurrency: 1}, "", false)
 	if err != nil {
@@ -33,7 +33,7 @@ func TestAwaitTurnAfterSlotYield(t *testing.T) {
 	}
 }
 
-// TestAwaitTurnKeepsHeldSlot 验证调用方持有请求槽时轮询返回前重新占用并调用恢复函数，请求结束后请求槽空闲
+// TestAwaitTurnKeepsHeldSlot verifies that when the caller holds a request slot, polling re-acquires it and invokes the restore function before returning, and the slot is free after the request finishes.
 func TestAwaitTurnKeepsHeldSlot(t *testing.T) {
 	client, err := NewClient(AccountSource{Concurrency: 1}, "", false)
 	if err != nil {

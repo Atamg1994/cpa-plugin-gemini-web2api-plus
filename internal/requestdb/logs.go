@@ -14,38 +14,38 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/logging"
 )
 
-// Log 是账本保存的一条 WARN 以上日志，Seq 为写入序号
+// Log is a WARN-or-higher log entry persisted in the store, with Seq as its write sequence number.
 type Log struct {
 	Seq int64 `json:"seq"`
 	logging.Event
 }
 
-// LogQuery 选择已保存日志的时间范围、级别、请求 ID、关键字与分页位置
+// LogQuery selects time range, severity, request ID, keyword filter, and pagination for stored logs.
 type LogQuery struct {
 	From time.Time
 	To   time.Time
-	// ErrorsOnly 为真时只返回 ERROR
+	// ErrorsOnly returns only ERROR entries when true.
 	ErrorsOnly bool
 	RequestID  string
-	// Search 匹配日志的单行文字
+	// Search matches the single-line formatted log text.
 	Search string
-	// Before 为 0 时从最新一条开始，否则返回序号更小的日志
+	// Before starts from the newest entry when 0, otherwise returns entries with smaller sequence numbers.
 	Before int64
 	Limit  int
 }
 
-// LogPage 是一页已保存日志，NextBefore 为 0 表示没有更早的日志
+// LogPage is a page of stored logs; NextBefore is 0 when no older logs exist.
 type LogPage struct {
 	Items      []Log `json:"items"`
 	NextBefore int64 `json:"next_before,omitempty"`
 }
 
-// RecordLog 排队写入一条 WARN 以上日志，不等待落盘
+// RecordLog enqueues a WARN-or-higher log entry without waiting for disk flush.
 func (store *Store) RecordLog(event logging.Event) {
 	store.enqueue(write{log: &event})
 }
 
-// Logs 提交排队的写入后按写入顺序倒序返回一页已保存日志
+// Logs flushes pending writes and returns a page of stored logs in reverse write order.
 func (store *Store) Logs(ctx context.Context, query LogQuery) (LogPage, error) {
 	store.flush()
 	clause := ` WHERE time >= ? AND time < ?`
@@ -91,7 +91,7 @@ func (store *Store) Logs(ctx context.Context, query LogQuery) (LogPage, error) {
 	return page, nil
 }
 
-// ClearLogs 提交排队的写入后删除本次启动前保存的日志与发布序号不大于 through 的日志，并把空闲页交还文件系统
+// ClearLogs flushes pending writes, deletes logs saved before this startup or with publish seq <= through, and reclaims free pages.
 func (store *Store) ClearLogs(ctx context.Context, through int64) error {
 	store.flush()
 	if _, err := store.db.ExecContext(ctx, `DELETE FROM logs WHERE seq <= ? OR json_extract(data, '$.seq') <= ?`, store.startLog, through); err != nil {
@@ -100,7 +100,7 @@ func (store *Store) ClearLogs(ctx context.Context, through int64) error {
 	return reclaim(ctx, store.db)
 }
 
-// LogsHandler 处理 GET /api/logs，按时间范围、级别、请求 ID 与关键字倒序返回一页已保存日志
+// LogsHandler handles GET /api/logs, returning a page of stored logs filtered by time range, level, request ID, and keyword in reverse order.
 func LogsHandler(store *Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		values := c.Request.URL.Query()
@@ -115,7 +115,7 @@ func LogsHandler(store *Store) gin.HandlerFunc {
 		}
 		if value := values.Get("before"); value != "" {
 			if query.Before, err = strconv.ParseInt(value, 10, 64); err != nil {
-				writeError(c, http.StatusBadRequest, "invalid_request", "before 必须是整数")
+				writeError(c, http.StatusBadRequest, "invalid_request", "before must be an integer")
 				return
 			}
 		}

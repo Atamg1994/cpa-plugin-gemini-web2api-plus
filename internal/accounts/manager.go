@@ -1,4 +1,4 @@
-// Package accounts 管理账号的初始化、恢复、Cookie 轮换与运行期增删
+// Package accounts manages account initialization, recovery, cookie rotation, and runtime additions/removals.
 package accounts
 
 import (
@@ -24,23 +24,23 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/proxypool"
 )
 
-// Settings 是账号生命周期使用的配置
+// Settings holds configuration for the account lifecycle.
 type Settings struct {
-	// InitTimeout 是单个账号一次初始化的超时
+	// InitTimeout is the timeout for a single account initialization attempt.
 	InitTimeout time.Duration
-	// RetryInterval 是初始化失败后再次初始化的间隔
+	// RetryInterval is the interval before retrying initialization after a failure.
 	RetryInterval time.Duration
-	// Proxy 是以逗号分隔的代理池，未设置固定代理的账号与访客会话从中分配
+	// Proxy is a comma-separated proxy pool assigned to accounts without a fixed proxy and to the guest session.
 	Proxy string
-	// SaveHistory 表示生成请求写入官网历史记录
+	// SaveHistory indicates whether generation requests are saved to official web history.
 	SaveHistory bool
-	// AuthDir 是管理端导入的账号写入的目录
+	// AuthDir is the directory where accounts imported from the admin API are written.
 	AuthDir string
-	// Concurrency 是每个账号同时进行的上游请求数
+	// Concurrency is the maximum concurrent upstream requests per account.
 	Concurrency int
 }
 
-// Manager 为每个账号运行初始化、失败恢复与 Cookie 轮换，并支持运行期增删
+// Manager runs initialization, failure recovery, and cookie rotation for each account, and supports runtime additions and removals.
 type Manager struct {
 	ctx      context.Context
 	pool     *balancer.AccountPool
@@ -48,14 +48,14 @@ type Manager struct {
 	settings Settings
 	accounts map[string]*managed
 	order    []string
-	// guest 是访客会话的生命周期
+	// guest is the lifecycle of the guest session.
 	guest *managed
-	// operations 串行化同一账号的停止与重启
+	// operations serializes stop and restart calls for the same account.
 	operations sync.Map
-	// proxies 是未设置固定代理的账号共用的代理池，proxyCheck 请求立即检测代理池
+	// proxies is the shared proxy pool for accounts without a fixed proxy; proxyCheck requests an immediate check.
 	proxies    *proxypool.Pool
 	proxyCheck chan struct{}
-	// guestMu 串行化访客会话的重启
+	// guestMu serializes guest session restarts.
 	guestMu sync.Mutex
 }
 
@@ -66,7 +66,7 @@ type managed struct {
 	firstDone chan struct{}
 }
 
-// operate 占用账号的操作锁，返回释放函数
+// operate acquires the per-account operation lock and returns a release function.
 func (m *Manager) operate(accountID string) func() {
 	lock, _ := m.operations.LoadOrStore(accountID, &sync.Mutex{})
 	mutex := lock.(*sync.Mutex)
@@ -74,7 +74,7 @@ func (m *Manager) operate(accountID string) func() {
 	return mutex.Unlock
 }
 
-// New 创建账号管理器，ctx 结束时全部账号停止
+// New creates an account manager; all accounts stop when ctx is canceled.
 func New(ctx context.Context, pool *balancer.AccountPool, settings Settings) *Manager {
 	manager := &Manager{
 		ctx: ctx, pool: pool, settings: settings, accounts: make(map[string]*managed),
@@ -85,19 +85,19 @@ func New(ctx context.Context, pool *balancer.AccountPool, settings Settings) *Ma
 	return manager
 }
 
-// Pool 返回账号池
+// Pool returns the account pool.
 func (m *Manager) Pool() *balancer.AccountPool {
 	return m.pool
 }
 
-// Settings 返回当前账号配置
+// Settings returns the current account settings.
 func (m *Manager) Settings() Settings {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.settings
 }
 
-// Start 登记并启动全部账号与访客会话，返回后首轮初始化全部结束
+// Start registers and starts all accounts and the guest session, returning after the first initialization round completes.
 func (m *Manager) Start(accounts []auth.LoadedAccount) {
 	for _, account := range accounts {
 		m.proxies.SetFixed(account.ID, fixedProxy(account))
@@ -113,10 +113,10 @@ func (m *Manager) Start(accounts []auth.LoadedAccount) {
 	go m.watchProxies()
 }
 
-// guestReloadInterval 是访客会话重读首页与模型目录的间隔，与账号的默认轮换间隔相同
+// guestReloadInterval is the interval at which the guest session reloads the homepage and model catalog, matching the default account rotation interval.
 const guestReloadInterval = 10 * time.Minute
 
-// launchGuest 创建访客客户端并启动其生命周期，firstDone 在首轮初始化结束时调用；previous 不为 nil 时它在新客户端首轮初始化结束前继续处理请求
+// launchGuest creates the guest client and starts its lifecycle, calling firstDone when its first init round finishes; if previous is non-nil, it keeps serving requests until the new client finishes its first init round.
 func (m *Manager) launchGuest(previous *managed, firstDone func()) {
 	settings := m.Settings()
 	proxy, source := m.poolProxy(gemini.GuestID)
@@ -130,7 +130,7 @@ func (m *Manager) launchGuest(previous *managed, firstDone func()) {
 	if err != nil {
 		m.handover(gemini.GuestID, nil, previous)
 		m.pool.MarkFailed(gemini.GuestID, err)
-		logging.Error(gemini.GuestID, "访客会话创建失败", "错误", err)
+		logging.Error(gemini.GuestID, "guest session creation failed", "error", err)
 		firstDone()
 		return
 	}
@@ -148,7 +148,7 @@ func (m *Manager) launchGuest(previous *managed, firstDone func()) {
 	}()
 }
 
-// withAccountProxyHint 在容器内经环回代理遇到网络连接或超时失败时附加宿主机代理排障说明
+// withAccountProxyHint attaches host-proxy troubleshooting guidance when a network or timeout error occurs via a loopback proxy inside a container.
 func withAccountProxyHint(proxyURL string, err error) error {
 	if errors.Is(err, gemini.ErrTransport) || errors.Is(err, context.DeadlineExceeded) {
 		return proxypool.WithLoopbackHint(proxyURL, err)
@@ -156,7 +156,7 @@ func withAccountProxyHint(proxyURL string, err error) error {
 	return err
 }
 
-// runGuest 初始化访客会话直到成功，之后定期重读首页与模型目录，重读失败时保留原有参数；首轮初始化结束时换下 previous
+// runGuest initializes the guest session until it succeeds, then periodically reloads the homepage and model catalog (preserving existing params on failure); swaps out previous when the first init round finishes.
 func (m *Manager) runGuest(ctx context.Context, proxy string, client *gemini.Client, previous *managed, firstDone func()) {
 	first := sync.OnceFunc(firstDone)
 	defer first()
@@ -174,13 +174,13 @@ func (m *Manager) runGuest(ctx context.Context, proxy string, client *gemini.Cli
 		if err == nil {
 			client.ObserveCatalog()
 			m.pool.MarkReady(gemini.GuestID)
-			logging.Info(gemini.GuestID, "访客会话就绪", "模型", len(client.Models()), "耗时", time.Since(started))
+			logging.Info(gemini.GuestID, "guest session ready", "models", len(client.Models()), "elapsed", time.Since(started))
 			break
 		}
 		err = withAccountProxyHint(proxy, err)
 		retry := retryInterval(settings.RetryInterval, err)
 		if m.pool.MarkFailed(gemini.GuestID, err) {
-			logging.Warn(gemini.GuestID, "访客会话初始化失败", "耗时", time.Since(started), "下次重试", retry, "错误", err)
+			logging.Warn(gemini.GuestID, "guest session init failed", "elapsed", time.Since(started), "nextRetry", retry, "error", err)
 		}
 		first()
 		if !sleep(ctx, retry) {
@@ -209,7 +209,7 @@ func (m *Manager) runGuest(ctx context.Context, proxy string, client *gemini.Cli
 				continue
 			}
 			m.pool.RecordError(gemini.GuestID, err)
-			logging.Warn(gemini.GuestID, "访客会话重读失败", "下次", guestReloadInterval, "错误", err)
+			logging.Warn(gemini.GuestID, "guest session reload failed", "next", guestReloadInterval, "error", err)
 			continue
 		}
 		client.ObserveCatalog()
@@ -217,7 +217,7 @@ func (m *Manager) runGuest(ctx context.Context, proxy string, client *gemini.Cli
 	}
 }
 
-// StopGuest 停止并从账号池中移除访客会话
+// StopGuest stops and removes the guest session from the account pool.
 func (m *Manager) StopGuest() {
 	m.guestMu.Lock()
 	defer m.guestMu.Unlock()
@@ -232,12 +232,12 @@ func (m *Manager) StopGuest() {
 	m.pool.Remove(gemini.GuestID)
 }
 
-// RelaunchGuest 重新创建并启动访客会话
+// RelaunchGuest recreates and starts the guest session.
 func (m *Manager) RelaunchGuest() {
 	m.relaunchGuest()
 }
 
-// Add 登记并启动一个新导入的账号，返回后首轮初始化结束
+// Add registers and starts a newly imported account, returning after the first init round finishes.
 func (m *Manager) Add(account auth.LoadedAccount) error {
 	defer m.operate(account.ID)()
 	m.mu.Lock()
@@ -264,7 +264,7 @@ func (m *Manager) Add(account auth.LoadedAccount) error {
 	return nil
 }
 
-// WaitFirstInit 等待账号首轮初始化结束（若正在初始化中）
+// WaitFirstInit waits for an account's first initialization round to finish (if currently initializing).
 func (m *Manager) WaitFirstInit(ctx context.Context, accountID string) {
 	m.mu.Lock()
 	entry := m.accounts[accountID]
@@ -279,7 +279,7 @@ func (m *Manager) WaitFirstInit(ctx context.Context, accountID string) {
 	}
 }
 
-// handover 在替换启动时让账号池改用 client，再停止 previous 的生命周期；previous 为 nil 时不做任何事
+// handover switches the account pool to client during a replacement launch, then stops previous's lifecycle; does nothing if previous is nil.
 func (m *Manager) handover(accountID string, client *gemini.Client, previous *managed) {
 	if previous == nil {
 		return
@@ -293,7 +293,7 @@ func (m *Manager) handover(accountID string, client *gemini.Client, previous *ma
 	}
 }
 
-// launch 创建账号客户端并启动其生命周期，firstDone 在首轮初始化结束或账号停用时调用；有认证文件的账号以文件当前的 Cookie、续签材料与设置启动；previous 不为 nil 时它在新客户端首轮初始化结束前继续处理请求
+// launch creates an account client and starts its lifecycle, calling firstDone when the first init round finishes or the account is disabled; file-backed accounts start with the file's current cookies, renewal material, and settings; if previous is non-nil, it keeps serving requests until the new client finishes its first init round.
 func (m *Manager) launch(account auth.LoadedAccount, previous *managed, firstDoneCh chan struct{}, firstDone func()) {
 	if account.File != nil {
 		account = account.File.Account()
@@ -342,7 +342,7 @@ func (m *Manager) launch(account auth.LoadedAccount, previous *managed, firstDon
 	if err != nil {
 		m.handover(account.ID, nil, previous)
 		m.pool.MarkFailed(account.ID, err)
-		logging.Error(account.ID, "账号创建失败", "错误", err)
+		logging.Error(account.ID, "account creation failed", "error", err)
 		firstDone()
 		return
 	}
@@ -357,10 +357,10 @@ func (m *Manager) launch(account auth.LoadedAccount, previous *managed, firstDon
 	}()
 }
 
-// networkRetryInterval 是连接失败或初始化超时后重新初始化的间隔上限
+// networkRetryInterval caps the retry interval after a connection failure or initialization timeout.
 const networkRetryInterval = 10 * time.Second
 
-// retryInterval 返回初始化失败后的重试间隔：连接失败与超时不超过 networkRetryInterval，人机验证拦截为出口停用时长，其余错误为配置值
+// retryInterval returns the retry delay after an init failure: capped at networkRetryInterval for transport/timeout errors, set to balancer.CaptchaCooldown for captcha blocks, and the configured value otherwise.
 func retryInterval(configured time.Duration, err error) time.Duration {
 	switch {
 	case errors.Is(err, gemini.ErrTransport) || errors.Is(err, context.DeadlineExceeded):
@@ -371,7 +371,7 @@ func retryInterval(configured time.Duration, err error) time.Duration {
 	return configured
 }
 
-// run 初始化账号直到成功，之后按轮换页给出的间隔轮换 Cookie 直到 ctx 结束；首轮初始化结束时换下 previous
+// run initializes the account until it succeeds, then rotates cookies at the interval returned by the rotation page until ctx is canceled; swaps out previous when the first init round finishes.
 func (m *Manager) run(ctx context.Context, account auth.LoadedAccount, client *gemini.Client, previous *managed, firstDone func()) {
 	first := sync.OnceFunc(firstDone)
 	defer first()
@@ -393,9 +393,9 @@ func (m *Manager) run(ctx context.Context, account auth.LoadedAccount, client *g
 		err = withAccountProxyHint(account.ProxyURL, err)
 		retry := retryInterval(settings.RetryInterval, err)
 		if m.pool.MarkFailed(account.ID, err) {
-			logging.Error(account.ID, "账号初始化失败", "耗时", time.Since(started), "下次重试", retry, "错误", err)
+			logging.Error(account.ID, "account init failed", "elapsed", time.Since(started), "nextRetry", retry, "error", err)
 		} else {
-			logging.Debug(account.ID, "账号初始化失败", "错误", err)
+			logging.Debug(account.ID, "account init failed", "error", err)
 		}
 		first()
 		if !sleep(ctx, retry) {
@@ -422,28 +422,28 @@ func (m *Manager) run(ctx context.Context, account auth.LoadedAccount, client *g
 			logCatalogChange(account.ID, before, catalogOf(client))
 			if state == balancer.StateAuthRequired || state == balancer.StateUnavailable {
 				m.pool.MarkReady(account.ID)
-				logging.Info(account.ID, "账号恢复就绪", "耗时", time.Since(started))
+				logging.Info(account.ID, "account recovered and ready", "elapsed", time.Since(started))
 			}
-			logging.Debug(account.ID, "Cookie 轮换完成", "耗时", time.Since(started), "下次", next)
+			logging.Debug(account.ID, "cookie rotation completed", "elapsed", time.Since(started), "next", next)
 		case rotationTooSoon(err):
-			logging.Debug(account.ID, "Cookie 轮换过早", "下次", next)
+			logging.Debug(account.ID, "cookie rotation too soon", "next", next)
 		case gemini.IsAuthenticationError(err):
 			if account.OAuth == nil {
 				next = max(next, time.Hour)
 			}
 			if m.pool.MarkFailed(account.ID, err) {
-				logging.Warn(account.ID, "账号会话失效", "下次检查", next, "错误", err)
+				logging.Warn(account.ID, "account session expired", "nextCheck", next, "error", err)
 			}
 		case errors.Is(err, gemini.ErrAccountRestricted):
 			if m.pool.MarkFailed(account.ID, err) {
-				logging.Warn(account.ID, "账号不可用", "下次检查", next, "错误", err)
+				logging.Warn(account.ID, "account unavailable", "nextCheck", next, "error", err)
 			}
 		case errors.Is(err, gemini.ErrCaptcha):
 			m.pool.ReportFailure(account.ID, "", err)
 			continue
 		default:
 			m.pool.RecordError(account.ID, err)
-			logging.Warn(account.ID, "Cookie 轮换失败", "下次", next, "错误", err)
+			logging.Warn(account.ID, "cookie rotation failed", "next", next, "error", err)
 		}
 		if !sleep(ctx, rotationWait(next)) {
 			return
@@ -451,10 +451,10 @@ func (m *Manager) run(ctx context.Context, account auth.LoadedAccount, client *g
 	}
 }
 
-// rotationJitter 是周期轮换的随机错峰上限，避免同一出口的多个账号同时发出轮换与重读请求
+// rotationJitter is the maximum random stagger added to periodic rotations so multiple accounts sharing an exit do not rotate or reload at once.
 const rotationJitter = 30 * time.Second
 
-// rotationWait 在长周期轮换间隔上加随机错峰，短间隔与设备绑定主动刷新保持原值
+// rotationWait adds random stagger to long periodic rotation intervals while preserving short intervals and device-bound active refreshes.
 func rotationWait(next time.Duration) time.Duration {
 	if next < guestReloadInterval {
 		return next
@@ -462,7 +462,7 @@ func rotationWait(next time.Duration) time.Duration {
 	return next + rand.N(rotationJitter)
 }
 
-// waitCaptchaCooldown 在账号处于人机验证冷却期间暂停后台请求，冷却结束、被手动清除或 ctx 取消时返回
+// waitCaptchaCooldown pauses background requests while the account is in a captcha cooldown, returning when the cooldown expires, is manually cleared, or ctx is canceled.
 func (m *Manager) waitCaptchaCooldown(ctx context.Context, accountID string) bool {
 	for {
 		until := m.pool.CaptchaCooldownUntil(accountID)
@@ -483,7 +483,7 @@ func (m *Manager) waitCaptchaCooldown(ctx context.Context, accountID string) boo
 	}
 }
 
-// initialize 读取首页参数、模型目录、偏好与用量；官网不提供该账号用量数据时（例如 Google Workspace 账号）照常就绪
+// initialize loads homepage parameters, the model catalog, preferences, and usage; if usage data is unavailable for an account (e.g., Google Workspace), it still becomes ready.
 func initialize(ctx context.Context, client *gemini.Client, timeout time.Duration) error {
 	initContext, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -496,28 +496,28 @@ func initialize(ctx context.Context, client *gemini.Client, timeout time.Duratio
 	return nil
 }
 
-// rotationTooSoon 判断轮换失败是否为距上次轮换过近的 429，排除人机验证拦截
+// rotationTooSoon reports whether a rotation failure is a 429 due to rotating too soon after the previous one, excluding captcha blocks.
 func rotationTooSoon(err error) bool {
 	var protocolErr *gemini.ProtocolError
 	return !errors.Is(err, gemini.ErrCaptcha) && errors.As(err, &protocolErr) && protocolErr.Code == 429
 }
 
 func logReady(account auth.LoadedAccount, client *gemini.Client, duration time.Duration) {
-	fields := []any{"模型", len(client.Models()), "窗口", client.ContextWindow()}
+	fields := []any{"models", len(client.Models()), "window", client.ContextWindow()}
 	if tier := client.Tier(); tier != "" {
-		fields = append([]any{"层级", tier}, fields...)
+		fields = append([]any{"tier", tier}, fields...)
 	}
 	if email := client.Email(); email != "" {
-		fields = append([]any{"邮箱", email}, fields...)
+		fields = append([]any{"email", email}, fields...)
 	}
 	if account.ProxyURL != "" {
-		fields = append(fields, "代理", proxypool.Redact(account.ProxyURL))
+		fields = append(fields, "proxy", proxypool.Redact(account.ProxyURL))
 	}
-	fields = append(fields, "耗时", duration)
-	logging.Info(account.ID, "账号就绪", fields...)
+	fields = append(fields, "elapsed", duration)
+	logging.Info(account.ID, "account ready", fields...)
 }
 
-// accountCatalog 是账号的层级与模型 ID，用于发现定期重读后的变化
+// accountCatalog holds an account's tier and model IDs for detecting changes after periodic reloads.
 type accountCatalog struct {
 	tier   string
 	models []string
@@ -531,24 +531,24 @@ func catalogOf(client *gemini.Client) accountCatalog {
 	return catalog
 }
 
-// logCatalogChange 在账号层级变化时写一条警告，模型目录变化时写一行日志列出增减的模型
+// logCatalogChange logs a warning when an account's tier changes and an info line listing added/removed models when its catalog changes.
 func logCatalogChange(accountID string, before, after accountCatalog) {
 	if before.tier != after.tier {
-		logging.Warn(accountID, "账号订阅层级变化", "层级", before.tier+" → "+after.tier)
+		logging.Warn(accountID, "account subscription tier changed", "tier", before.tier+" → "+after.tier)
 	}
 	var fields []any
 	if added := missingFrom(after.models, before.models); len(added) > 0 {
-		fields = append(fields, "新增", strings.Join(added, ","))
+		fields = append(fields, "added", strings.Join(added, ","))
 	}
 	if removed := missingFrom(before.models, after.models); len(removed) > 0 {
-		fields = append(fields, "移除", strings.Join(removed, ","))
+		fields = append(fields, "removed", strings.Join(removed, ","))
 	}
 	if len(fields) > 0 {
-		logging.Info(accountID, "账号模型目录变化", fields...)
+		logging.Info(accountID, "account model catalog changed", fields...)
 	}
 }
 
-// missingFrom 返回 ids 中不在 others 里的 ID
+// missingFrom returns IDs present in ids but absent from others.
 func missingFrom(ids, others []string) []string {
 	var missing []string
 	for _, id := range ids {
@@ -568,13 +568,13 @@ func (m *Manager) state(accountID string) string {
 	return ""
 }
 
-// stop 停止账号的生命周期协程并等待其退出
+// stop stops the account's lifecycle goroutine and waits for it to exit.
 func (m *Manager) stop(accountID string) (*managed, error) {
 	m.mu.Lock()
 	entry := m.accounts[accountID]
 	m.mu.Unlock()
 	if entry == nil {
-		return nil, fmt.Errorf("账号 %q 不存在", accountID)
+		return nil, fmt.Errorf("account %q does not exist", accountID)
 	}
 	if entry.cancel != nil {
 		entry.cancel()
@@ -584,7 +584,7 @@ func (m *Manager) stop(accountID string) (*managed, error) {
 	return entry, nil
 }
 
-// Remove 停止并删除账号与其认证状态文件
+// Remove stops and deletes an account along with its auth state file.
 func (m *Manager) Remove(accountID string) error {
 	defer m.operate(accountID)()
 	entry, err := m.stop(accountID)
@@ -605,15 +605,15 @@ func (m *Manager) Remove(accountID string) error {
 	if entry.account.File != nil {
 		path := entry.account.File.Path()
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("删除认证状态 %s: %w", path, err)
+			return fmt.Errorf("remove auth state %s: %w", path, err)
 		}
 		_ = os.Remove(filepath.Dir(path))
 	}
-	logging.Info(accountID, "账号已删除")
+	logging.Info(accountID, "account removed")
 	return nil
 }
 
-// SetEnabled 启用或停用账号并写回认证状态
+// SetEnabled enables or disables an account and writes the change back to its auth state.
 func (m *Manager) SetEnabled(accountID string, enabled bool) error {
 	defer m.operate(accountID)()
 	entry, err := m.stop(accountID)
@@ -628,15 +628,15 @@ func (m *Manager) SetEnabled(accountID string, enabled bool) error {
 	entry.account.Disabled = !enabled
 	if !enabled {
 		m.pool.SetDisabled(accountID, true)
-		logging.Info(accountID, "账号已停用")
+		logging.Info(accountID, "account disabled")
 		return nil
 	}
 	m.pool.SetDisabled(accountID, false)
-	logging.Info(accountID, "账号已启用")
+	logging.Info(accountID, "account enabled")
 	return m.restart(entry.account)
 }
 
-// SetProxy 修改账号固定代理并重新初始化账号，空值表示从代理池分配，direct 表示直连
+// SetProxy updates an account's fixed proxy and reinitializes it; empty string assigns from the pool, and "direct" uses a direct connection.
 func (m *Manager) SetProxy(accountID string, proxy string) error {
 	proxy = strings.TrimSpace(proxy)
 	if proxy != "" && proxy != proxypool.Direct {
@@ -655,18 +655,18 @@ func (m *Manager) SetProxy(accountID string, proxy string) error {
 		}
 	}
 	entry.account.ProxyURL, _ = m.accountProxy(entry.account)
-	logging.Info(accountID, "账号代理已更新", "代理", cmp.Or(proxypool.Redact(entry.account.ProxyURL), "直连"))
+	logging.Info(accountID, "account proxy updated", "proxy", cmp.Or(proxypool.Redact(entry.account.ProxyURL), "direct"))
 	return m.restart(entry.account)
 }
 
-// TemporaryClient 以停用账号当前的认证状态新建并初始化一个不进入账号池的客户端，账号保持停用
+// TemporaryClient creates and initializes a standalone client from a disabled account's current auth state without adding it to the pool; the account remains disabled.
 func (m *Manager) TemporaryClient(ctx context.Context, accountID string) (*gemini.Client, error) {
 	m.mu.Lock()
 	entry := m.accounts[accountID]
 	settings := m.settings
 	m.mu.Unlock()
 	if entry == nil {
-		return nil, fmt.Errorf("账号 %q 不存在", accountID)
+		return nil, fmt.Errorf("account %q does not exist", accountID)
 	}
 	account := entry.account
 	if account.File != nil {
@@ -692,7 +692,7 @@ func (m *Manager) TemporaryClient(ctx context.Context, accountID string) (*gemin
 	return client, nil
 }
 
-// Verify 重新初始化账号并返回结果
+// Verify reinitializes an account and returns the result.
 func (m *Manager) Verify(accountID string) error {
 	defer m.operate(accountID)()
 	entry, err := m.stop(accountID)
@@ -700,9 +700,9 @@ func (m *Manager) Verify(accountID string) error {
 		return err
 	}
 	if entry.account.Disabled {
-		return fmt.Errorf("账号 %q 已停用", accountID)
+		return fmt.Errorf("account %q is disabled", accountID)
 	}
-	logging.Info(accountID, "账号重新验证")
+	logging.Info(accountID, "re-verifying account")
 	if err := m.restart(entry.account); err != nil {
 		return err
 	}
@@ -714,7 +714,7 @@ func (m *Manager) Verify(accountID string) error {
 	return nil
 }
 
-// SetSettings 修改账号配置并并行以新设置替换受影响账号的客户端，新客户端首轮初始化结束前旧客户端照常处理请求：代理池变化时为分到的代理有变化的账号与访客会话，历史记录变化时为全部账号，并发设置变化时为全部账号与访客会话
+// SetSettings updates account settings and concurrently replaces affected clients while existing clients continue serving until first init completes: proxy pool changes affect accounts whose assigned proxy changed and the guest session; save-history changes affect all accounts; concurrency changes affect all accounts and the guest session.
 func (m *Manager) SetSettings(settings Settings) {
 	m.mu.Lock()
 	previous := m.settings
@@ -754,17 +754,17 @@ func (m *Manager) SetSettings(settings Settings) {
 	wait.Wait()
 }
 
-// usesGlobalProxy 报告账号没有固定代理、从代理池分配
+// usesGlobalProxy reports whether an account has no fixed proxy and is assigned from the proxy pool.
 func usesGlobalProxy(account auth.LoadedAccount) bool {
 	return fixedProxy(account) == ""
 }
 
-// restart 以新客户端重新启动账号并等待首轮初始化结束
+// restart relaunches an account with a new client and waits for its first init round to finish.
 func (m *Manager) restart(account auth.LoadedAccount) error {
 	return m.await(func(firstDone func()) { m.launch(account, nil, nil, firstDone) })
 }
 
-// await 调用 launch 并等待它的首轮初始化结束或服务停止
+// await calls launch and waits for its first init round to complete or the service to stop.
 func (m *Manager) await(launch func(firstDone func())) error {
 	done := make(chan struct{})
 	launch(sync.OnceFunc(func() { close(done) }))
@@ -776,15 +776,14 @@ func (m *Manager) await(launch func(firstDone func())) error {
 	}
 }
 
-// IDs 返回按登记顺序排列的账号 ID
+// IDs returns account IDs in registration order.
 func (m *Manager) IDs() []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append([]string(nil), m.order...)
 }
 
-
-// ImportCookie 从 Cookie Header、浏览器导出的 JSON 或 Netscape cookies.txt 导入账号并启动
+// ImportCookie imports and starts an account from a Cookie header, browser-exported JSON, or Netscape cookies.txt.
 func (m *Manager) ImportCookie(ctx context.Context, cookies string, id string, proxy string, authUser int) (string, error) {
 	path, _, err := chromeauth.ImportCookies(ctx, chromeauth.CookieImportOptions{Cookies: cookies, ID: id, Output: m.Settings().AuthDir, Proxy: proxy, RequestProxy: m.importProxy(), AuthUser: authUser})
 	if err != nil {
@@ -793,11 +792,11 @@ func (m *Manager) ImportCookie(ctx context.Context, cookies string, id string, p
 	return m.addFile(path)
 }
 
-// ImportState 校验 setup --remote 上传的认证状态，写入认证目录后新增或更新账号
+// ImportState validates the auth state uploaded by setup --remote, writes it to the auth directory, and adds or updates the account.
 func (m *Manager) ImportState(data []byte) (string, error) {
 	var state auth.StorageState
 	if err := json.Unmarshal(data, &state); err != nil {
-		return "", fmt.Errorf("认证状态无效: %w", err)
+		return "", fmt.Errorf("invalid auth state: %w", err)
 	}
 	state.Metadata.ID = chromeauth.AccountID(state.Metadata.ID)
 	path := filepath.Join(m.Settings().AuthDir, state.Metadata.ID, "storage-state.json")
@@ -812,7 +811,7 @@ func (m *Manager) ImportState(data []byte) (string, error) {
 	return m.addFile(file.Path())
 }
 
-// addFile 读取认证状态文件，账号已存在时以新文件替换该账号的客户端并在新客户端首轮初始化结束前由旧客户端处理请求，否则新增
+// addFile reads an auth state file; if the account already exists, replaces its client while letting the old client serve until the new client's first init finishes, otherwise adds it.
 func (m *Manager) addFile(path string) (string, error) {
 	file, err := auth.Load(path)
 	if err != nil {
@@ -827,25 +826,25 @@ func (m *Manager) addFile(path string) (string, error) {
 		m.mu.Lock()
 		previous := m.accounts[account.ID]
 		m.mu.Unlock()
-		logging.Info(account.ID, "账号认证已更新")
+		logging.Info(account.ID, "account credentials updated")
 		return account.ID, m.await(func(firstDone func()) { m.launch(account, previous, nil, firstDone) })
 	}
-	logging.Info(account.ID, "账号已导入")
+	logging.Info(account.ID, "account imported")
 	return account.ID, m.Add(account)
 }
 
-// SetPairingRenewal 更新账号的远程配对续签凭据摘要并写回
+// SetPairingRenewal updates an account's remote pairing renewal credential digest and writes it back.
 func (m *Manager) SetPairingRenewal(accountID string, digest string) error {
 	m.mu.Lock()
 	entry := m.accounts[accountID]
 	m.mu.Unlock()
 	if entry == nil {
-		return fmt.Errorf("账号 %q 不存在", accountID)
+		return fmt.Errorf("account %q does not exist", accountID)
 	}
 	return entry.account.File.SetPairingRenewal(digest)
 }
 
-// PairingRenewal 返回账号保存的远程配对续签凭据摘要，账号不存在或没有远程配对时为空
+// PairingRenewal returns the saved remote pairing renewal credential digest, or empty if the account does not exist or has no remote pairing.
 func (m *Manager) PairingRenewal(accountID string) string {
 	m.mu.Lock()
 	entry := m.accounts[accountID]

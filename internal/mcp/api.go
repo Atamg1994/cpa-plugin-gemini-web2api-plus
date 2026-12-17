@@ -11,10 +11,10 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// forwardedHeaders 是转给进程内公开 API 请求的鉴权与来源请求头
+// forwardedHeaders lists auth and origin headers forwarded to in-process public API calls.
 var forwardedHeaders = []string{"Authorization", "X-Api-Key", "X-Goog-Api-Key", "Origin"}
 
-// recorder 收集进程内公开 API 请求的响应
+// recorder captures responses from in-process public API requests.
 type recorder struct {
 	header http.Header
 	status int
@@ -40,7 +40,7 @@ func (r *recorder) WriteHeader(status int) {
 
 func (r *recorder) Flush() {}
 
-// do 以 MCP 请求的鉴权头与 key 查询参数、来源地址与上下文向本服务公开 API 发出一个请求
+// do dispatches an internal public API request using the MCP request's auth headers, key query parameter, remote address, and context.
 func (s *server) do(c *gin.Context, method string, path string, body any) (int, http.Header, []byte) {
 	var reader io.Reader = http.NoBody
 	if body != nil {
@@ -70,7 +70,7 @@ func (s *server) do(c *gin.Context, method string, path string, body any) (int, 
 	return response.status, response.header, response.body.Bytes()
 }
 
-// call 发出公开 API 请求并把 200 响应解码到 target，其余状态返回写明公开 API 错误信息的错误
+// call invokes a public API endpoint and decodes a 200 response into target, returning an error with the API message for other statuses.
 func (s *server) call(c *gin.Context, method string, path string, body any, target any) error {
 	status, _, data := s.do(c, method, path, body)
 	if status != http.StatusOK {
@@ -79,7 +79,7 @@ func (s *server) call(c *gin.Context, method string, path string, body any, targ
 	return json.Unmarshal(data, target)
 }
 
-// apiError 返回公开 API 错误响应中的状态与信息
+// apiError extracts the status code and error message from a public API error response.
 func apiError(status int, body []byte) error {
 	var envelope struct {
 		Error struct {

@@ -10,7 +10,7 @@ import (
 
 const preferencesRPC = "ESY5D"
 
-// preferenceFields 是官网首页读取账号偏好时请求的字段号
+// preferenceFields lists the field numbers requested when loading account preferences on the home page.
 var preferenceFields = []int{
 	2, 3, 7, 8, 9, 10, 11, 16, 18, 19, 20, 23, 24, 25, 26, 27, 28, 29, 31, 32, 33, 34, 35, 37,
 	39, 40, 41, 42, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 64,
@@ -23,22 +23,22 @@ var preferenceFields = []int{
 }
 
 const (
-	// preferenceSlot41 是决定生成载荷 41 槽取值的账号偏好字段
+	// preferenceSlot41 is the account preference field that determines slot 41 of the generate payload.
 	preferenceSlot41 = 25
-	// preferenceSlot91 是决定生成载荷 91 槽取值的账号偏好字段
+	// preferenceSlot91 is the account preference field that determines slot 91 of the generate payload.
 	preferenceSlot91 = 261
-	// preferenceUploadTerms 是账号最近一次同意上传条款的 Unix 秒数
+	// preferenceUploadTerms is the Unix timestamp in seconds when the account last accepted upload terms.
 	preferenceUploadTerms = 145
-	// preferenceTaskOnboarded 是账号已完成 Task 首次使用确认的偏好字段
+	// preferenceTaskOnboarded is the preference field indicating the account completed Task first-use onboarding.
 	preferenceTaskOnboarded = 222
-	// preferenceSelectedModel 是官网模型选择器当前选中模型的 hash，页面打开时预选该模型
+	// preferenceSelectedModel is the hash of the currently selected model in the web model picker, preselected on page load.
 	preferenceSelectedModel = 100
 )
 
-// Preferences 是 ESY5D 返回的账号偏好消息，字段号超出数组的值位于末尾的稀疏对象
+// Preferences is the account preferences message returned by ESY5D; field numbers beyond the array length live in a trailing sparse map.
 type Preferences []any
 
-// Field 按字段号返回偏好值
+// Field returns the preference value for the given field number.
 func (p Preferences) Field(number int) any {
 	values := []any(p)
 	if len(values) > 0 {
@@ -55,7 +55,7 @@ func (p Preferences) Field(number int) any {
 	return values[number-1]
 }
 
-// with 返回把字段号设为 value 的偏好副本
+// with returns a copy of preferences with the given field number set to value.
 func (p Preferences) with(number int, value any) Preferences {
 	values := slices.Clone([]any(p))
 	if len(values) > 0 {
@@ -77,13 +77,13 @@ func (p Preferences) with(number int, value any) Preferences {
 	return values
 }
 
-// Bool 按字段号返回布尔偏好，缺失时为 false
+// Bool returns a boolean preference by field number, defaulting to false if missing.
 func (p Preferences) Bool(number int) bool {
 	value, _ := p.Field(number).(bool)
 	return value
 }
 
-// fetchPreferences 以官网首页的字段列表读取账号偏好
+// fetchPreferences loads account preferences using the home page's field list.
 func (c *Client) fetchPreferences(ctx context.Context, bootstrap Bootstrap) (Preferences, error) {
 	request, err := json.Marshal([]any{nil, preferenceFields})
 	if err != nil {
@@ -97,7 +97,7 @@ func (c *Client) fetchPreferences(ctx context.Context, bootstrap Bootstrap) (Pre
 	return Preferences(preferences), nil
 }
 
-// selectedModelMode 返回官网页面打开时预选模型的 mode，偏好字段 100 缺失或不在目录中时取账号默认模型
+// selectedModelMode returns the mode of the model preselected on page load, falling back to the account default model when preference field 100 is missing or absent from the catalog.
 func selectedModelMode(catalog ModelCatalog, preferences Preferences) int {
 	if hash, ok := preferences.Field(preferenceSelectedModel).(string); ok {
 		if model, err := catalog.Resolve(hash); err == nil {

@@ -13,21 +13,21 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// CatalogModel 是公开目录中的一个模型及其在账号间的上下文窗口范围
+// CatalogModel represents a model in the public catalog along with its context window range across accounts
 type CatalogModel struct {
 	gemini.Model
 	MinInputTokenLimit int
 	MaxInputTokenLimit int
 	AccountCount       int
-	// Accounts 为提供该模型的已就绪账号
+	// Accounts lists ready accounts providing this model
 	Accounts []string
-	// AliasOf 为 MODEL_MAPPING 别名或改名前的旧 ID 指向的模型 ID
+	// AliasOf is the target model ID for a MODEL_MAPPING alias or a pre-rename legacy ID
 	AliasOf string
-	// Hidden 表示该模型当前在设置中关闭、不在公开 API 开放
+	// Hidden indicates the model is disabled in settings and excluded from the public API
 	Hidden bool
 }
 
-// Catalog 汇总已就绪或已读取目录的账号并在 API 中开放的模型目录，隐藏的模型不列出
+// Catalog aggregates the public model catalog across ready or cataloged accounts, excluding hidden models
 func Catalog(pool *balancer.AccountPool) []CatalogModel {
 	all := AllCatalog(pool)
 	visible := make([]CatalogModel, 0, len(all))
@@ -39,7 +39,7 @@ func Catalog(pool *balancer.AccountPool) []CatalogModel {
 	return visible
 }
 
-// AllCatalog 汇总已就绪或已读取目录的账号的全部模型目录（含在设置中关闭的模型），追加 gemini-default、MODEL_MAPPING 中指向已有模型的别名与改名前的旧 ID
+// AllCatalog aggregates the full model catalog across ready or cataloged accounts (including hidden models), adding gemini-default, MODEL_MAPPING aliases targeting known models, and pre-rename legacy IDs
 func AllCatalog(pool *balancer.AccountPool) []CatalogModel {
 	accounts := pool.CatalogAccounts()
 	byID := make(map[string]CatalogModel)
@@ -191,7 +191,7 @@ func AllCatalog(pool *balancer.AccountPool) []CatalogModel {
 	return models
 }
 
-// findModel 在公开目录中查找模型 ID、别名或改名前的旧 ID，ID 可带 models/ 或 google/ 前缀
+// findModel searches the public catalog for a model ID, alias, or legacy pre-rename ID (accepting models/ or google/ prefixes)
 func findModel(pool *balancer.AccountPool, id string) (CatalogModel, bool) {
 	id = gemini.NormalizeModelID(id)
 	for _, model := range Catalog(pool) {
@@ -202,7 +202,7 @@ func findModel(pool *balancer.AccountPool, id string) (CatalogModel, bool) {
 	return CatalogModel{}, false
 }
 
-// lookupModel 在公开目录中查找模型 ID 或别名，找不到时按 modelKnown 返回 503 或 404 错误
+// lookupModel finds a model ID or alias in the public catalog, returning a 503 or 404 from modelKnown when missing
 func lookupModel(pool *balancer.AccountPool, id string) (CatalogModel, error) {
 	if model, ok := findModel(pool, id); ok {
 		return model, nil
@@ -213,7 +213,7 @@ func lookupModel(pool *balancer.AccountPool, id string) (CatalogModel, error) {
 	return CatalogModel{}, &gemini.ProtocolError{HTTPStatus: http.StatusNotFound, Message: modelNotFoundMessage(pool, id)}
 }
 
-// modelNotFoundMessage 返回模型不存在的说明并列出可用模型
+// modelNotFoundMessage returns a missing-model error message listing available models
 func modelNotFoundMessage(pool *balancer.AccountPool, id string) string {
 	models := Catalog(pool)
 	ids := make([]string, 0, len(models))
@@ -244,7 +244,7 @@ func openAIModelObject(model CatalogModel) gin.H {
 	return object
 }
 
-// inputModalities 返回模型接受的输入类型：图片、视频与音乐工具接受文字与参考图，对话模型另接受音频、视频与文件附件
+// inputModalities returns accepted input modalities for a model: image/video/music tools accept text and reference images; chat models also accept audio, video, and file attachments
 func inputModalities(model gemini.Model) []string {
 	switch model.Feature {
 	case gemini.FeatureImage, gemini.FeatureVideo, gemini.FeatureMusic:
@@ -272,7 +272,7 @@ func geminiModelObject(model CatalogModel) gin.H {
 	}
 }
 
-// ListModelsHandler 返回 OpenAI 模型目录，带 anthropic-version 头时返回 Anthropic 格式，没有任何目录时返回 503
+// ListModelsHandler returns the OpenAI model catalog (or Anthropic format when anthropic-version is present), returning 503 if no catalog is ready
 func ListModelsHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if len(pool.CatalogAccounts()) == 0 {
@@ -304,7 +304,7 @@ func ListModelsHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	}
 }
 
-// RetrieveModelHandler 返回单个模型，带 anthropic-version 头时返回 Anthropic 格式
+// RetrieveModelHandler returns a single model (or Anthropic format when anthropic-version is present)
 func RetrieveModelHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		bindScope(c, pool, c.Param("model"))
@@ -323,7 +323,7 @@ func RetrieveModelHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	}
 }
 
-// GeminiListModelsHandler 按 pageSize 与 pageToken 分页返回 Gemini 模型目录，没有任何目录时返回 503
+// GeminiListModelsHandler returns the Gemini model catalog paginated by pageSize and pageToken, or 503 if no catalog is ready
 func GeminiListModelsHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if len(pool.CatalogAccounts()) == 0 {
@@ -347,7 +347,7 @@ func GeminiListModelsHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	}
 }
 
-// geminiPage 按 Gemini API 的 pageSize（默认 50、最多 1000）与 pageToken（下一页的起始位置）返回一页与下一页令牌
+// geminiPage paginates items using Gemini API pageSize (default 50, max 1000) and pageToken (next start offset)
 func geminiPage(c *gin.Context, items []CatalogModel) ([]CatalogModel, string, error) {
 	size, offset := 50, 0
 	if value := c.Query("pageSize"); value != "" {
@@ -373,7 +373,7 @@ func geminiPage(c *gin.Context, items []CatalogModel) ([]CatalogModel, string, e
 	return items[offset:end], "", nil
 }
 
-// GeminiGetModelHandler 返回单个 Gemini 模型
+// GeminiGetModelHandler returns a single Gemini model
 func GeminiGetModelHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		bindScope(c, pool, c.Param("model"))
@@ -386,12 +386,12 @@ func GeminiGetModelHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	}
 }
 
-// WriteOpenAINotFound 以 OpenAI 错误体返回未知路由
+// WriteOpenAINotFound writes an OpenAI-formatted unknown route error
 func WriteOpenAINotFound(c *gin.Context) {
 	writeOpenAIError(c, http.StatusNotFound, "unknown_url", fmt.Sprintf("Unknown request URL: %s %s", c.Request.Method, c.Request.URL.Path))
 }
 
-// WriteGeminiNotFound 以 Google 错误体返回未知路由
+// WriteGeminiNotFound writes a Google-formatted unknown route error
 func WriteGeminiNotFound(c *gin.Context) {
 	writeGeminiError(c, http.StatusNotFound, "NOT_FOUND", fmt.Sprintf("Unknown request URL: %s %s", c.Request.Method, c.Request.URL.Path))
 }

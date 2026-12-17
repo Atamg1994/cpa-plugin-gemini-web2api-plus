@@ -9,10 +9,10 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/logging"
 )
 
-// DefaultModelID 是解析为各账号官方默认模型的公开 ID
+// DefaultModelID is the public model ID that resolves to each account's official default model.
 const DefaultModelID = "gemini-default"
 
-// CatalogEntry 是账号目录中一个位置键上的公开 ID 与模型 hash，Alternate 是该位置在两个名称间交替时的另一个 ID
+// CatalogEntry holds the public ID and model hash at a position key in an account's catalog; Alternate is the other ID when the position alternates between two names.
 type CatalogEntry struct {
 	Position  string `json:"position"`
 	ID        string `json:"id"`
@@ -20,26 +20,26 @@ type CatalogEntry struct {
 	Alternate string `json:"alternate,omitempty"`
 }
 
-// AccountCatalog 是账号最近一次读取的目录：层级、各位置键上的公开 ID 与上锁的公开 ID
+// AccountCatalog records an account's most recently observed catalog: tier, entries by position key, and locked public IDs.
 type AccountCatalog struct {
 	Tier    string         `json:"tier"`
 	Entries []CatalogEntry `json:"entries"`
 	Locked  []string       `json:"locked,omitempty"`
 }
 
-// ModelRename 是一条同一位置模型 hash 不变而公开 ID 变化时的改名记录
+// ModelRename records a rename where a position's public ID changed while its model hash stayed the same.
 type ModelRename struct {
 	Current string `json:"current"`
 	Hash    string `json:"hash"`
 }
 
-// ModelNameStore 保存公开 ID 的改名记录与各账号最近一次读取的目录
+// ModelNameStore persists public ID rename records and each account's most recently observed catalog.
 type ModelNameStore interface {
 	LoadModelNames() (renames map[string]ModelRename, catalogs map[string]AccountCatalog, err error)
 	SaveModelNames(accountID string, catalog AccountCatalog, renames map[string]ModelRename) error
 }
 
-// modelNames 是进程内的改名记录（旧 ID 到当前 ID 与模型 hash）与各账号最近一次读取的目录
+// modelNames holds in-process rename records (old ID to current ID and model hash) and each account's most recently observed catalog.
 var modelNames struct {
 	sync.RWMutex
 	renames  map[string]ModelRename
@@ -47,7 +47,7 @@ var modelNames struct {
 	store    ModelNameStore
 }
 
-// LoadModelNames 从 store 读入带模型 hash 的改名记录与各账号最近的目录，之后读到的目录写回 store
+// LoadModelNames loads rename records with model hashes and recent per-account catalogs from store, and persists subsequent catalog observations back to store.
 func LoadModelNames(store ModelNameStore) error {
 	loaded, catalogs, err := store.LoadModelNames()
 	if err != nil {
@@ -65,7 +65,7 @@ func LoadModelNames(store ModelNameStore) error {
 	return nil
 }
 
-// DetachModelNameStore 在 store 关闭前解除模型名称记录对它的引用，避免进程内重建运行时继续写入已关闭的存储
+// DetachModelNameStore clears the reference to store before closing it, preventing an in-process runtime rebuild from writing to a closed store.
 func DetachModelNameStore(store ModelNameStore) {
 	if store == nil {
 		return
@@ -77,7 +77,7 @@ func DetachModelNameStore(store ModelNameStore) {
 	modelNames.Unlock()
 }
 
-// NormalizeModelID 返回去掉首尾空白、Gemini API 的 models/ 前缀、社区通用的 google/ 前缀与 Claude Code 1M 上下文模式的 [1m] 后缀并转为小写的模型 ID
+// NormalizeModelID trims whitespace, strips Gemini API's models/ prefix, the community google/ prefix, and Claude Code's [1m] 1M-context suffix, and lowercases the model ID.
 func NormalizeModelID(value string) string {
 	value = strings.ToLower(strings.TrimSpace(value))
 	value = strings.TrimSuffix(value, "[1m]")
@@ -85,7 +85,7 @@ func NormalizeModelID(value string) string {
 	return strings.TrimPrefix(value, "google/")
 }
 
-// CanonicalModelID 返回规范化后的模型 ID，有改名记录时为改名后的当前 ID
+// CanonicalModelID returns the normalized model ID, mapped to its current ID if a rename record exists.
 func CanonicalModelID(value string) string {
 	id := NormalizeModelID(value)
 	if rename, ok := renamedModel(id); ok {
@@ -94,7 +94,7 @@ func CanonicalModelID(value string) string {
 	return id
 }
 
-// renamedModel 返回旧 ID 改名后的当前 ID 与模型 hash
+// renamedModel returns the current ID and model hash for a renamed old ID.
 func renamedModel(id string) (ModelRename, bool) {
 	modelNames.RLock()
 	defer modelNames.RUnlock()
@@ -102,7 +102,7 @@ func renamedModel(id string) (ModelRename, bool) {
 	return rename, ok
 }
 
-// alternateModel 返回账号最近一次读取的目录中与 id 交替出现在同一位置上的当前 ID
+// alternateModel returns the current ID alternating at the same position as id in the account's most recently observed catalog.
 func alternateModel(accountID, id string) (string, bool) {
 	id = NormalizeModelID(id)
 	modelNames.RLock()
@@ -115,21 +115,21 @@ func alternateModel(accountID, id string) (string, bool) {
 	return "", false
 }
 
-// ModelRenames 返回改名记录的副本，键为旧 ID，值为当前 ID 与模型 hash
+// ModelRenames returns a copy of rename records keyed by old ID with current ID and model hash.
 func ModelRenames() map[string]ModelRename {
 	modelNames.RLock()
 	defer modelNames.RUnlock()
 	return maps.Clone(modelNames.renames)
 }
 
-// AccountCatalogs 返回各账号最近一次读取的目录副本
+// AccountCatalogs returns a copy of each account's most recently observed catalog.
 func AccountCatalogs() map[string]AccountCatalog {
 	modelNames.RLock()
 	defer modelNames.RUnlock()
 	return maps.Clone(modelNames.catalogs)
 }
 
-// ObserveCatalog 把账号当前的目录与层级交给 observeCatalog，尚未初始化时不做任何事
+// ObserveCatalog passes the account's current catalog and tier to observeCatalog; no-op before initialization.
 func (c *Client) ObserveCatalog() {
 	bootstrap, err := c.bootstrapSnapshot()
 	if err != nil {
@@ -138,7 +138,7 @@ func (c *Client) ObserveCatalog() {
 	observeCatalog(c.accountID, c.tierFor(bootstrap), bootstrap.Catalog)
 }
 
-// observeCatalog 记录账号读到的目录：与该账号上次同层级的目录比较，同一位置键上模型 hash 不变且 ID 由 A 变为 B、A 不在新目录且 B 不在旧目录时记一条改名，已有指向 A 且同 hash 的记录改指 B；B 已记为同 hash 改名到 A 时是目录在两个名称间交替，不记改名，把 A 记为该位置的交替 ID；再保存本次目录
+// observeCatalog records an account's observed catalog: comparing against the previous catalog at the same tier, if a position key keeps the same hash while its ID changes from A to B (with A absent from the new catalog and B absent from the old), it records a rename and updates any existing same-hash renames pointing to A to point to B; if B already has a same-hash rename to A, the catalog is alternating between two names so A is recorded as the position's Alternate ID instead; finally saves the current catalog.
 func observeCatalog(accountID, tier string, catalog ModelCatalog) {
 	current := AccountCatalog{Tier: tier, Locked: slices.Clone(catalog.locked)}
 	ids := make(map[string]bool)
@@ -195,13 +195,13 @@ func observeCatalog(accountID, tier string, catalog ModelCatalog) {
 			}
 			modelNames.renames[entry.ID] = ModelRename{Current: next.ID, Hash: next.Hash}
 			delete(modelNames.renames, next.ID)
-			logging.Info(accountID, "模型改名", "旧 ID", entry.ID, "新 ID", next.ID, "hash", next.Hash)
+			logging.Info(accountID, "model renamed", "old_id", entry.ID, "new_id", next.ID, "hash", next.Hash)
 		}
 	}
 	modelNames.catalogs[accountID] = current
 	if modelNames.store != nil {
 		if err := modelNames.store.SaveModelNames(accountID, current, modelNames.renames); err != nil {
-			logging.Warn(accountID, "保存模型目录与改名记录失败", "错误", err)
+			logging.Warn(accountID, "failed to save model catalog and rename records", "error", err)
 		}
 	}
 }

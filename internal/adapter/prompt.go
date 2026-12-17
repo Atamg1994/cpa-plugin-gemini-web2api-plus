@@ -16,7 +16,7 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
 )
 
-// writeTextSegment 把同一消息的一个文本段写入提示词，与前文相接处两侧都不是空白时以换行分隔
+// writeTextSegment appends a text segment within the same message, separating with a newline when neither side of the boundary is whitespace
 func writeTextSegment(builder *strings.Builder, text string) {
 	if text == "" {
 		return
@@ -31,7 +31,7 @@ func writeTextSegment(builder *strings.Builder, text string) {
 	builder.WriteString(text)
 }
 
-// decodeMessageContent 把消息内容解码为提示词正文与附件，toolNames 是历史调用 ID 到工具名称的映射，用于写出工具结果
+// decodeMessageContent decodes message content into prompt text and attachments; toolNames maps historical call IDs to tool names for rendering tool results
 func decodeMessageContent(ctx context.Context, raw json.RawMessage, client *gemini.Client, toolNames map[string]string) (string, []gemini.FileData, error) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return "", nil, nil
@@ -43,7 +43,7 @@ func decodeMessageContent(ctx context.Context, raw json.RawMessage, client *gemi
 
 	var parts []map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &parts); err != nil {
-		return "", nil, fmt.Errorf("消息 content 必须是字符串或内容段数组")
+		return "", nil, fmt.Errorf("message content must be a string or an array of content parts")
 	}
 
 	var builder strings.Builder
@@ -94,7 +94,7 @@ func decodeMessageContent(ctx context.Context, raw json.RawMessage, client *gemi
 			if partType == "file" && len(part["file"]) > 0 {
 				var nested map[string]json.RawMessage
 				if err := json.Unmarshal(part["file"], &nested); err != nil {
-					return "", nil, fmt.Errorf("file 内容段格式无效: %w", err)
+					return "", nil, fmt.Errorf("invalid file content part format: %w", err)
 				}
 				part = nested
 			}
@@ -133,13 +133,13 @@ func decodeMessageContent(ctx context.Context, raw json.RawMessage, client *gemi
 			writeResultBlock(&builder, cmp.Or(toolNames[id], id), content)
 		case "thinking", "redacted_thinking":
 		default:
-			return "", nil, fmt.Errorf("不支持的消息内容段类型 %q", partType)
+			return "", nil, fmt.Errorf("unsupported message content part type %q", partType)
 		}
 	}
 	return builder.String(), files, nil
 }
 
-// toolResultContent 返回工具结果写入提示词的原文与附件：字符串取原文，内容段数组解码为正文与附件，其余取 JSON 原文
+// toolResultContent returns raw text and attachments for a tool result: strings verbatim, part arrays decoded, and other JSON values verbatim
 func toolResultContent(ctx context.Context, raw json.RawMessage, client *gemini.Client) (string, []gemini.FileData, error) {
 	var text string
 	if json.Unmarshal(raw, &text) == nil {
@@ -211,7 +211,7 @@ func decodeImagePart(ctx context.Context, part map[string]json.RawMessage, clien
 	if imageURL != "" && !strings.HasPrefix(imageURL, "data:") {
 		data, err := fetchRemoteImage(ctx, client, imageURL)
 		if err != nil {
-			return "", nil, fmt.Errorf("下载远程图片失败: %w", err)
+			return "", nil, fmt.Errorf("failed to download remote image: %w", err)
 		}
 		filename := fmt.Sprintf("image_%d%s", time.Now().UnixNano(), mimeTypeToExt(cmp.Or(source.MediaType, http.DetectContentType(data))))
 		return "[Image]", &gemini.FileData{Data: data, FileName: filename, MimeType: source.MediaType}, nil
@@ -219,7 +219,7 @@ func decodeImagePart(ctx context.Context, part map[string]json.RawMessage, clien
 	if imageURL != "" {
 		mime, data, ok := strings.Cut(strings.TrimPrefix(imageURL, "data:"), ",")
 		if !ok {
-			return "", nil, fmt.Errorf("图片 data URL 缺少数据")
+			return "", nil, fmt.Errorf("image data URL is missing data")
 		}
 		source.MediaType = strings.TrimSuffix(mime, ";base64")
 		source.Data = data
@@ -228,12 +228,12 @@ func decodeImagePart(ctx context.Context, part map[string]json.RawMessage, clien
 		source.MediaType, source.Data = cmp.Or(source.MediaType, mimeType), data
 	}
 	if source.Data == "" {
-		return "", nil, fmt.Errorf("图片内容为空")
+		return "", nil, fmt.Errorf("image content is empty")
 	}
 
 	data, err := decodeBase64(source.Data)
 	if err != nil {
-		return "", nil, fmt.Errorf("图片 base64 解码失败: %w", err)
+		return "", nil, fmt.Errorf("failed to decode image base64: %w", err)
 	}
 	filename := fmt.Sprintf("image_%d%s", time.Now().UnixNano(), mimeTypeToExt(source.MediaType))
 	return "[Image]", &gemini.FileData{Data: data, FileName: filename, MimeType: source.MediaType}, nil
@@ -260,7 +260,7 @@ func decodeFilePart(ctx context.Context, part map[string]json.RawMessage, client
 			continue
 		}
 		if err := json.Unmarshal(part[field], &embedded); err != nil {
-			return "", nil, fmt.Errorf("媒体内容格式无效: %w", err)
+			return "", nil, fmt.Errorf("invalid media content format: %w", err)
 		}
 		if source.Data == "" {
 			source.Data = embedded.Data
@@ -292,7 +292,7 @@ func decodeFilePart(ctx context.Context, part map[string]json.RawMessage, client
 	if fileURL != "" && !strings.HasPrefix(fileURL, "data:") {
 		data, err := fetchRemoteMedia(ctx, client, fileURL)
 		if err != nil {
-			return "", nil, fmt.Errorf("下载远程文件失败: %w", err)
+			return "", nil, fmt.Errorf("failed to download remote file: %w", err)
 		}
 		if filename == "" {
 			filename = fmt.Sprintf("file_%d%s", time.Now().UnixNano(), mimeTypeToExt(source.MediaType))
@@ -306,19 +306,19 @@ func decodeFilePart(ctx context.Context, part map[string]json.RawMessage, client
 		_ = json.Unmarshal(part["file_data"], &source.Data)
 	}
 	if source.Data == "" {
-		return "", nil, fmt.Errorf("文件内容为空")
+		return "", nil, fmt.Errorf("file content is empty")
 	}
 	if strings.HasPrefix(source.Data, "data:") {
 		metadata, data, ok := strings.Cut(strings.TrimPrefix(source.Data, "data:"), ",")
 		if !ok {
-			return "", nil, fmt.Errorf("文件 data URL 缺少数据")
+			return "", nil, fmt.Errorf("file data URL is missing data")
 		}
 		source.MediaType = strings.TrimSuffix(metadata, ";base64")
 		source.Data = data
 	}
 	data, err := decodeBase64(source.Data)
 	if err != nil {
-		return "", nil, fmt.Errorf("文件 base64 解码失败: %w", err)
+		return "", nil, fmt.Errorf("failed to decode file base64: %w", err)
 	}
 	if filename == "" {
 		filename = fmt.Sprintf("file_%d%s", time.Now().UnixNano(), mimeTypeToExt(source.MediaType))
@@ -364,16 +364,16 @@ func decodeBase64(value string) ([]byte, error) {
 			return data, nil
 		}
 	}
-	return nil, fmt.Errorf("base64 数据无效")
+	return nil, fmt.Errorf("invalid base64 data")
 }
 
-// transcriptTurn 是转录中的一轮消息：角色与已写成提示词的正文
+// transcriptTurn is one message turn in a transcript: role and prompt-formatted body text
 type transcriptTurn struct {
 	Role string
 	Text string
 }
 
-// renderTranscript 把消息与协议说明写成网页提示词：单条用户消息与官网一样发送原文并接上协议说明；开头的系统消息写成普通文字，其余消息写成 ChatML 角色块，协议说明作为最后一个系统块，末尾留出助手轮
+// renderTranscript formats messages and protocol instructions into a web prompt: single user messages are sent directly with the suffix; leading system messages become plain text, remaining turns become ChatML blocks, protocol instructions form the final system block, and an open assistant turn is appended
 func renderTranscript(turns []transcriptTurn, suffix string) string {
 	turns = clientTurns(turns)
 	if len(turns) == 1 && turns[0].Role == "user" {
@@ -394,7 +394,7 @@ func renderTranscript(turns []transcriptTurn, suffix string) string {
 	return builder.String()
 }
 
-// transcriptPrompt 把转录与协议说明写成提示词；超过官网输入上限时转录写入 message.txt 附件，工具与输出格式的协议说明留在提示词正文
+// transcriptPrompt builds the prompt from transcript and protocol instructions; if it exceeds the upstream input limit, the transcript is attached as message.txt while tool/output protocol instructions stay in the prompt body
 func transcriptPrompt(turns []transcriptTurn, suffix string, files []gemini.FileData) (string, []gemini.FileData) {
 	prompt := renderTranscript(turns, suffix)
 	if strings.TrimSpace(suffix) == "" || utf8.RuneCountInString(prompt) <= gemini.MaxPromptLength {
@@ -404,7 +404,7 @@ func transcriptPrompt(turns []transcriptTurn, suffix string, files []gemini.File
 	return gemini.LongPromptInstruction + suffix, append(files, gemini.FileData{Data: []byte(body), FileName: "message.txt", MimeType: "text/plain"})
 }
 
-// transcriptBlock 返回一轮对话在转录中的角色块
+// transcriptBlock formats one conversation turn as a ChatML role block
 func transcriptBlock(turn transcriptTurn) string {
 	return "<|im_start|>" + turn.Role + "\n" + strings.TrimRightFunc(turn.Text, unicode.IsSpace) + "\n<|im_end|>\n"
 }

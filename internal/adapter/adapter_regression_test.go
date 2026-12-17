@@ -72,24 +72,24 @@ func TestContinuedHistoryAndClaudePrefillPreservation(t *testing.T) {
 }
 
 func TestStopCutterMultiByteUTF8AcrossChunks(t *testing.T) {
-	cutter := newStopCutter([]string{"结束标记"})
+	cutter := newStopCutter([]string{"◆◇◈◉"})
 	if cutter == nil {
 		t.Fatal("expected non-nil stopCutter")
 	}
-	// Snapshot 1 ends with first rune "结" of "结束标记": must hold "结" and only emit "正文内容".
-	delta1, matched1 := cutter.cut("正文内容结")
-	if matched1 || delta1 != "正文内容" {
-		t.Fatalf("chunk 1: got (%q, %v), want (%q, false)", delta1, matched1, "正文内容")
+	// Snapshot 1 ends with first rune "◆" of "◆◇◈◉": must hold "◆" and only emit "body content".
+	delta1, matched1 := cutter.cut("body content◆")
+	if matched1 || delta1 != "body content" {
+		t.Fatalf("chunk 1: got (%q, %v), want (%q, false)", delta1, matched1, "body content")
 	}
-	// Snapshot 2 turns out to be "结局" (not the stop sequence): must release "结局".
-	delta2, matched2 := cutter.cut("正文内容结局继续")
-	if matched2 || delta2 != "结局继续" {
-		t.Fatalf("chunk 2: got (%q, %v), want (%q, false)", delta2, matched2, "结局继续")
+	// Snapshot 2 turns out to be "◆●" (not the stop sequence): must release "◆●more".
+	delta2, matched2 := cutter.cut("body content◆●more")
+	if matched2 || delta2 != "◆●more" {
+		t.Fatalf("chunk 2: got (%q, %v), want (%q, false)", delta2, matched2, "◆●more")
 	}
-	// Snapshot 3 hits full stop sequence "结束标记": must cut cleanly before it.
-	delta3, matched3 := cutter.cut("正文内容结局继续完美结束标记后面丢弃")
-	if !matched3 || delta3 != "完美" {
-		t.Fatalf("chunk 3: got (%q, %v), want (%q, true)", delta3, matched3, "完美")
+	// Snapshot 3 hits full stop sequence "◆◇◈◉": must cut cleanly before it.
+	delta3, matched3 := cutter.cut("body content◆●more!◆◇◈◉discard")
+	if !matched3 || delta3 != "!" {
+		t.Fatalf("chunk 3: got (%q, %v), want (%q, true)", delta3, matched3, "!")
 	}
 }
 

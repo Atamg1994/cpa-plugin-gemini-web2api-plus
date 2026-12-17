@@ -13,24 +13,24 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// arguments 是 tools/call 的参数
+// arguments holds tools/call arguments.
 type arguments map[string]json.RawMessage
 
-// str 返回字符串参数去掉首尾空白后的值
+// str returns a trimmed string argument.
 func (a arguments) str(name string) string {
 	var value string
 	_ = json.Unmarshal(a[name], &value)
 	return strings.TrimSpace(value)
 }
 
-// flag 返回布尔参数
+// flag returns a boolean argument.
 func (a arguments) flag(name string) bool {
 	var value bool
 	_ = json.Unmarshal(a[name], &value)
 	return value
 }
 
-// list 返回字符串数组参数中的非空项
+// list returns non-empty trimmed items from a string array argument.
 func (a arguments) list(name string) []string {
 	var values []string
 	_ = json.Unmarshal(a[name], &values)
@@ -43,7 +43,7 @@ func (a arguments) list(name string) []string {
 	return result
 }
 
-// tool 是一个 MCP 工具：selectsModel 为真时接受参数 model，可选目录中 feature 功能的模型，properties 与 required 为其余参数
+// tool defines an MCP tool: when selectsModel is true, it accepts a model parameter for models supporting feature; properties and required define remaining arguments.
 type tool struct {
 	name         string
 	title        string
@@ -56,7 +56,7 @@ type tool struct {
 	call         func(s *server, c *gin.Context, args arguments) gin.H
 }
 
-// toolList 是 tools/list 公开的全部工具
+// toolList lists all tools exposed by tools/list.
 var toolList = []tool{
 	{
 		name: "web_search", title: "Web search", readOnly: true, selectsModel: true,
@@ -120,7 +120,7 @@ var toolList = []tool{
 	},
 }
 
-// toolByName 返回同名工具
+// toolByName returns the tool matching name.
 func toolByName(name string) (tool, bool) {
 	for _, item := range toolList {
 		if item.name == name {
@@ -130,7 +130,7 @@ func toolByName(name string) (tool, bool) {
 	return tool{}, false
 }
 
-// tools 返回 tools/list 的工具定义，带模型功能的工具在参数 model 中列出目录里该功能的模型
+// tools returns tool definitions for tools/list, populating the model enum from the catalog for feature-backed tools.
 func (s *server) tools() []gin.H {
 	catalog := adapter.Catalog(s.pool)
 	definitions := make([]gin.H, 0, len(toolList))
@@ -161,7 +161,7 @@ func (s *server) tools() []gin.H {
 	return definitions
 }
 
-// model 返回请求的模型，未指定时返回目录中该功能的模型，功能为 0 时返回目录的默认模型
+// model returns the requested model, or the catalog model for feature (or the default catalog model when feature is 0).
 func (s *server) model(args arguments, feature gemini.Feature) (string, error) {
 	if model := args.str("model"); model != "" {
 		return model, nil
@@ -174,17 +174,17 @@ func (s *server) model(args arguments, feature gemini.Feature) (string, error) {
 	return "", fmt.Errorf("no ready account offers this tool")
 }
 
-// toolError 返回 isError 的工具结果
+// toolError returns an isError tool result.
 func toolError(format string, values ...any) gin.H {
 	return gin.H{"content": []gin.H{{"type": "text", "text": fmt.Sprintf(format, values...)}}, "isError": true}
 }
 
-// textContent 返回文本内容块
+// textContent returns a text content block.
 func textContent(text string) gin.H {
 	return gin.H{"type": "text", "text": text}
 }
 
-// mediaContent 按 MIME 类型返回 image、audio 内容块，其余类型返回内嵌资源
+// mediaContent returns an image or audio content block based on MIME type, or an embedded resource otherwise.
 func mediaContent(mimeType string, data string, uri string) gin.H {
 	switch {
 	case strings.HasPrefix(mimeType, "image/"):
@@ -195,7 +195,7 @@ func mediaContent(mimeType string, data string, uri string) gin.H {
 	return gin.H{"type": "resource", "resource": gin.H{"uri": uri, "mimeType": mimeType, "blob": data}}
 }
 
-// geminiPart 是 Gemini generateContent 响应中的内容块
+// geminiPart represents a content part in a Gemini generateContent response.
 type geminiPart struct {
 	Text       string `json:"text"`
 	Thought    bool   `json:"thought"`
@@ -205,7 +205,7 @@ type geminiPart struct {
 	} `json:"inlineData"`
 }
 
-// geminiResult 是 Gemini generateContent 响应
+// geminiResult represents a Gemini generateContent response.
 type geminiResult struct {
 	Candidates []struct {
 		Content struct {
@@ -223,7 +223,7 @@ type geminiResult struct {
 	} `json:"candidates"`
 }
 
-// generate 以 Gemini generateContent 调用模型，parts 为用户轮内容
+// generate invokes a model via Gemini generateContent with parts as user turn content.
 func (s *server) generate(c *gin.Context, model string, parts []gin.H, extra gin.H) (geminiResult, error) {
 	body := gin.H{"contents": []gin.H{{"role": "user", "parts": parts}}}
 	for key, value := range extra {
@@ -281,7 +281,7 @@ func webSearch(s *server, c *gin.Context, args arguments) gin.H {
 	}
 }
 
-// imagePart 把 data: URL 转为 inlineData，http(s) 地址转为 fileData
+// imagePart converts a data: URL to inlineData and an http(s) URL to fileData.
 func imagePart(value string) (gin.H, error) {
 	if rest, ok := strings.CutPrefix(value, "data:"); ok {
 		header, data, found := strings.Cut(rest, ",")
@@ -298,7 +298,7 @@ func imagePart(value string) (gin.H, error) {
 	return gin.H{"fileData": gin.H{"fileUri": value}}, nil
 }
 
-// mediaResult 返回生成结果中的文本与媒体内容块
+// mediaResult extracts text and media content blocks from a generation result.
 func mediaResult(result geminiResult, uri string) gin.H {
 	var content []gin.H
 	media := 0
@@ -441,7 +441,7 @@ func researchStatus(s *server, c *gin.Context, args arguments) gin.H {
 	return researchResult(research)
 }
 
-// researchResult 返回 Responses 对象的标识、状态与已完成报告的正文
+// researchResult returns the Responses object ID, status, and body of a completed report.
 func researchResult(research map[string]any) gin.H {
 	summary := gin.H{"id": research["id"], "status": research["status"], "error": research["error"]}
 	content := []gin.H{}
@@ -461,18 +461,18 @@ func researchResult(research map[string]any) gin.H {
 	return gin.H{"content": append([]gin.H{textContent(string(encoded))}, content...), "structuredContent": summary}
 }
 
-// objectResult 返回以 JSON 文本与结构化内容表示的协议对象
+// objectResult returns a protocol object as both JSON text and structuredContent.
 func objectResult(object map[string]any) gin.H {
 	encoded, _ := json.Marshal(object)
 	return gin.H{"content": []gin.H{textContent(string(encoded))}, "structuredContent": object}
 }
 
-// publicURL 返回本服务对外地址下的路径
+// publicURL returns the full path under the service's external base URL.
 func publicURL(c *gin.Context, path string) string {
 	return adapter.RequestBaseURL(c) + path
 }
 
-// fetch 读取公开 API 返回的二进制内容，返回 base64 内容与 MIME 类型
+// fetch retrieves binary content from the public API and returns base64 data and MIME type.
 func (s *server) fetch(c *gin.Context, path string) (string, string, error) {
 	status, header, body := s.do(c, http.MethodGet, path, nil)
 	if status != http.StatusOK {

@@ -24,7 +24,7 @@ const (
 
 var slugPattern = regexp.MustCompile(`[^a-z0-9]+`)
 
-// pendingImport 是通过验证后写入 path 的认证状态与验证请求使用的代理；path 为空时在验证首页邮箱后写入 output/<id>/storage-state.json
+// pendingImport holds a validated auth state to be written to path and the proxy used for validation; when path is empty, it is written to output/<id>/storage-state.json after verifying the homepage email.
 type pendingImport struct {
 	state        auth.StorageState
 	path         string
@@ -32,7 +32,7 @@ type pendingImport struct {
 	requestProxy string
 }
 
-// CookieImportOptions 保存 Cookie 导入参数，Cookies 为 Cookie Header、Playwright storage-state.json、浏览器导出的 JSON 或 Netscape cookies.txt
+// CookieImportOptions holds parameters for cookie import; Cookies may be a Cookie header, Playwright storage-state.json, browser-exported JSON, or Netscape cookies.txt.
 type CookieImportOptions struct {
 	Cookies      string
 	ID           string
@@ -42,17 +42,17 @@ type CookieImportOptions struct {
 	AuthUser     int
 }
 
-// ImportCookies 从 Cookie 文本生成账号状态，返回状态文件路径与模型数；ID 留空时在验证通过后按首页邮箱自动生成
+// ImportCookies creates an account state from cookie text, returning the state file path and model count; if ID is empty, it is derived from the homepage email after verification.
 func ImportCookies(ctx context.Context, options CookieImportOptions) (string, int, error) {
 	id := ""
 	if strings.TrimSpace(options.ID) != "" {
 		id = AccountID(options.ID)
 		if id == "" {
-			return "", 0, fmt.Errorf("id 必须包含英文字母或数字")
+			return "", 0, fmt.Errorf("id must contain ASCII letters or digits")
 		}
 	}
 	if options.AuthUser < 0 {
-		return "", 0, fmt.Errorf("authuser 不能为负数")
+		return "", 0, fmt.Errorf("authuser cannot be negative")
 	}
 	cookies, err := parseCookies(options.Cookies)
 	if err != nil {
@@ -85,7 +85,7 @@ func ImportCookies(ctx context.Context, options CookieImportOptions) (string, in
 	return paths[0], modelCount, nil
 }
 
-// importIdentity 返回写入 path 的账号身份与导入请求使用的代理：账号已导入过时沿用它的停用标记、Chrome 版本、配对续签摘要与未重新填写的固定代理，新账号按版本池占比分配 Chrome 版本
+// importIdentity returns the account identity written to path and the proxy used for import requests: if the account was already imported, it inherits its disabled flag, Chrome version, pairing renewal digest, and unset fixed proxy; new accounts get a Chrome version proportionally from the pool.
 func importIdentity(path string, metadata auth.Metadata, fallback string) (auth.Metadata, string, error) {
 	metadata.Proxy = strings.TrimSpace(metadata.Proxy)
 	if path != "" {
@@ -111,7 +111,7 @@ func importProxies(proxy string, fallback string) (string, string, error) {
 	return fixed, cmp.Or(fixed, fallback), nil
 }
 
-// withImportProxyHint 在导入遇到网络连接或超时失败时为容器内的环回代理附加排障说明
+// withImportProxyHint attaches host-proxy troubleshooting guidance when an import fails due to a connection or timeout error via a loopback proxy inside a container.
 func withImportProxyHint(proxyURL string, err error) error {
 	if errors.Is(err, gemini.ErrTransport) || errors.Is(err, context.DeadlineExceeded) {
 		return proxypool.WithLoopbackHint(proxyURL, err)
@@ -119,7 +119,7 @@ func withImportProxyHint(proxyURL string, err error) error {
 	return err
 }
 
-// ValidateProxy 校验 HTTP、HTTPS、SOCKS4 或 SOCKS5 代理 URL 并返回去掉空白的值
+// ValidateProxy validates an HTTP, HTTPS, SOCKS4, or SOCKS5 proxy URL and returns the trimmed value.
 func ValidateProxy(value string) (string, error) {
 	value = strings.TrimSpace(value)
 	if value == "" {
@@ -127,17 +127,17 @@ func ValidateProxy(value string) (string, error) {
 	}
 	parsed, err := url.Parse(value)
 	if err != nil || parsed.Hostname() == "" {
-		return "", fmt.Errorf("proxy 必须是 http、https、socks4、socks4a、socks5 或 socks5h URL")
+		return "", fmt.Errorf("proxy must be an http, https, socks4, socks4a, socks5, or socks5h URL")
 	}
 	switch strings.ToLower(parsed.Scheme) {
 	case "http", "https", "socks4", "socks4a", "socks5", "socks5h":
 		return value, nil
 	default:
-		return "", fmt.Errorf("proxy 必须是 http、https、socks4、socks4a、socks5 或 socks5h URL")
+		return "", fmt.Errorf("proxy must be an http, https, socks4, socks4a, socks5, or socks5h URL")
 	}
 }
 
-// validateAndWriteImports 以首页、模型目录与用量请求验证每个账号，全部通过后写入认证状态，返回各状态文件的路径与模型数
+// validateAndWriteImports validates each account via homepage, model catalog, and usage requests, writes auth states after all pass, and returns the state file paths and model count.
 func validateAndWriteImports(ctx context.Context, pending []pendingImport) ([]string, int, error) {
 	models := make(map[string]struct{})
 	for index := range pending {
@@ -156,7 +156,7 @@ func validateAndWriteImports(ctx context.Context, pending []pendingImport) ([]st
 		}
 		client, err := gemini.NewClient(source, item.requestProxy, false)
 		if err != nil {
-			return nil, 0, fmt.Errorf("验证账号 %s: %w", sourceID, err)
+			return nil, 0, fmt.Errorf("verify account %s: %w", sourceID, err)
 		}
 		accountContext, cancel := context.WithTimeout(ctx, 30*time.Second)
 		err = client.Init(accountContext)
@@ -169,12 +169,12 @@ func validateAndWriteImports(ctx context.Context, pending []pendingImport) ([]st
 		email := client.Email()
 		client.CloseIdleConnections()
 		if err != nil {
-			return nil, 0, fmt.Errorf("验证账号 %s: %w", sourceID, withImportProxyHint(item.requestProxy, err))
+			return nil, 0, fmt.Errorf("verify account %s: %w", sourceID, withImportProxyHint(item.requestProxy, err))
 		}
 		if item.state.Metadata.ID == "" {
 			id := AccountID(email)
 			if id == "" {
-				return nil, 0, fmt.Errorf("未从首页识别到账号邮箱，请指定账号名称")
+				return nil, 0, fmt.Errorf("could not detect account email from homepage; please specify an account name")
 			}
 			item.state.Metadata.ID = id
 			item.path = filepath.Join(item.output, id, storageFileName)
@@ -198,12 +198,12 @@ func validateAndWriteImports(ctx context.Context, pending []pendingImport) ([]st
 	return paths, len(models), nil
 }
 
-// AccountID 返回邮箱对应的账号 ID
+// AccountID derives an account ID from an email address.
 func AccountID(email string) string {
 	return strings.Trim(slugPattern.ReplaceAllString(strings.ToLower(strings.TrimSpace(email)), "-"), "-")
 }
 
-// withMissingCookieHint 在官网按未登录拒绝 Cookie 时指出缺少的 gemini.google.com 站点 Cookie 或 __Secure-1PSIDTS
+// withMissingCookieHint identifies missing gemini.google.com site cookies or __Secure-1PSIDTS when official web rejects the cookies as signed out.
 func withMissingCookieHint(cookies []auth.StateCookie, err error) error {
 	if !errors.Is(err, gemini.ErrSignedOut) {
 		return err
@@ -214,21 +214,21 @@ func withMissingCookieHint(cookies []auth.StateCookie, err error) error {
 	hasPSIDTS := hasGoogleCookie(cookies, "__Secure-1PSIDTS")
 	switch {
 	case !hasOSID && !hasSecureOSID && !hasPSIDTS:
-		return fmt.Errorf("%w：Cookie 中没有 OSID、__Secure-OSID、__Secure-1PSIDTS，官网按未登录应答，请复制完整的 Cookie", err)
+		return fmt.Errorf("%w: cookies are missing OSID, __Secure-OSID, and __Secure-1PSIDTS; official web responded as signed out, please copy the full cookies", err)
 	case !hasOSID && !hasSecureOSID:
-		return fmt.Errorf("%w：Cookie 中没有 OSID、__Secure-OSID，官网按未登录应答，请复制完整的 Cookie", err)
+		return fmt.Errorf("%w: cookies are missing OSID and __Secure-OSID; official web responded as signed out, please copy the full cookies", err)
 	case !hasOSID:
-		return fmt.Errorf("%w：Cookie 中没有 OSID，官网按未登录应答，请复制完整的 Cookie", err)
+		return fmt.Errorf("%w: cookies are missing OSID; official web responded as signed out, please copy the full cookies", err)
 	case !hasSecureOSID:
-		return fmt.Errorf("%w：Cookie 中没有 __Secure-OSID，官网按未登录应答，请复制完整的 Cookie", err)
+		return fmt.Errorf("%w: cookies are missing __Secure-OSID; official web responded as signed out, please copy the full cookies", err)
 	case !hasPSIDTS:
-		return fmt.Errorf("%w：Cookie 中没有 __Secure-1PSIDTS，官网按未登录应答，复制 Cookie 时带上这一项", err)
+		return fmt.Errorf("%w: cookies are missing __Secure-1PSIDTS; official web responded as signed out, include this cookie when copying", err)
 	default:
 		return err
 	}
 }
 
-// hasAccountsSessionCookie 报告 Cookie 列表中是否包含 accounts.google.com 的登录会话 Cookie（有该会话时打开首页可经 ServiceLogin/SetOSID 自动签发 gemini.google.com 的 OSID）
+// hasAccountsSessionCookie reports whether the cookie list contains an accounts.google.com login session cookie (which allows issuing OSID for gemini.google.com via ServiceLogin/SetOSID on homepage load).
 func hasAccountsSessionCookie(cookies []auth.StateCookie) bool {
 	return slices.ContainsFunc(cookies, func(cookie auth.StateCookie) bool {
 		if cookie.Name != "LSID" && cookie.Name != "__Host-1PLSID" && cookie.Name != "__Host-3PLSID" {
@@ -239,7 +239,7 @@ func hasAccountsSessionCookie(cookies []auth.StateCookie) bool {
 	})
 }
 
-// hasGeminiCookie 报告 Cookie 列表中是否包含发往 gemini.google.com 的指定 Cookie（排除 console.cloud.google.com 等其他子域的同名 Cookie）
+// hasGeminiCookie reports whether the cookie list contains the named cookie targeted at gemini.google.com (excluding same-named cookies on other subdomains such as console.cloud.google.com).
 func hasGeminiCookie(cookies []auth.StateCookie, name string) bool {
 	return slices.ContainsFunc(cookies, func(cookie auth.StateCookie) bool {
 		if cookie.Name != name {
@@ -250,7 +250,7 @@ func hasGeminiCookie(cookies []auth.StateCookie, name string) bool {
 	})
 }
 
-// hasGoogleCookie 报告 Cookie 列表中是否包含发往 google.com 或 gemini.google.com 的指定 Cookie
+// hasGoogleCookie reports whether the cookie list contains the named cookie targeted at google.com or gemini.google.com.
 func hasGoogleCookie(cookies []auth.StateCookie, name string) bool {
 	return hasGeminiCookie(cookies, name)
 }

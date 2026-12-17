@@ -13,28 +13,28 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// historyKeyPrefix 是按对话历史续接网页会话的会话键前缀
+// historyKeyPrefix is the session key prefix used to continue web conversations by conversation history
 const historyKeyPrefix = "hist_"
 
-// historyTurn 是参与历史会话键的一条消息：角色、去掉首尾空白的正文与工具调用，思考、工具调用 ID 与缓存标记不参与
+// historyTurn is a message participating in a history session key: role, trimmed text, and tool calls; thinking, call IDs, and cache markers are excluded
 type historyTurn struct {
 	Role  string        `json:"r"`
 	Text  string        `json:"t,omitempty"`
 	Calls []historyCall `json:"c,omitempty"`
 }
 
-// historyCall 是历史中的一次工具调用，参数为规范化后的 JSON
+// historyCall is a tool call in history with canonicalized JSON arguments
 type historyCall struct {
 	Name      string          `json:"n"`
 	Arguments json.RawMessage `json:"a,omitempty"`
 }
 
-// isHistoryKey 判断会话键是否由对话历史得出
+// isHistoryKey reports whether a session key was derived from conversation history
 func isHistoryKey(key string) bool {
 	return strings.HasPrefix(key, historyKeyPrefix)
 }
 
-// historyKeys 返回系统指令、提示词发送的工具定义与消息序列 turns 分别接上 replies 中各条消息后对应的会话键，tool_choice 为 none 时提示词不含工具定义；turns 只编码一次
+// historyKeys returns session keys for system instruction, prompt tool definitions, and turns appended with each reply; tool definitions are omitted when tool_choice is none, and turns are encoded once
 func historyKeys(system string, bridge ToolBridge, turns []historyTurn, replies ...historyTurn) []string {
 	tools := bridge.Definitions
 	if bridge.disallowsHostedTools() {
@@ -65,7 +65,7 @@ func historyKeys(system string, bridge ToolBridge, turns []historyTurn, replies 
 	return keys
 }
 
-// continuedHistoryKey 返回请求历史到最后一个 assistant 轮为止的会话键，该键已登记到网页会话时可按增量续接，否则或续接官网会话开关关闭时返回空
+// continuedHistoryKey returns the session key up to the last assistant turn if registered to a web conversation for incremental continuation, or empty otherwise or when continuation is disabled
 func continuedHistoryKey(system string, bridge ToolBridge, turns []historyTurn) string {
 	if !continueSession.Load() {
 		return ""
@@ -83,7 +83,7 @@ func continuedHistoryKey(system string, bridge ToolBridge, turns []historyTurn) 
 	return ""
 }
 
-// rememberHistory 把请求历史加上本轮回答后的会话键登记到本轮网页会话，供不带会话标识的客户端下一轮续接；回答按客户端可能回传的几种渲染各登记一次，projection 为流式请求的输出投影，非流式为 nil，turns 为空表示请求带有会话标识，续接官网会话开关关闭时不登记
+// rememberHistory registers session keys combining the request history and this turn's reply to the web conversation so clients without session IDs can continue on the next turn; registers all client-rendered forms (projection for streaming, nil for non-streaming), and skips when turns is empty or continuation is disabled
 func rememberHistory(pool *balancer.AccountPool, result generationResult, system string, bridge ToolBridge, turns []historyTurn, projection *streamProjection) {
 	if len(turns) == 0 || !continueSession.Load() {
 		return
@@ -127,7 +127,7 @@ func rememberHistory(pool *balancer.AccountPool, result generationResult, system
 	}
 }
 
-// structuredHistoryTexts 返回带媒体或代码的回答的回传形态对应的历史文本：Gemini 结构化内容段（inlineData、代码执行）、Responses image_generation_call，以及流式在媒体或代码到达前已发出正文时客户端收到的 Markdown 正文与 Gemini 内容段（已发出的正文接上尾帧）
+// structuredHistoryTexts returns historical text forms corresponding to replies with media or code: Gemini structured parts (inlineData, code execution), Responses image_generation_call, and streaming Markdown/Gemini parts when text was emitted before media or code arrived
 func structuredHistoryTexts(content string, primary CandidateOutput, projection *streamProjection) []string {
 	if len(primary.Media) == 0 && len(primary.Codes) == 0 {
 		return nil
@@ -174,7 +174,7 @@ func structuredHistoryTexts(content string, primary CandidateOutput, projection 
 	return texts
 }
 
-// chatHistoryTurns 把 Chat 与 Responses 转换后的消息转为历史会话键的消息序列
+// chatHistoryTurns converts Chat and Responses messages into a sequence of history session-key turns
 func chatHistoryTurns(messages []ChatMessage) []historyTurn {
 	turns := make([]historyTurn, 0, len(messages))
 	for _, message := range messages {
@@ -190,7 +190,7 @@ func chatHistoryTurns(messages []ChatMessage) []historyTurn {
 	return turns
 }
 
-// responsesHistoryTurns 把 Responses 的 input 转为历史会话键的消息序列，无法转换时返回空
+// responsesHistoryTurns converts Responses input into a sequence of history session-key turns, returning nil on conversion failure
 func responsesHistoryTurns(raw json.RawMessage) []historyTurn {
 	input, err := expandCompaction(raw)
 	if err != nil {
@@ -203,7 +203,7 @@ func responsesHistoryTurns(raw json.RawMessage) []historyTurn {
 	return chatHistoryTurns(messages)
 }
 
-// claudeHistoryTurns 把 Anthropic 消息转为历史会话键的消息序列
+// claudeHistoryTurns converts Anthropic messages into a sequence of history session-key turns
 func claudeHistoryTurns(messages []claude.Message) []historyTurn {
 	turns := make([]historyTurn, 0, len(messages))
 	for _, message := range messages {
@@ -214,7 +214,7 @@ func claudeHistoryTurns(messages []claude.Message) []historyTurn {
 	return turns
 }
 
-// geminiHistoryTurns 把 Gemini contents 转为历史会话键的消息序列：思考与签名跳过，函数调用取名称与规范化参数，其余非文字部件取 JSON；连续的 model 内容直接拼接为一轮，与 google-genai SDK chats 把流式回答的每个分块记为一个内容一致
+// geminiHistoryTurns converts Gemini contents into history session-key turns: skips thoughts/signatures, records functionCall names and canonical args, JSON-encodes other non-text parts, and merges consecutive model contents into one turn to match google-genai SDK chat chunk recording
 func geminiHistoryTurns(contents []GeminiContent) []historyTurn {
 	turns := make([]historyTurn, 0, len(contents))
 	for _, content := range contents {
@@ -249,7 +249,7 @@ func geminiHistoryTurns(contents []GeminiContent) []historyTurn {
 	return turns
 }
 
-// geminiSystemText 返回 systemInstruction 的文字
+// geminiSystemText returns the text from systemInstruction
 func geminiSystemText(instruction *GeminiContent) string {
 	if instruction == nil {
 		return ""
@@ -261,7 +261,7 @@ func geminiSystemText(instruction *GeminiContent) string {
 	return text.String()
 }
 
-// appendHistoryTurn 追加一条消息，连续的 assistant 消息合并为一轮，与 Responses 把思考、正文与每个函数调用拆成多项的回传一致
+// appendHistoryTurn appends a turn, merging consecutive assistant messages into one turn to match Responses splitting thinking, text, and each function call into separate items
 func appendHistoryTurn(turns []historyTurn, turn historyTurn) []historyTurn {
 	if len(turns) == 0 || turn.Role != "assistant" || turns[len(turns)-1].Role != "assistant" {
 		return append(turns, turn)
@@ -275,7 +275,7 @@ func appendHistoryTurn(turns []historyTurn, turn historyTurn) []historyTurn {
 	return turns
 }
 
-// historyText 返回消息内容的正文，内容数组中的工具调用一并写入正文
+// historyText returns the text content of a message, appending any tool calls found in a content array
 func historyText(raw json.RawMessage) string {
 	text, calls := historyContent(raw)
 	for _, call := range calls {
@@ -284,7 +284,7 @@ func historyText(raw json.RawMessage) string {
 	return text
 }
 
-// historyContent 返回消息内容的正文与工具调用：字符串取原文；内容数组拼接文本项与工具结果，tool_use 项取名称与规范化参数，思考与服务端工具项跳过，其余项取去掉缓存标记的规范化 JSON
+// historyContent returns message text and tool calls: strings verbatim; content arrays concatenate text and tool results, extract tool_use name and canonical input, skip thinking and server tool blocks, and canonicalize other items without cache_control
 func historyContent(raw json.RawMessage) (string, []historyCall) {
 	var text string
 	if json.Unmarshal(raw, &text) == nil {
@@ -320,7 +320,7 @@ func historyContent(raw json.RawMessage) (string, []historyCall) {
 	return strings.TrimSpace(builder.String()), calls
 }
 
-// normalizeInlineData 把内联数据的 MIME 规范为小写、data URL 与 URL-safe 或无填充 Base64 规范为标准 Base64
+// normalizeInlineData lowercases inline data MIME types and normalizes data URLs, URL-safe base64, or unpadded base64 into standard base64
 func normalizeInlineData(mimeType, data string) (string, string) {
 	if dataMime, payload, ok := splitDataURL(data); ok {
 		if strings.TrimSpace(mimeType) == "" {
@@ -332,7 +332,7 @@ func normalizeInlineData(mimeType, data string) (string, string) {
 	return mimeType, canonicalBase64(data)
 }
 
-// canonicalBase64 把 URL-safe、无填充或带空白的 Base64 转为标准 Base64，已是标准 Base64 时原样返回
+// canonicalBase64 converts URL-safe, unpadded, or whitespace-padded base64 into standard base64, returning standard base64 unchanged
 func canonicalBase64(value string) string {
 	if value == "" {
 		return ""
@@ -347,7 +347,7 @@ func canonicalBase64(value string) string {
 	return base64.StdEncoding.EncodeToString(decoded)
 }
 
-// canonicalJSON 返回键按字典序排列的 JSON，无效或空值返回 nil
+// canonicalJSON returns JSON with keys sorted lexicographically, or nil for invalid or null values
 func canonicalJSON(raw json.RawMessage) json.RawMessage {
 	var value interface{}
 	if len(raw) == 0 || json.Unmarshal(raw, &value) != nil || value == nil {

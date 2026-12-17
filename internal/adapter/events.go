@@ -12,7 +12,7 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-// CodeOutput 保存一段 Google 已执行代码的权威快照
+// CodeOutput holds the authoritative snapshot of a Google-executed code block
 type CodeOutput struct {
 	Index    int
 	Type     gemini.CodeEventType
@@ -23,7 +23,7 @@ type CodeOutput struct {
 	Order    int
 }
 
-// CandidateOutput 保存单个候选项的权威累计输出
+// CandidateOutput holds the authoritative accumulated output for a single candidate
 type CandidateOutput struct {
 	Text      string
 	Thought   string
@@ -32,7 +32,7 @@ type CandidateOutput struct {
 	Media     []gemini.Media
 }
 
-// EventAccumulator 将规范事件还原为最终响应
+// EventAccumulator reduces canonical events into the final response
 type EventAccumulator struct {
 	Candidates   map[int]*CandidateOutput
 	Session      gemini.ConversationSnapshot
@@ -41,12 +41,12 @@ type EventAccumulator struct {
 	FinishReason gemini.FinishReason
 }
 
-// NewEventAccumulator 创建规范事件累加器
+// NewEventAccumulator creates a canonical event accumulator
 func NewEventAccumulator() *EventAccumulator {
 	return &EventAccumulator{Candidates: make(map[int]*CandidateOutput)}
 }
 
-// Apply 应用一个规范事件
+// Apply applies a single canonical event
 func (a *EventAccumulator) Apply(event gemini.Event) error {
 	switch event.Kind {
 	case gemini.EventText:
@@ -193,7 +193,7 @@ func hasGeneratedImage(output CandidateOutput) bool {
 	return false
 }
 
-// mediaDownloadLimit 是同一请求同时下载的生成媒体数
+// mediaDownloadLimit is the max number of generated media items downloaded concurrently per request
 const mediaDownloadLimit = 4
 
 func inlineResultMedia(ctx context.Context, result *generationResult) error {
@@ -211,7 +211,7 @@ func inlineResultMedia(ctx context.Context, result *generationResult) error {
 			group.Go(func() error {
 				data, err := result.Client.FetchMediaContent(groupCtx, *media)
 				if err != nil {
-					return fmt.Errorf("下载生成媒体失败: %w", err)
+					return fmt.Errorf("failed to download generated media: %w", err)
 				}
 				mimeType := http.DetectContentType(data)
 				if mimeType == "application/octet-stream" && strings.TrimSpace(media.MIMEType) != "" {
@@ -284,7 +284,7 @@ func renderCitationSources(citations []gemini.Citation) string {
 	return builder.String()
 }
 
-// Primary 返回首个候选项
+// Primary returns the first candidate output
 func (a *EventAccumulator) Primary() CandidateOutput {
 	if candidate, ok := a.Candidates[0]; ok {
 		return *candidate

@@ -15,17 +15,17 @@ import (
 	"golang.org/x/net/proxy"
 )
 
-// connectTimeout 是代理握手与 CONNECT 响应的最长等待时间
+// connectTimeout is the maximum wait time for proxy handshake and CONNECT response.
 const connectTimeout = 30 * time.Second
 
-// connectDialer 通过 HTTP 或 HTTPS 代理的 CONNECT 隧道拨号
+// connectDialer dials through an HTTP or HTTPS proxy CONNECT tunnel.
 type connectDialer struct {
 	proxyURL    *url.URL
 	proxyTarget string
 	direct      *net.Dialer
 }
 
-// Address 返回代理的拨号地址，HTTP 与 HTTPS 代理省略端口时补齐默认端口
+// Address returns the dial address of the proxy, filling in default ports for HTTP and HTTPS when omitted.
 func Address(proxyURL *url.URL) string {
 	if proxyURL.Port() != "" {
 		return proxyURL.Host
@@ -39,12 +39,12 @@ func Address(proxyURL *url.URL) string {
 	return proxyURL.Host
 }
 
-// Dialer 返回经代理建立 TCP 连接的拨号器，支持 HTTP、HTTPS CONNECT 与 SOCKS5 及其账号密码
+// Dialer returns a TCP context dialer through the proxy, supporting HTTP, HTTPS CONNECT, and SOCKS5 with optional credentials.
 func Dialer(proxyURL *url.URL) (proxy.ContextDialer, error) {
 	direct := &net.Dialer{Timeout: connectTimeout, KeepAlive: 30 * time.Second}
 	proxyTarget := Address(proxyURL)
 	if proxyURL.Port() == "" && strings.EqualFold(proxyURL.Scheme, "socks5") {
-		return nil, fmt.Errorf("SOCKS5 代理 URL 缺少端口")
+		return nil, fmt.Errorf("SOCKS5 proxy URL is missing port")
 	}
 	if strings.EqualFold(proxyURL.Scheme, "socks5") {
 		var auth *proxy.Auth
@@ -54,7 +54,7 @@ func Dialer(proxyURL *url.URL) (proxy.ContextDialer, error) {
 		}
 		dialer, err := proxy.SOCKS5("tcp", proxyTarget, auth, direct)
 		if err != nil {
-			return nil, fmt.Errorf("创建 SOCKS5 代理连接: %w", err)
+			return nil, fmt.Errorf("create SOCKS5 dialer: %w", err)
 		}
 		return socksDialer{dialer.(proxy.ContextDialer)}, nil
 	}
@@ -65,7 +65,7 @@ func Dialer(proxyURL *url.URL) (proxy.ContextDialer, error) {
 	}, nil
 }
 
-// socksDialer 为 SOCKS5 握手设置与 CONNECT 相同的最长等待时间
+// socksDialer applies the same timeout as CONNECT to the SOCKS5 handshake.
 type socksDialer struct {
 	proxy.ContextDialer
 }
@@ -131,7 +131,7 @@ func (dialer *connectDialer) DialContext(ctx context.Context, network, address s
 	}
 	if response.StatusCode != http.StatusOK {
 		_ = response.Body.Close()
-		return nil, fmt.Errorf("代理 CONNECT 返回 %s", response.Status)
+		return nil, fmt.Errorf("proxy CONNECT returned %s", response.Status)
 	}
 	if err := connection.SetDeadline(time.Time{}); err != nil {
 		return nil, err

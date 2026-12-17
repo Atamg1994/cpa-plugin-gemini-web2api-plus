@@ -10,10 +10,10 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// customToolParameters 是 custom 工具作为函数声明时唯一的字符串参数
+// customToolParameters is the single string parameter when a custom tool is declared as a function
 var customToolParameters = json.RawMessage(`{"type":"object","properties":{"input":{"type":"string","description":"The raw input passed to the tool"}},"required":["input"]}`)
 
-// responsesClientTools 是 Responses 客户端执行工具对应的固定函数声明
+// responsesClientTools maps Responses client-executed tool types to fixed function declarations
 var responsesClientTools = map[string]ToolDefinition{
 	"local_shell": {
 		Name: "local_shell", Kind: "local_shell",
@@ -37,10 +37,10 @@ var responsesClientTools = map[string]ToolDefinition{
 	},
 }
 
-// computerAction 是 computer 工具单个动作的参数结构
+// computerAction is the parameter schema for a single action of the computer tool
 const computerAction = `{"type":"object","properties":{"type":{"type":"string","enum":["click","double_click","drag","keypress","move","screenshot","scroll","type","wait"]},"button":{"type":"string","enum":["left","right","wheel","back","forward"]},"x":{"type":"integer"},"y":{"type":"integer"},"path":{"type":"array","items":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"}},"required":["x","y"]}},"keys":{"type":"array","items":{"type":"string"}},"scroll_x":{"type":"integer"},"scroll_y":{"type":"integer"},"text":{"type":"string"}},"required":["type"]}`
 
-// computerToolDefinition 把 computer_use_preview 与 computer 工具声明为名为 computer 的函数：前者参数为单个动作并在说明中写屏幕尺寸与环境，后者参数为按顺序执行的动作列表
+// computerToolDefinition declares computer_use_preview and computer as a function named computer: the former takes a single action with screen dimensions and environment in the description; the latter takes a list of actions to run in order
 func computerToolDefinition(tool ResponsesTool) ToolDefinition {
 	description := "Controls the user's computer with the mouse and keyboard. screenshot captures the screen, click presses button at x and y, double_click double-clicks at x and y, drag holds the left button along path, keypress presses keys together, move moves the mouse to x and y, scroll scrolls by scroll_x and scroll_y at x and y, type types text, wait pauses briefly."
 	if tool.Type == "computer_use_preview" {
@@ -52,7 +52,7 @@ func computerToolDefinition(tool ResponsesTool) ToolDefinition {
 	return ToolDefinition{Name: "computer", Kind: tool.Type, Description: description + " The actions run in order.", Parameters: json.RawMessage(`{"type":"object","properties":{"actions":{"type":"array","items":` + computerAction + `}},"required":["actions"]}`)}
 }
 
-// toolSearchDefinition 把 Responses tool_search 工具声明为客户端函数，保留请求自带的描述与参数模式
+// toolSearchDefinition declares the Responses tool_search tool as a client function, preserving the request's description and parameter schema
 func toolSearchDefinition(tool ResponsesTool) ToolDefinition {
 	def := responsesClientTools["tool_search"]
 	def.Name = cmp.Or(tool.Name, def.Name)
@@ -63,7 +63,7 @@ func toolSearchDefinition(tool ResponsesTool) ToolDefinition {
 	return def
 }
 
-// additionalTools 返回输入中 additional_tools 项提供的工具
+// additionalTools returns tools supplied via additional_tools items in input
 func additionalTools(input json.RawMessage) []ResponsesTool {
 	var items []struct {
 		Type  string          `json:"type"`
@@ -79,7 +79,7 @@ func additionalTools(input json.RawMessage) []ResponsesTool {
 	return tools
 }
 
-// customToolDefinition 把 custom 工具声明为只接收字符串 input 的函数，语法格式写入描述
+// customToolDefinition declares a custom tool as a function taking only a string input parameter, appending any grammar format to the description
 func customToolDefinition(tool ResponsesTool, namespace string) ToolDefinition {
 	var format struct {
 		Type       string `json:"type"`
@@ -94,7 +94,7 @@ func customToolDefinition(tool ResponsesTool, namespace string) ToolDefinition {
 	return ToolDefinition{Name: tool.Name, Description: description, Parameters: customToolParameters, Namespace: namespace, Kind: "custom"}
 }
 
-// customToolInput 取出函数参数中的 input 字符串，缺失时返回参数原文
+// customToolInput extracts the input string from function arguments, falling back to raw arguments if missing
 func customToolInput(arguments json.RawMessage) string {
 	var value struct {
 		Input *string `json:"input"`
@@ -105,7 +105,7 @@ func customToolInput(arguments json.RawMessage) string {
 	return string(arguments)
 }
 
-// qualifyNamespaces 给重名的命名空间工具加上命名空间前缀，模型按限定名调用
+// qualifyNamespaces prefixes colliding namespaced tools with their namespace so the model calls them by qualified name
 func qualifyNamespaces(definitions []ToolDefinition) {
 	total := map[string]int{}
 	for _, definition := range definitions {
@@ -118,7 +118,7 @@ func qualifyNamespaces(definitions []ToolDefinition) {
 	}
 }
 
-// responsesCallItem 按声明的工具类型把工具调用投影为 Responses 输出项
+// responsesCallItem projects a tool call into a Responses output item based on the declared tool type
 func responsesCallItem(call ToolCall, bridge ToolBridge) gin.H {
 	item := gin.H{"id": "fc_" + call.ID, "status": "completed", "call_id": call.ID}
 	definition := bridge.tool(call.Name)
@@ -159,7 +159,7 @@ func responsesCallItem(call ToolCall, bridge ToolBridge) gin.H {
 	return item
 }
 
-// responsesClientCall 把 Responses 历史中的客户端工具调用项转为函数调用参数
+// responsesClientCall converts a client tool call item from Responses history into function call name and arguments
 func responsesClientCall(kind string, input string, action json.RawMessage, operation json.RawMessage) (string, string) {
 	switch kind {
 	case "custom_tool_call":
@@ -178,7 +178,7 @@ func responsesClientCall(kind string, input string, action json.RawMessage, oper
 	}
 }
 
-// rawObject 返回 JSON 原文，缺失时为空对象
+// rawObject returns the raw JSON string, or "{}" when empty or null
 func rawObject(raw json.RawMessage) string {
 	if len(raw) == 0 || string(raw) == "null" {
 		return "{}"
@@ -186,7 +186,7 @@ func rawObject(raw json.RawMessage) string {
 	return string(raw)
 }
 
-// rawStringOrObject 把 JSON 字符串解包为文本，对象或数组保留 JSON 原文
+// rawStringOrObject unwraps a JSON string to plain text, or returns raw JSON for objects and arrays
 func rawStringOrObject(raw json.RawMessage) string {
 	var text string
 	if len(raw) > 0 && json.Unmarshal(raw, &text) == nil {
@@ -195,7 +195,7 @@ func rawStringOrObject(raw json.RawMessage) string {
 	return rawObject(raw)
 }
 
-// toolOutputContent 把工具输出转为工具消息正文，字符串与内容数组原样保留，其他 JSON 值以原文作为字符串
+// toolOutputContent converts tool output to tool message content: preserves strings and content arrays, and encodes other JSON values as raw strings
 func toolOutputContent(output json.RawMessage) json.RawMessage {
 	trimmed := strings.TrimSpace(string(output))
 	if strings.HasPrefix(trimmed, `"`) {
@@ -209,7 +209,7 @@ func toolOutputContent(output json.RawMessage) json.RawMessage {
 	return encoded
 }
 
-// restrictAllowedTools 按 tool_choice 的 allowed_tools 只保留引用的函数与内置工具，并以其 mode 作为工具选择
+// restrictAllowedTools keeps only functions and hosted tools referenced in tool_choice.allowed_tools and sets tool choice to its mode
 func restrictAllowedTools(bridge *ToolBridge, raw json.RawMessage) error {
 	type reference struct {
 		Type     string `json:"type"`
@@ -237,7 +237,7 @@ func restrictAllowedTools(bridge *ToolBridge, raw json.RawMessage) error {
 		choice.Mode, choice.Tools = choice.AllowedTools.Mode, choice.AllowedTools.Tools
 	}
 	if choice.Mode != "auto" && choice.Mode != "required" {
-		return fmt.Errorf("allowed_tools 的 mode 必须是 auto 或 required")
+		return fmt.Errorf("allowed_tools mode must be auto or required")
 	}
 	names := map[string]bool{}
 	types := map[string]bool{}

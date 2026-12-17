@@ -19,28 +19,28 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// requestScopeKey 是 gin 上下文中保存账号池与请求模型的键
+// requestScopeKey is the gin context key storing the account pool and requested model
 const requestScopeKey = "gemini_web2api.scope"
 
-// requestScope 是错误响应计算 Retry-After 与隐去账号 ID 所需的账号池与请求模型
+// requestScope holds the account pool and requested model needed to compute Retry-After and redact account IDs in error responses
 type requestScope struct {
 	pool  *balancer.AccountPool
 	model string
 }
 
-// bindScope 记录请求使用的账号池与模型，之后写出的 429、503 错误带 Retry-After，错误正文隐去账号 ID
+// bindScope records the request's account pool and model so subsequent 429/503 responses include Retry-After and error bodies redact account IDs
 func bindScope(c *gin.Context, pool *balancer.AccountPool, model string) {
 	c.Set(requestScopeKey, requestScope{pool: pool, model: model})
 }
 
-// scopeOf 返回请求绑定的账号池与模型
+// scopeOf returns the account pool and model bound to the request
 func scopeOf(c *gin.Context) (requestScope, bool) {
 	value, ok := c.Get(requestScopeKey)
 	scope, _ := value.(requestScope)
 	return scope, ok && scope.pool != nil
 }
 
-// upstreamStatus 返回上游错误对应的 HTTP 状态，账号上下文窗口不足按请求过长返回 400，出口 IP 暂时受限（1060）按客户端会自动重试的 503 返回
+// upstreamStatus maps upstream errors to HTTP status codes: insufficient account context window maps to 400 (request too large), temporary egress IP restriction (1060) maps to 503 so clients retry automatically
 func upstreamStatus(err error) int {
 	if errors.Is(err, context.Canceled) {
 		return logging.StatusClientClosed
@@ -63,7 +63,7 @@ func upstreamStatus(err error) int {
 	return http.StatusBadGateway
 }
 
-// openAIUpstreamCode 返回上游错误的 OpenAI 错误码，上游按输入拦截为 invalid_prompt
+// openAIUpstreamCode returns the OpenAI error code for an upstream error; upstream input blocking maps to invalid_prompt
 func openAIUpstreamCode(err error) string {
 	if isAccountContextError(err) {
 		return "context_length_exceeded"
@@ -88,12 +88,12 @@ func openAIUpstreamCode(err error) string {
 	return "upstream_error"
 }
 
-// claudeUpstreamType 返回上游错误的 Anthropic 错误类型
+// claudeUpstreamType returns the Anthropic error type for an upstream error
 func claudeUpstreamType(err error) string {
 	return claudeErrorType(upstreamStatus(err))
 }
 
-// claudeStreamErrorType 返回已开始的 Anthropic 流中错误事件的类型：5xx 写为 overloaded_error，与 Anthropic 流内过载错误相同，Claude Code 等客户端据此重试；其余按状态码
+// claudeStreamErrorType returns the error event type for an already-started Anthropic stream: 5xx uses overloaded_error (matching Anthropic's in-stream overload error so Claude Code and similar clients retry); others map by status code
 func claudeStreamErrorType(err error) string {
 	if upstreamStatus(err) >= http.StatusInternalServerError {
 		return "overloaded_error"
@@ -101,7 +101,7 @@ func claudeStreamErrorType(err error) string {
 	return claudeUpstreamType(err)
 }
 
-// claudeErrorType 返回 HTTP 状态对应的 Anthropic 错误类型
+// claudeErrorType maps an HTTP status code to an Anthropic error type
 func claudeErrorType(status int) string {
 	switch status {
 	case http.StatusBadRequest:
@@ -130,12 +130,12 @@ func claudeErrorType(status int) string {
 	}
 }
 
-// geminiUpstreamStatus 返回上游错误的 Google RPC 状态名
+// geminiUpstreamStatus returns the Google RPC status name for an upstream error
 func geminiUpstreamStatus(err error) string {
 	return geminiStatusName(upstreamStatus(err))
 }
 
-// geminiStatusName 返回 HTTP 状态对应的 Google RPC 状态名
+// geminiStatusName maps an HTTP status code to a Google RPC status name
 func geminiStatusName(status int) string {
 	switch status {
 	case http.StatusBadRequest, http.StatusRequestEntityTooLarge:
@@ -166,7 +166,7 @@ func geminiStatusName(status int) string {
 	}
 }
 
-// openAIErrorType 返回 HTTP 状态对应的 OpenAI 错误类型：请求错误为 invalid_request_error，频率限制为 requests，服务端错误与管理端取消为 server_error
+// openAIErrorType maps an HTTP status code to an OpenAI error type: invalid_request_error for client errors, requests for rate limits, server_error for 5xx and admin cancellation
 func openAIErrorType(status int) string {
 	switch {
 	case status == http.StatusTooManyRequests:
@@ -178,14 +178,14 @@ func openAIErrorType(status int) string {
 	}
 }
 
-// writeOpenAIError 按 OpenAI 错误对象写入 message、type、param、code
+// writeOpenAIError writes an OpenAI error object with message, type, param, and code
 func writeOpenAIError(c *gin.Context, status int, code string, message string) {
 	message = publicMessage(c, message)
 	logging.FromContext(c.Request.Context()).Fail(status, message)
 	c.JSON(status, gin.H{"error": openAIErrorObject(status, code, retryMessage(message, setRetryAfter(c, status)))})
 }
 
-// openAIError 是 OpenAI 错误对象，字段按官方顺序
+// openAIError represents an OpenAI error object with fields in official order
 type openAIError struct {
 	Message string  `json:"message"`
 	Type    string  `json:"type"`
@@ -193,7 +193,7 @@ type openAIError struct {
 	Code    string  `json:"code"`
 }
 
-// openAIErrorObject 返回 OpenAI 错误对象
+// openAIErrorObject constructs an OpenAI error object
 func openAIErrorObject(status int, code string, message string) openAIError {
 	return openAIError{Message: message, Type: openAIErrorType(status), Code: code}
 }
@@ -213,7 +213,7 @@ func writeGeminiError(c *gin.Context, status int, statusName string, message str
 	c.JSON(status, fieldorder.Official("gemini", gin.H{"error": geminiErrorObject(status, statusName, message, setRetryAfter(c, status))}))
 }
 
-// geminiErrorObject 返回 Gemini 错误对象，seconds 大于 0 时 details 带该时长的 google.rpc.RetryInfo
+// geminiErrorObject constructs a Gemini error object; when seconds > 0, details includes google.rpc.RetryInfo with that delay
 func geminiErrorObject(status int, statusName string, message string, seconds int) gin.H {
 	object := gin.H{"code": status, "message": message, "status": statusName}
 	if seconds > 0 {
@@ -222,7 +222,7 @@ func geminiErrorObject(status int, statusName string, message string, seconds in
 	return object
 }
 
-// setRetryAfter 在 429、503 响应中写入 retryAfterSeconds 的秒数并返回它，没有冷却中的账号时不写并返回 0
+// setRetryAfter writes the Retry-After header from retryAfterSeconds on 429/503 responses and returns it, or 0 if no account is cooling down
 func setRetryAfter(c *gin.Context, status int) int {
 	seconds := retryAfterFor(c, status)
 	if seconds > 0 {
@@ -231,7 +231,7 @@ func setRetryAfter(c *gin.Context, status int) int {
 	return seconds
 }
 
-// retryAfterFor 返回 429、503 错误的重试秒数，其余状态为 0
+// retryAfterFor returns the retry delay in seconds for 429/503 errors, or 0 for other statuses
 func retryAfterFor(c *gin.Context, status int) int {
 	if status != http.StatusTooManyRequests && status != http.StatusServiceUnavailable {
 		return 0
@@ -239,7 +239,7 @@ func retryAfterFor(c *gin.Context, status int) int {
 	return retryAfterSeconds(c)
 }
 
-// retryMessage 在 seconds 大于 0 时于消息末尾按 OpenAI 限流消息的写法另起一句 Please try again in <seconds>s.
+// retryMessage appends "Please try again in <seconds>s." at the end of message when seconds > 0, matching OpenAI rate-limit phrasing
 func retryMessage(message string, seconds int) string {
 	if seconds <= 0 {
 		return message
@@ -250,7 +250,7 @@ func retryMessage(message string, seconds int) string {
 	return message + " Please try again in " + strconv.Itoa(seconds) + "s."
 }
 
-// retryAfterSeconds 返回重试的请求会被排队受理的秒数，即请求模型最早结束冷却的时刻减去 modelRecoveryWindow，至少 1 秒；没有冷却中的账号时为 0
+// retryAfterSeconds returns how many seconds until a retried request can be queued, i.e., earliest model cooldown end minus modelRecoveryWindow (at least 1s), or 0 if no accounts are cooling down
 func retryAfterSeconds(c *gin.Context) int {
 	scope, ok := scopeOf(c)
 	if !ok {
@@ -263,7 +263,7 @@ func retryAfterSeconds(c *gin.Context) int {
 	return max(int(math.Ceil((time.Until(until) - modelRecoveryWindow).Seconds())), 1)
 }
 
-// responsesErrorCode 返回 Responses 失败对象的错误码，限流、上下文超限与输入拦截按 OpenAI 错误码写出，其余为 server_error
+// responsesErrorCode returns the Responses failure error code: rate limits, context overflow, and input blocks use OpenAI codes; others use server_error
 func responsesErrorCode(err error) string {
 	if code := openAIUpstreamCode(err); code == "rate_limit_exceeded" || code == "context_length_exceeded" || code == "invalid_prompt" {
 		return code
@@ -271,18 +271,18 @@ func responsesErrorCode(err error) string {
 	return "server_error"
 }
 
-// responsesFailure 记录流式响应头发出后的失败并返回 response.failed 的 error 对象
+// responsesFailure records a post-headers streaming failure and returns the error object for response.failed
 func responsesFailure(c *gin.Context, err error) gin.H {
 	return gin.H{"code": responsesErrorCode(err), "message": streamFailure(c, err).Error()}
 }
 
-// upstreamURLPattern 匹配 Go HTTP 客户端错误中的请求方法与 URL 前缀
+// upstreamURLPattern matches the HTTP method and URL prefix in Go HTTP client errors
 var upstreamURLPattern = regexp.MustCompile(`(?:Get|Post|Put|Delete|Head) "https?://[^"]*": `)
 
-// upstreamQueryPattern 匹配 URL 的查询串，其中含 f.sid、_reqid 与签名参数
+// upstreamQueryPattern matches the query string of a URL, which contains f.sid, _reqid, and signature parameters
 var upstreamQueryPattern = regexp.MustCompile(`(https?://[^\s"?]+)\?[^\s"]*`)
 
-// publicMessage 去掉错误文本中的上游请求 URL、查询串与账号 ID
+// publicMessage strips upstream request URLs, query strings, and account IDs from error text
 func publicMessage(c *gin.Context, message string) string {
 	message = upstreamURLPattern.ReplaceAllString(message, "")
 	message = upstreamQueryPattern.ReplaceAllString(message, "$1")
@@ -294,7 +294,7 @@ func publicMessage(c *gin.Context, message string) string {
 	return message
 }
 
-// replaceWord 把 text 中作为完整词出现的 word 替换为 replacement
+// replaceWord replaces whole-word occurrences of word in text with replacement
 func replaceWord(text string, word string, replacement string) string {
 	if strings.TrimSpace(word) == "" || !strings.Contains(text, word) {
 		return text
@@ -309,7 +309,7 @@ func replaceWord(text string, word string, replacement string) string {
 	}
 }
 
-// serverErrorPrefix 返回 5xx 错误文字开头的官方 API 英文说明，其他状态返回空串
+// serverErrorPrefix returns the official API English prefix for 5xx error messages, or empty for other statuses
 func serverErrorPrefix(status int) string {
 	switch {
 	case status == http.StatusServiceUnavailable:
@@ -322,14 +322,14 @@ func serverErrorPrefix(status int) string {
 	return ""
 }
 
-// streamFailure 记录流式响应头发出后的失败并返回去掉上游 URL、查询串与账号 ID 的错误，5xx 错误以官方 API 的英文说明开头，429、503 错误在末尾写明重试秒数
+// streamFailure records a post-headers streaming failure and returns an error with upstream URLs, query strings, and account IDs redacted, prefixed for 5xx and suffixed with retry seconds for 429/503
 func streamFailure(c *gin.Context, err error) error {
 	status := upstreamStatus(err)
 	logging.FromContext(c.Request.Context()).Fail(status, err.Error())
 	return errors.New(retryMessage(serverErrorPrefix(status)+publicMessage(c, err.Error()), retryAfterFor(c, status)))
 }
 
-// unavailableCapability 返回 Gemini Web 不提供某项能力的说明
+// unavailableCapability returns an explanation that Gemini Web does not provide the requested capability
 func unavailableCapability(capability string) string {
 	return fmt.Sprintf("Gemini Web does not provide %s; this service only exposes capabilities that the Gemini web app can perform", capability)
 }

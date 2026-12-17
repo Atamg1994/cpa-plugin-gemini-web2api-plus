@@ -5,15 +5,15 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/tokencount"
 )
 
-// outputLimit 按请求的输出上限截断候选 0 的思考与正文：累计 token 按增量的本地计数估算，超过上限时按快照精确计数找出截断位置
+// outputLimit truncates candidate 0 thought and text to the requested output token limit: estimates running total from deltas and locates exact truncation point on snapshots when exceeded
 type outputLimit struct {
 	max  int
 	used int
-	// hit 表示输出已达到上限
+	// hit indicates the output limit has been reached
 	hit bool
 }
 
-// newOutputLimit 返回输出上限为 max 的 outputLimit，max 不大于 0 时为 nil；接续生成时已发出的内容计入用量
+// newOutputLimit creates an outputLimit with limit max, or nil if max <= 0; already-emitted content on resume counts toward usage
 func newOutputLimit(max int, resume partialOutput) *outputLimit {
 	if max <= 0 {
 		return nil
@@ -21,7 +21,7 @@ func newOutputLimit(max int, resume partialOutput) *outputLimit {
 	return &outputLimit{max: max, used: tokencount.Text(resume.text) + tokencount.Text(resume.thought)}
 }
 
-// apply 在候选 0 的思考或正文事件写入 accumulator 之后核对上限：超过时把该段截到上限内并改写事件，返回改写后的事件与本次是否达到上限
+// apply checks the limit after candidate 0 thought or text events update accumulator: truncates and rewrites the event when exceeded, returning the updated event and whether the limit was reached
 func (l *outputLimit) apply(accumulator *EventAccumulator, event gemini.Event) (gemini.Event, bool) {
 	if event.Candidate != 0 || event.Kind != gemini.EventText && event.Kind != gemini.EventThought {
 		return event, false
@@ -50,7 +50,7 @@ func (l *outputLimit) apply(accumulator *EventAccumulator, event gemini.Event) (
 	return event, true
 }
 
-// tokenPrefix 返回 text 中本地计数不超过 limit 个 token 的最长前缀，在 rune 边界上截断
+// tokenPrefix returns the longest prefix of text whose local token count does not exceed limit, cut on a rune boundary
 func tokenPrefix(text string, limit int) string {
 	if limit <= 0 {
 		return ""

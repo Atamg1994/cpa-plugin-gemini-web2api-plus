@@ -14,21 +14,21 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// usageMaxSpan 是一次用量查询允许的最长时间范围
+// usageMaxSpan is the maximum allowed time range for a single usage query.
 const usageMaxSpan = 93 * 24 * time.Hour
 
-// usageMaxBuckets 是一次用量查询允许的最多分桶数
+// usageMaxBuckets is the maximum allowed bucket count for a single usage query.
 const usageMaxBuckets = 1500
 
-// usageBucketSizes 是允许手动选择的分桶时长
+// usageBucketSizes lists manually selectable bucket durations.
 var usageBucketSizes = []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute, time.Hour, 24 * time.Hour}
 
-// writeError 写出管理接口的错误响应
+// writeError writes an admin API error response.
 func writeError(c *gin.Context, status int, code string, message string) {
 	c.JSON(status, gin.H{"error": gin.H{"code": code, "message": message}})
 }
 
-// autoUsageBucket 按时间范围长度选择分桶时长
+// autoUsageBucket chooses an automatic bucket duration based on the time span length.
 func autoUsageBucket(span time.Duration) time.Duration {
 	switch {
 	case span <= 2*time.Hour:
@@ -41,26 +41,26 @@ func autoUsageBucket(span time.Duration) time.Duration {
 	return 24 * time.Hour
 }
 
-// parseUsageRange 读取 from 与 to，校验先后顺序与最长范围
+// parseUsageRange parses from and to, validating their ordering and maximum span.
 func parseUsageRange(values url.Values) (time.Time, time.Time, error) {
 	from, err := time.Parse(time.RFC3339, values.Get("from"))
 	if err != nil {
-		return time.Time{}, time.Time{}, fmt.Errorf("from 必须是 RFC 3339 时间")
+		return time.Time{}, time.Time{}, fmt.Errorf("from must be an RFC 3339 timestamp")
 	}
 	to, err := time.Parse(time.RFC3339, values.Get("to"))
 	if err != nil {
-		return time.Time{}, time.Time{}, fmt.Errorf("to 必须是 RFC 3339 时间")
+		return time.Time{}, time.Time{}, fmt.Errorf("to must be an RFC 3339 timestamp")
 	}
 	if !from.Before(to) {
-		return time.Time{}, time.Time{}, fmt.Errorf("from 必须早于 to")
+		return time.Time{}, time.Time{}, fmt.Errorf("from must be earlier than to")
 	}
 	if to.Sub(from) > usageMaxSpan {
-		return time.Time{}, time.Time{}, fmt.Errorf("时间范围不能超过 93 天")
+		return time.Time{}, time.Time{}, fmt.Errorf("time range cannot exceed 93 days")
 	}
 	return from.UTC(), to.UTC(), nil
 }
 
-// parseUsageFilters 读取各维度的筛选值，逗号分隔多个取值，空值与重复值被忽略
+// parseUsageFilters parses comma-separated filter values per dimension, ignoring empty and duplicate values.
 func parseUsageFilters(values url.Values) UsageFilters {
 	filters := UsageFilters{}
 	for _, dimension := range UsageDimensions {
@@ -75,7 +75,7 @@ func parseUsageFilters(values url.Values) UsageFilters {
 	return filters
 }
 
-// UsageHandler 处理 GET /api/usage，返回时间范围内的用量报告
+// UsageHandler handles GET /api/usage, returning a usage report for the requested time range.
 func UsageHandler(store *Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		values := c.Request.URL.Query()
@@ -87,7 +87,7 @@ func UsageHandler(store *Store) gin.HandlerFunc {
 		query := UsageQuery{From: from, To: to, Location: time.UTC, Filters: parseUsageFilters(values), Stack: "model"}
 		if name := values.Get("tz"); name != "" {
 			if query.Location, err = time.LoadLocation(name); err != nil {
-				writeError(c, http.StatusBadRequest, "invalid_request", "tz 必须是 IANA 时区名")
+				writeError(c, http.StatusBadRequest, "invalid_request", "tz must be an IANA timezone name")
 				return
 			}
 		}
@@ -96,17 +96,17 @@ func UsageHandler(store *Store) gin.HandlerFunc {
 			seconds, err := strconv.Atoi(value)
 			query.Bucket = time.Duration(seconds) * time.Second
 			if err != nil || !slices.Contains(usageBucketSizes, query.Bucket) {
-				writeError(c, http.StatusBadRequest, "invalid_request", "bucket 必须是 auto、60、300、900、3600 或 86400")
+				writeError(c, http.StatusBadRequest, "invalid_request", "bucket must be auto, 60, 300, 900, 3600, or 86400")
 				return
 			}
 		}
 		if to.Sub(from)/query.Bucket > usageMaxBuckets {
-			writeError(c, http.StatusBadRequest, "invalid_request", fmt.Sprintf("分桶数超过 %d，请选择更大的粒度", usageMaxBuckets))
+			writeError(c, http.StatusBadRequest, "invalid_request", fmt.Sprintf("bucket count exceeds %d; choose a larger bucket size", usageMaxBuckets))
 			return
 		}
 		if value := values.Get("stack"); value != "" {
 			if !slices.Contains(UsageDimensions, value) {
-				writeError(c, http.StatusBadRequest, "invalid_request", "stack 必须是 model、account、protocol 或 state")
+				writeError(c, http.StatusBadRequest, "invalid_request", "stack must be model, account, protocol, or state")
 				return
 			}
 			query.Stack = value
@@ -120,7 +120,7 @@ func UsageHandler(store *Store) gin.HandlerFunc {
 	}
 }
 
-// parseUsageRecordQuery 读取请求记录的范围、筛选、状态码、关键字与分页参数
+// parseUsageRecordQuery parses time range, filters, status code, search query, and pagination params for request records.
 func parseUsageRecordQuery(values url.Values) (UsageRecordQuery, error) {
 	from, to, err := parseUsageRange(values)
 	if err != nil {
@@ -137,18 +137,18 @@ func parseUsageRecordQuery(values url.Values) (UsageRecordQuery, error) {
 	}
 	if value := values.Get("status"); value != "" {
 		if query.Status, err = strconv.Atoi(value); err != nil || query.Status < 100 || query.Status > 599 {
-			return UsageRecordQuery{}, fmt.Errorf("status 必须是 HTTP 状态码")
+			return UsageRecordQuery{}, fmt.Errorf("status must be a valid HTTP status code")
 		}
 	}
 	if value := values.Get("limit"); value != "" {
 		if query.Limit, err = strconv.Atoi(value); err != nil || query.Limit < 1 || query.Limit > 200 {
-			return UsageRecordQuery{}, fmt.Errorf("limit 必须是 1 到 200")
+			return UsageRecordQuery{}, fmt.Errorf("limit must be between 1 and 200")
 		}
 	}
 	return query, nil
 }
 
-// RecordsHandler 处理 GET /api/usage/records，按完成时间倒序返回一页请求记录
+// RecordsHandler handles GET /api/usage/records, returning a page of request records in reverse chronological order.
 func RecordsHandler(store *Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		query, err := parseUsageRecordQuery(c.Request.URL.Query())
@@ -165,7 +165,7 @@ func RecordsHandler(store *Store) gin.HandlerFunc {
 	}
 }
 
-// ExportHandler 处理 GET /api/usage/records.csv，以 CSV 附件导出范围内全部符合条件的请求记录
+// ExportHandler handles GET /api/usage/records.csv, streaming all matching request records in range as a CSV attachment.
 func ExportHandler(store *Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		query, err := parseUsageRecordQuery(c.Request.URL.Query())
@@ -179,12 +179,12 @@ func ExportHandler(store *Store) gin.HandlerFunc {
 		c.Header("Cache-Control", "no-store")
 		c.Status(http.StatusOK)
 		if err := store.ExportRecords(c.Request.Context(), query, c.Writer); err != nil {
-			logging.Warn(logging.SourceService, "导出请求记录失败", "错误", err)
+			logging.Warn(logging.SourceService, "failed to export request records", "error", err)
 		}
 	}
 }
 
-// BodyHandler 处理 GET /api/requests/:id/body，返回请求保存的截断正文
+// BodyHandler handles GET /api/requests/:id/body, returning the saved truncated request/response bodies.
 func BodyHandler(store *Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		body, err := store.RequestBody(c.Request.Context(), c.Param("id"))

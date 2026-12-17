@@ -15,7 +15,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// ImageGenerationRequest 表示 OpenAI 图片生成请求
+// ImageGenerationRequest represents an OpenAI image generation request
 type ImageGenerationRequest struct {
 	Prompt            string `json:"prompt"`
 	Model             string `json:"model,omitempty"`
@@ -40,7 +40,7 @@ type imageInput struct {
 	filename string
 }
 
-// ImageGenerationHandler 处理 OpenAI 图片生成
+// ImageGenerationHandler handles OpenAI image generation
 func ImageGenerationHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var request ImageGenerationRequest
@@ -53,7 +53,7 @@ func ImageGenerationHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	}
 }
 
-// ImageEditHandler 处理 OpenAI 图片编辑
+// ImageEditHandler handles OpenAI image editing
 func ImageEditHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if err := c.Request.ParseMultipartForm(32 << 20); err != nil {
@@ -243,7 +243,7 @@ func handleImageRequest(c *gin.Context, pool *balancer.AccountPool, request Imag
 	c.JSON(http.StatusOK, response)
 }
 
-// resolveImageAspectRatio 解析图片请求的 size 与 aspect_ratio，返回传给上游的宽高比；auto 按未指定处理，格式无效或两者比例矛盾时返回错误
+// resolveImageAspectRatio resolves size and aspect_ratio into the upstream aspect ratio; treats auto as unset and returns an error on invalid format or conflicting ratios
 func resolveImageAspectRatio(rawSize string, rawAspectRatio string) (string, error) {
 	size := strings.TrimSpace(rawSize)
 	if strings.EqualFold(size, "auto") {
@@ -259,7 +259,7 @@ func resolveImageAspectRatio(rawSize string, rawAspectRatio string) (string, err
 		var ok bool
 		sizeRatio, normalizedSize, ok = gemini.ParseAspectRatio(size, false)
 		if !ok {
-			return "", fmt.Errorf("size %q 格式无效，应为 auto 或 宽x高（例如 1024x1024、1536x1024）", rawSize)
+			return "", fmt.Errorf("invalid size %q: expected auto or WIDTHxHEIGHT (e.g. 1024x1024, 1536x1024)", rawSize)
 		}
 	}
 	var aspectRatio float64
@@ -268,14 +268,14 @@ func resolveImageAspectRatio(rawSize string, rawAspectRatio string) (string, err
 		var ok bool
 		aspectRatio, normalizedAspect, ok = gemini.ParseAspectRatio(aspect, true)
 		if !ok {
-			return "", fmt.Errorf("aspect_ratio %q 格式无效，应为 宽:高（例如 16:9、9:16、1:1）", rawAspectRatio)
+			return "", fmt.Errorf("invalid aspect_ratio %q: expected WIDTH:HEIGHT (e.g. 16:9, 9:16, 1:1)", rawAspectRatio)
 		}
 	}
 	if normalizedSize != "" && normalizedAspect != "" {
 		sizeSnap := gemini.NearestImageAspectRatio(sizeRatio)
 		aspectSnap := gemini.NearestImageAspectRatio(aspectRatio)
 		if sizeSnap != aspectSnap {
-			return "", fmt.Errorf("size %q（对应比例 %s）与 aspect_ratio %q（对应比例 %s）比例矛盾，请只保留一项或使用一致的比例", rawSize, sizeSnap, rawAspectRatio, aspectSnap)
+			return "", fmt.Errorf("size %q (ratio %s) conflicts with aspect_ratio %q (ratio %s); specify only one or use matching ratios", rawSize, sizeSnap, rawAspectRatio, aspectSnap)
 		}
 		return normalizedAspect, nil
 	}
@@ -285,7 +285,7 @@ func resolveImageAspectRatio(rawSize string, rawAspectRatio string) (string, err
 	return normalizedSize, nil
 }
 
-// imageFields 返回生成图片的 output_format 与 size
+// imageFields returns output_format and size for a generated image
 func imageFields(data []byte) gin.H {
 	fields := gin.H{"output_format": strings.TrimPrefix(http.DetectContentType(data), "image/")}
 	if width, height := imageSize(data); width > 0 && height > 0 {

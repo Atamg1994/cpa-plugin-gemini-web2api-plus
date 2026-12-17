@@ -15,27 +15,27 @@ import (
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
-// errMissingRequiredCall 表示工具选择要求调用而回答中没有调用块
-var errMissingRequiredCall = errors.New("模型没有返回必需的工具调用")
+// errMissingRequiredCall indicates tool_choice required a tool call but the reply contained no call block
+var errMissingRequiredCall = errors.New("model did not return a required tool call")
 
-// ToolDefinition 描述公开协议中的函数工具
+// ToolDefinition describes a function tool in public protocols
 type ToolDefinition struct {
 	Name        string          `json:"name"`
 	Description string          `json:"description,omitempty"`
 	Parameters  json.RawMessage `json:"parameters"`
 	Namespace   string          `json:"-"`
-	// Kind 为 Responses 客户端工具类型：custom、local_shell、shell、apply_patch，普通函数为空
+	// Kind is the Responses client tool kind (custom, local_shell, shell, apply_patch), or empty for regular functions
 	Kind string `json:"-"`
 }
 
-// ToolCall 描述模型选择执行的函数工具
+// ToolCall describes a function tool call selected by the model
 type ToolCall struct {
 	ID        string          `json:"id,omitempty"`
 	Name      string          `json:"name"`
 	Arguments json.RawMessage `json:"arguments"`
 }
 
-// ToolBridge 将函数工具和结构化输出转换为严格文本契约
+// ToolBridge converts function tools and structured outputs into strict text contracts
 type ToolBridge struct {
 	Definitions            []ToolDefinition
 	Choice                 string
@@ -48,45 +48,45 @@ type ToolBridge struct {
 	RequireWebSearch       bool
 	RequireImageGeneration bool
 	RequireHostedTool      bool
-	// AspectRatio 为生图请求的宽高比
+	// AspectRatio is the aspect ratio for image generation requests
 	AspectRatio string
-	// Enum 为 text/x.enum 响应可选的取值
+	// Enum lists allowed values for text/x.enum responses
 	Enum []string
-	// LegacyFunctions 表示工具来自 Chat 旧式 functions，调用以 function_call 返回
+	// LegacyFunctions indicates tools originated from legacy Chat functions so calls are returned as function_call
 	LegacyFunctions bool
-	// Declared 表示工具定义与 JSON Schema 已在本网页会话的前几轮发送，提示词只重申规则
+	// Declared indicates tool definitions and JSON Schema were already sent in earlier turns of this web session, so the prompt only restates rules
 	Declared bool
-	// SchemaUnchecked 表示结构化输出不按 JSON Schema 校验，OpenAI json_schema 的 strict 为 false 或缺省时为 true
+	// SchemaUnchecked skips JSON Schema validation for structured output (true when OpenAI json_schema strict is false or omitted)
 	SchemaUnchecked bool
-	// Stop 是请求的停止序列，正文在首个命中处截断
+	// Stop holds requested stop sequences; text is truncated at the first match
 	Stop []string
-	// SingleCall 表示一次回答只调用一个工具
+	// SingleCall restricts a reply to at most one tool call
 	SingleCall bool
-	// MaxTokens 是请求的输出上限，思考与正文合计超过时在本地截断，0 表示不限
+	// MaxTokens is the output token limit enforced locally across thought plus text, or 0 for unlimited
 	MaxTokens int
-	// SearchDomains 是搜索来源限定的域名，SearchBlocked 是搜索来源排除的域名，SearchLocation 是搜索按其所在的用户位置
+	// SearchDomains restricts search sources to these domains, SearchBlocked excludes domains, and SearchLocation specifies user location for search
 	SearchDomains  []string
 	SearchBlocked  []string
 	SearchLocation string
-	// Truncated 表示回答达到输出上限而截断，解析时不要求必需的工具调用，正文不按枚举与 JSON Schema 校验
+	// Truncated indicates the reply was cut off at the output limit, skipping required tool call, enum, and JSON Schema checks on parse
 	Truncated bool
-	// Corrected 表示上一次回答声称工具不可用而作废，本次生成在提示词末尾附带纠正说明
+	// Corrected indicates the previous reply was voided for claiming tools are unavailable and this attempt appends a correction note
 	Corrected bool
 }
 
-// declared 返回标记工具定义是否已在会话中发送的副本
+// declared returns a copy marking whether tool definitions were already sent in this session
 func (b ToolBridge) declared(value bool) ToolBridge {
 	b.Declared = value
 	return b
 }
 
-// truncated 返回标记回答是否因输出上限截断的副本
+// truncated returns a copy marking whether the reply was truncated by the output limit
 func (b ToolBridge) truncated(value bool) ToolBridge {
 	b.Truncated = value
 	return b
 }
 
-// PromptSuffix 返回追加到用户提示词的协议约束
+// PromptSuffix returns the protocol constraints appended to the user prompt
 func (b ToolBridge) PromptSuffix() (string, error) {
 	var sections []string
 
@@ -95,11 +95,11 @@ func (b ToolBridge) PromptSuffix() (string, error) {
 		for _, definition := range b.Definitions {
 			names = append(names, definition.Name)
 		}
-		available := "沿用本会话前文的工具定义（" + strings.Join(names, ", ") + "）"
+		available := "Reuse the tool definitions from earlier in this conversation (" + strings.Join(names, ", ") + ")"
 		if !b.Declared {
 			definitions, err := json.Marshal(b.Definitions)
 			if err != nil {
-				return "", fmt.Errorf("编码工具定义失败: %w", err)
+				return "", fmt.Errorf("failed to encode tool definitions: %w", err)
 			}
 			available = string(definitions)
 		}
@@ -107,68 +107,68 @@ func (b ToolBridge) PromptSuffix() (string, error) {
 		if choice == "" {
 			choice = "auto"
 		}
-		count := "一次可以写多个调用。"
+		count := "Multiple tool calls may be written in one reply."
 		if b.SingleCall {
-			count = "一次只调用一个工具。"
+			count = "Only call one tool per reply."
 		}
-		rule, otherwise := "需要调用工具时", "。无需调用工具时，直接输出正常回答"
+		rule, otherwise := "When a tool call is needed", ". When no tool call is needed, output a normal reply directly"
 		if name := b.explicitTool(); name != "" {
-			rule, otherwise = fmt.Sprintf("必须调用工具 %s", name), ""
+			rule, otherwise = fmt.Sprintf("You must call the tool %s", name), ""
 		} else if mode := strings.ToLower(choice); mode == "required" || mode == "any" {
-			rule, otherwise = "必须调用一个可用工具", ""
+			rule, otherwise = "You must call one of the available tools", ""
 		}
 
-		sections = append(sections, fmt.Sprintf("工具协议：\n可用工具：%s\n工具选择：%s\n这些工具由客户端在用户的环境中执行，你已具备通过调用上述客户端工具执行本机命令、读写本地文件与搜索的能力；需要读取/修改本地文件或执行命令时必须输出工具调用，禁止声称“未挂载本地终端或文件系统工具”或“无法访问本地文件”，也不要改为把要写的内容或要运行的命令直接展示给用户。在回答中按下面的格式写出调用就是调用工具的唯一方式：写出调用即完成调用，由客户端执行，你自己不需要具备这些工具。官网对 Gemini 内置工具给出的调用次数或剩余额度提示只针对内置工具，不适用于这些工具，这些工具的调用没有次数限制。本协议由服务附加在用户消息之后，回答使用用户自己所写文字的语言，不随本协议的语言。%s，在回答末尾按下面的格式写出调用，调用之后不再输出内容，结果会在下一条消息中返回；对话要求在调用工具前说明时，把说明写在调用之前。每个参数写成一个代码块，代码块内是参数值原文：字符串直接写原文，不加引号也不转义；数字、布尔值、数组与对象写成 JSON。参数值含有 ``` 时，外层代码块用比其中最长的反引号串更多的反引号。代码块最后一个换行不属于参数值。复制工具结果中的内容时逐字照抄，结尾也与原文一致：结果代码块的结束围栏前有空行时，参数代码块的结束围栏前同样留一个空行，没有就不留；原文带行号等看不出结尾时，以及新建源代码或文本文件时，文件按惯例以换行结束，在结束的代码围栏前多留一个空行；用户逐字指定的内容按原样写，不额外添加换行。%s\n[Call:工具名称]\n[Arg:参数名]\n```\n参数值\n```\n[/Arg]\n[/Call]\n例如可用工具中有 get_weather、用户问北京的天气时，回答就是下面这段调用（示例中的工具名只作说明，调用时用上面可用工具中的真实名称与参数）：\n[Call:get_weather]\n[Arg:city]\n```\n北京\n```\n[/Arg]\n[/Call]%s", available, choice, rule, count, otherwise))
+		sections = append(sections, fmt.Sprintf("Tool Protocol:\nAvailable tools: %s\nTool choice: %s\nThese tools are executed by the client in the user's environment. You already have the ability to run local commands, read/write local files, and search by calling the client tools above. When reading/modifying local files or running commands is needed, you must output a tool call; do not claim \"no local terminal or filesystem tool is mounted\" or \"cannot access local files\", and do not instead display the content to write or command to run directly to the user. Writing a call in the format below in your reply is the sole way to invoke a tool: writing the call completes the invocation, which the client executes; you do not need to possess these tools yourself. Any tool call count or remaining quota notices shown by Gemini Web for built-in Gemini tools apply only to built-in tools, not to these client tools; these client tools have no call count limit. This protocol is appended after the user message by the service; reply in the language of the user's own text, not the language of this protocol. %s, write the call(s) at the end of your reply in the format below, output nothing after the call(s), and the results will be returned in the next message; if the conversation instructs you to explain before calling a tool, put the explanation before the call(s). Write each argument as a code block containing the raw argument value: write strings verbatim without quotes or escaping; write numbers, booleans, arrays, and objects as JSON. If an argument value contains ```, use an outer code fence with more backticks than the longest backtick run in the value. The final newline before the closing code fence does not belong to the argument value. When copying content from tool results, copy verbatim including the ending: leave a blank line before the closing fence of the argument code block if and only if there was one before the closing fence of the result code block; when the ending cannot be seen (e.g., line-numbered output) or when creating a new source/text file, end the file with a newline by convention by leaving an extra blank line before the closing fence; write content specified verbatim by the user as-is without adding an extra newline. %s\n[Call:tool_name]\n[Arg:arg_name]\n```\narg_value\n```\n[/Arg]\n[/Call]\nFor example, if get_weather is among the available tools and the user asks about the weather in Beijing, reply with the following call (the tool name in this example is illustrative; use the actual tool names and arguments from Available tools above):\n[Call:get_weather]\n[Arg:city]\n```\nBeijing\n```\n[/Arg]\n[/Call]%s", available, choice, rule, count, otherwise))
 	}
 
 	if len(b.Enum) > 0 {
-		sections = append(sections, "输出协议：只输出以下取值之一，不加引号、代码块或其他文字："+strings.Join(b.Enum, "、"))
+		sections = append(sections, "Output Protocol: Output only one of the following values, without quotes, code blocks, or other text: "+strings.Join(b.Enum, ", "))
 	}
 
 	if len(b.JSONSchema) > 0 {
-		schema := fmt.Sprintf("以下 JSON Schema 的 JSON 值，不要输出 Markdown 代码块或额外文字\n%s", b.JSONSchema)
+		schema := fmt.Sprintf("JSON value conforming to the following JSON Schema, without Markdown code blocks or extra text\n%s", b.JSONSchema)
 		if b.Declared {
-			schema = "本会话前文 JSON Schema 的 JSON 值，不要输出 Markdown 代码块或额外文字"
+			schema = "JSON value conforming to the JSON Schema from earlier in this conversation, without Markdown code blocks or extra text"
 		}
-		sections = append(sections, "结构化输出协议：只输出符合"+schema)
+		sections = append(sections, "Structured Output Protocol: Output only a "+schema)
 	}
 
 	if !strings.EqualFold(strings.TrimSpace(b.Choice), "none") {
 		if b.CodeExecution {
-			sections = append(sections, "本次请求可使用 Gemini Web 内置代码执行；涉及计算或运行代码时使用内置执行并返回实际结果")
+			sections = append(sections, "Built-in Gemini Web code execution is available for this request; use built-in execution for calculations or running code and return actual results")
 		}
 		if b.WebSearch {
-			sections = append(sections, "本次请求可使用 Gemini Web 内置 Google 搜索；涉及实时或外部信息时搜索并保留来源")
+			sections = append(sections, "Built-in Gemini Web Google Search is available for this request; search when real-time or external information is needed and preserve sources")
 			if len(b.SearchDomains) > 0 {
-				sections = append(sections, "搜索只使用以下域名及其子域名的网页作为来源："+strings.Join(b.SearchDomains, "、"))
+				sections = append(sections, "Restrict search sources to webpages under these domains and their subdomains: "+strings.Join(b.SearchDomains, ", "))
 			}
 			if len(b.SearchBlocked) > 0 {
-				sections = append(sections, "搜索不使用以下域名及其子域名的网页作为来源："+strings.Join(b.SearchBlocked, "、"))
+				sections = append(sections, "Exclude webpages under these domains and their subdomains from search sources: "+strings.Join(b.SearchBlocked, ", "))
 			}
 			if b.SearchLocation != "" {
-				sections = append(sections, "用户位于"+b.SearchLocation+"，搜索与回答按这个位置")
+				sections = append(sections, "The user is located in "+b.SearchLocation+"; tailor searches and replies to this location")
 			}
 		}
 		if b.URLContext {
-			sections = append(sections, "本次请求可读取网页；用户给出的网页地址由服务读取，读取结果附在下面，只根据读到的网页内容作答，读取失败的地址如实说明无法读取，不凭记忆回答")
+			sections = append(sections, "Webpage fetching is available for this request; URLs provided by the user are fetched by the service and attached below—answer solely based on the fetched webpage contents, state truthfully if a URL failed to load, and do not answer from memory")
 		}
 		if b.ImageGeneration {
-			sections = append(sections, "本次请求可使用 Gemini Web 内置图片生成；仅在用户请求生成或编辑图片时使用")
+			sections = append(sections, "Built-in Gemini Web image generation is available for this request; use only when the user requests generating or editing an image")
 		}
 		if b.RequireCodeExecution {
-			sections = append(sections, "本次请求必须使用 Gemini Web 内置代码执行")
+			sections = append(sections, "This request requires using built-in Gemini Web code execution")
 		}
 		if b.RequireWebSearch {
-			sections = append(sections, "本次请求必须使用 Gemini Web 内置 Google 搜索并保留来源")
+			sections = append(sections, "This request requires using built-in Gemini Web Google Search and preserving sources")
 		}
 		if b.RequireImageGeneration {
-			sections = append(sections, "本次请求必须使用 Gemini Web 内置图片生成")
+			sections = append(sections, "This request requires using built-in Gemini Web image generation")
 		}
 		if b.RequireHostedTool {
-			sections = append(sections, "本次请求必须至少使用一个上述 Gemini Web 内置工具")
+			sections = append(sections, "This request requires using at least one of the built-in Gemini Web tools listed above")
 		}
 	} else {
-		sections = append(sections, "本次请求根据对话和已有工具结果直接回答；禁止调用函数工具、代码执行、Google 搜索和图片生成")
+		sections = append(sections, "Answer directly from the conversation and existing tool results for this request; do not call function tools, code execution, Google Search, or image generation")
 	}
 
 	if len(sections) == 0 {
@@ -177,7 +177,7 @@ func (b ToolBridge) PromptSuffix() (string, error) {
 	return "\n\n" + strings.Join(sections, "\n\n"), nil
 }
 
-// searchLocation 把 Chat 的 {approximate: {...}} 与 Responses、Anthropic 的 {city, region, country, timezone} 两种用户位置写成一句位置描述
+// searchLocation formats Chat's {approximate: {...}} and Responses/Anthropic's {city, region, country, timezone} user location into a location phrase
 func searchLocation(raw json.RawMessage) string {
 	type place struct {
 		City     string `json:"city"`
@@ -197,12 +197,12 @@ func searchLocation(raw json.RawMessage) string {
 	}
 	text := strings.Join(slices.DeleteFunc([]string{location.City, location.Region, location.Country}, func(part string) bool { return part == "" }), ", ")
 	if location.Timezone != "" {
-		text = strings.TrimSpace(text + "（时区 " + location.Timezone + "）")
+		text = strings.TrimSpace(text + " (timezone " + location.Timezone + ")")
 	}
 	return text
 }
 
-// domainAllowed 判断地址的主机是否为 domains 中的域名或其子域名
+// domainAllowed reports whether the URL host matches any domain in domains or its subdomains
 func domainAllowed(rawURL string, domains []string) bool {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
@@ -215,26 +215,26 @@ func domainAllowed(rawURL string, domains []string) bool {
 	})
 }
 
-// domainsPermit 判断域名名单是否允许地址：给出 allowed 时主机须为其中的域名或其子域名，主机为 blocked 中的域名或其子域名时不允许
+// domainsPermit checks domain allow/block lists: if allowed is given, host must match allowed or a subdomain; host matching blocked or a subdomain is rejected
 func domainsPermit(rawURL string, allowed, blocked []string) bool {
 	return (len(allowed) == 0 || domainAllowed(rawURL, allowed)) && !domainAllowed(rawURL, blocked)
 }
 
-// Parse 解析工具调用并验证结构化输出，调用块组之前的文字作为正文与调用一起返回，调用块组之后的内容丢弃；请求没有强制工具调用时，未写完或全部未声明的调用块按正文结束处理
+// Parse parses tool calls and validates structured outputs: text before call blocks is returned alongside calls and trailing text is discarded; when tools are optional, incomplete or wholly undeclared call blocks end the reply as plain text
 func (b ToolBridge) Parse(text string) (string, []ToolCall, error) {
 	if len(b.Definitions) > 0 {
 		before, blocks, found, err := splitCallBlocks(text)
 		if found {
 			if strings.EqualFold(strings.TrimSpace(b.Choice), "none") {
-				return "", nil, fmt.Errorf("模型在 tool_choice=none 时返回了工具调用")
+				return "", nil, fmt.Errorf("model returned a tool call when tool_choice=none")
 			}
 			empty := strings.TrimSpace(before) == ""
 			if err != nil {
 				if empty || b.requiresTool() || b.explicitTool() != "" {
 					return "", nil, err
 				}
-				// 模型把调用块写坏了，但调用块之前的文字是完整回答：按正文结束，不因此让整条回答失败
-				logging.Warn(logging.SourceRequest, "模型写出的调用块不完整，按正文结束", "原因", err.Error())
+				// The model malformed the call block, but the text before it is a complete reply: end as plain text instead of failing the whole response.
+				logging.Warn(logging.SourceRequest, "Model emitted incomplete call block; finishing as text", "reason", err.Error())
 				return before, nil, nil
 			}
 			if b.SingleCall {
@@ -245,9 +245,9 @@ func (b ToolBridge) Parse(text string) (string, []ToolCall, error) {
 				return "", nil, err
 			}
 			if len(calls) == 0 {
-				// 模型只写出了未声明的工具调用：请求没有强制工具调用时按正文回答
+				// The model only wrote undeclared tool calls: treat as plain text when tools are optional.
 				if empty {
-					return "", nil, fmt.Errorf("模型返回了未声明的工具 %q", blocks[0].Name)
+					return "", nil, fmt.Errorf("model returned undeclared tool %q", blocks[0].Name)
 				}
 				return before, nil, nil
 			}
@@ -263,7 +263,7 @@ func (b ToolBridge) Parse(text string) (string, []ToolCall, error) {
 		value := strings.Trim(trimmed, "\"'` \n")
 		if !slices.Contains(b.Enum, value) {
 			head := []rune(trimmed)
-			return "", nil, fmt.Errorf("模型返回内容不是枚举取值之一；返回内容开头：%q", string(head[:min(len(head), 200)]))
+			return "", nil, fmt.Errorf("model output is not one of the enum values; output prefix: %q", string(head[:min(len(head), 200)]))
 		}
 		return value, nil, nil
 	}
@@ -275,7 +275,7 @@ func (b ToolBridge) Parse(text string) (string, []ToolCall, error) {
 			repaired := repairModelJSON(trimmed)
 			if validateJSONSchema(b.JSONSchema, []byte(repaired)) != nil {
 				head := []rune(trimmed)
-				return "", nil, fmt.Errorf("模型返回内容不符合 JSON Schema: %w；返回内容开头：%q", err, string(head[:min(len(head), 200)]))
+				return "", nil, fmt.Errorf("model output does not match JSON Schema: %w; output prefix: %q", err, string(head[:min(len(head), 200)]))
 			}
 			trimmed = repaired
 		}
@@ -284,7 +284,7 @@ func (b ToolBridge) Parse(text string) (string, []ToolCall, error) {
 	return text, nil, nil
 }
 
-// repairModelJSON 修复模型输出的 JSON：字符串中非法转义的反斜杠与控制字符改为转义，缺失的闭合括号按嵌套补齐
+// repairModelJSON repairs model-emitted JSON by escaping invalid backslashes/control chars inside strings and closing unclosed brackets in nested order
 func repairModelJSON(text string) string {
 	var builder strings.Builder
 	var closers []byte
@@ -333,7 +333,7 @@ func repairModelJSON(text string) string {
 	return builder.String()
 }
 
-// validEscape 判断反斜杠后的内容是否为 JSON 字符串的合法转义
+// validEscape reports whether the characters after a backslash form a valid JSON string escape
 func validEscape(rest string) bool {
 	switch rest[0] {
 	case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
@@ -372,21 +372,21 @@ func (b ToolBridge) requiresTool() bool {
 func validateHostedOutput(output CandidateOutput, bridge ToolBridge) error {
 	if bridge.disallowsHostedTools() {
 		if len(output.Codes) > 0 || len(output.Citations) > 0 || hasGeneratedImage(output) {
-			return fmt.Errorf("模型在 tool_choice=none 时使用了内置工具")
+			return fmt.Errorf("model used built-in tool when tool_choice=none")
 		}
 		return nil
 	}
 	if bridge.RequireCodeExecution && len(output.Codes) == 0 {
-		return fmt.Errorf("Gemini Web 未执行必需的代码工具")
+		return fmt.Errorf("Gemini Web did not run the required code execution tool")
 	}
 	if bridge.RequireWebSearch && len(output.Citations) == 0 {
-		return fmt.Errorf("Gemini Web 未执行必需的搜索工具")
+		return fmt.Errorf("Gemini Web did not run the required search tool")
 	}
 	if bridge.RequireImageGeneration && !hasGeneratedImage(output) {
-		return fmt.Errorf("Gemini Web 未执行必需的图片生成工具")
+		return fmt.Errorf("Gemini Web did not run the required image generation tool")
 	}
 	if bridge.RequireHostedTool && len(output.Codes) == 0 && len(output.Citations) == 0 && !hasGeneratedImage(output) {
-		return fmt.Errorf("Gemini Web 未执行必需的内置工具")
+		return fmt.Errorf("Gemini Web did not run a required built-in tool")
 	}
 	return nil
 }
@@ -395,7 +395,7 @@ func (b ToolBridge) disallowsHostedTools() bool {
 	return strings.EqualFold(strings.TrimSpace(b.Choice), "none")
 }
 
-// explicitChoicePrefix 是 Choice 中指定函数名的前缀，与 auto、none、required 等选择模式区分
+// explicitChoicePrefix prefixes explicit function names in Choice to distinguish them from auto, none, required, etc.
 const explicitChoicePrefix = "function:"
 
 func (b ToolBridge) explicitTool() string {
@@ -411,10 +411,10 @@ func (b ToolBridge) explicitTool() string {
 	}
 }
 
-// checkExplicitTool 在 tool_choice 指定了未声明的函数工具时返回错误
+// checkExplicitTool returns an error if tool_choice names an undeclared function tool
 func (b ToolBridge) checkExplicitTool() error {
 	if name := b.explicitTool(); name != "" && len(b.Definitions) > 0 && !b.hasTool(name) {
-		return fmt.Errorf("tool_choice 选择了未声明的工具 %q", name)
+		return fmt.Errorf("tool_choice selected undeclared tool %q", name)
 	}
 	return nil
 }
@@ -430,7 +430,7 @@ func stripJSONFence(text string) string {
 	return strings.TrimSpace(strings.Join(lines[1:len(lines)-1], "\n"))
 }
 
-// validateJSONSchema 按 Schema 校验 JSON 值，Schema 编译不了时只校验 JSON 语法
+// validateJSONSchema validates a JSON value against schemaDocument, falling back to JSON syntax validation if schema compilation fails
 func validateJSONSchema(schemaDocument json.RawMessage, instanceDocument []byte) error {
 	if len(schemaDocument) == 0 {
 		return nil
@@ -451,10 +451,10 @@ func validateJSONSchema(schemaDocument json.RawMessage, instanceDocument []byte)
 	return schema.Validate(instance)
 }
 
-// schemaResourceURL 是编译请求中 JSON Schema 时的资源地址，校验错误以它指代该 Schema
+// schemaResourceURL is the resource URI used when compiling request JSON Schemas, referenced in validation errors
 const schemaResourceURL = "mem:///schema.json"
 
-// compileJSONSchema 编译请求中的 JSON Schema，$ref 只解析该 Schema 自身与 JSON Schema 元 Schema，不读取本机文件
+// compileJSONSchema compiles a request JSON Schema, resolving $ref only within the schema itself and the JSON Schema meta-schema without reading local files
 func compileJSONSchema(schemaDocument json.RawMessage) (*jsonschema.Schema, error) {
 	compiler := jsonschema.NewCompiler()
 	compiler.UseLoader(jsonschema.SchemeURLLoader{})
@@ -481,7 +481,7 @@ func ensureJSONEnd(decoder *json.Decoder) error {
 		return nil
 	}
 	if err == nil {
-		return fmt.Errorf("JSON 包含多个顶层值")
+		return fmt.Errorf("JSON contains multiple top-level values")
 	}
 	return err
 }

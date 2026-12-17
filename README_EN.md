@@ -1,7 +1,7 @@
 # cpa-plugin-gemini-web2api (Gemini-Web2API for CLIProxyAPI)
 
 <p align="center">
-  <a href="./README.md">简体中文</a> | <strong>English</strong>
+  <a href="./README.md">README (Full English)</a> | <strong>English</strong>
 </p>
 
 <p align="center">

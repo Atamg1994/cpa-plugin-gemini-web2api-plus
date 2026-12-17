@@ -18,22 +18,22 @@ import (
 )
 
 const (
-	// endpointRotateCookies 是轮换页脚本调用的 Cookie 轮换接口
+	// endpointRotateCookies is the cookie rotation API called by the rotation page script.
 	endpointRotateCookies = "https://accounts.google.com/RotateCookies"
-	// endpointRotateCookiesPage 是官网首页嵌入的 Cookie 轮换页
+	// endpointRotateCookiesPage is the cookie rotation page embedded in the Gemini Web home page.
 	endpointRotateCookiesPage = "https://accounts.google.com/RotateCookiesPage?og_pid=658&rot=3&origin=https%3A%2F%2Fgemini.google.com&exp_id=0"
-	// defaultRotationInterval 是取得轮换页参数前使用的轮换间隔
+	// defaultRotationInterval is the rotation interval used before parameters are fetched from the rotation page.
 	defaultRotationInterval = 600 * time.Second
-	// minRotationInterval 是轮换页接受的最短轮换间隔
+	// minRotationInterval is the minimum rotation interval accepted from the rotation page.
 	minRotationInterval = 60 * time.Second
-	// endpointListAccounts 是 Chrome 浏览器进程读取 Cookie 中账号登录态的接口
+	// endpointListAccounts is the endpoint used by Chrome to read account sign-in state from cookies.
 	endpointListAccounts = "https://accounts.google.com/ListAccounts?gpsia=1&source=ChromiumBrowser&json=standard&laf=b64bin"
 )
 
-// rotationInitPattern 匹配轮换页脚本的 init(会话值, og_pid, 字段 3, 字段 4, 间隔秒数)
+// rotationInitPattern matches init(sessionValue, og_pid, field3, field4, intervalSeconds) in the rotation page script.
 var rotationInitPattern = regexp.MustCompile(`init\('(-?\d+)',\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*\)`)
 
-// rotationPageHeaderOrder 是 Chrome 稳定版加载轮换页 iframe 的请求头顺序
+// rotationPageHeaderOrder is the header order used by Chrome stable to load the rotation page iframe.
 var rotationPageHeaderOrder = []string{
 	"sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-full-version", "sec-ch-ua-arch",
 	"sec-ch-ua-platform", "sec-ch-ua-platform-version", "sec-ch-ua-model", "sec-ch-ua-bitness",
@@ -44,7 +44,7 @@ var rotationPageHeaderOrder = []string{
 	"accept-encoding", "accept-language", "cookie", "priority",
 }
 
-// rotateHeaderOrder 是 Chrome 稳定版轮换页 RotateCookies 请求的请求头顺序
+// rotateHeaderOrder is the header order used by Chrome stable for RotateCookies requests from the rotation page.
 var rotateHeaderOrder = []string{
 	"content-length", "pragma", "cache-control", "sec-ch-ua-full-version-list", "sec-ch-ua-platform",
 	"sec-ch-ua", "sec-ch-ua-bitness", "sec-ch-ua-model", "sec-ch-ua-mobile", "sec-ch-ua-form-factors",
@@ -55,33 +55,33 @@ var rotateHeaderOrder = []string{
 	"accept-encoding", "accept-language", "cookie", "priority",
 }
 
-// listAccountsHeaderOrder 是 Chrome 稳定版浏览器进程 ListAccounts 请求的请求头顺序
+// listAccountsHeaderOrder is the header order used by Chrome stable for ListAccounts requests.
 var listAccountsHeaderOrder = []string{
 	"content-length", "origin", "content-type", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest",
 	"user-agent", "accept-encoding", "accept-language", "cookie", "priority",
 }
 
-// cookieRotation 是轮换页 init 给出的 RotateCookies 正文与当前轮换间隔
+// cookieRotation holds the RotateCookies request body and current rotation interval from rotation page init().
 type cookieRotation struct {
 	body     string
 	interval time.Duration
 }
 
-// CookieRotator 以官网轮换页的方式为一个账号轮换 Cookie，同一时间只由一个调用方使用
+// CookieRotator rotates cookies for an account using the Gemini Web rotation page; intended for single-caller use at a time.
 type CookieRotator struct {
 	client       *Client
 	rotation     *cookieRotation
 	nextRotateAt time.Time
-	// rotated 表示已轮换过，第一轮紧接启动或恢复时的初始化，会话有效时不重读账号状态
+	// rotated indicates at least one rotation has run; the first cycle immediately follows startup/recovery initialization, so account state is not reloaded if the session is valid.
 	rotated bool
 }
 
-// NewCookieRotator 创建账号的 Cookie 轮换器
+// NewCookieRotator creates a CookieRotator for an account.
 func NewCookieRotator(client *Client) *CookieRotator {
 	return &CookieRotator{client: client}
 }
 
-// Rotate 轮换 __Secure-1PSIDTS 并经 ListAccounts 确认会话有效，释放请求槽后重读账号状态，返回下次轮换前的等待时间；会话失效且账号带续签材料时在请求槽内续签并重读
+// Rotate rotates __Secure-1PSIDTS, verifies session validity via ListAccounts, reloads account state after releasing the request slot, and returns the wait duration until the next rotation; if the session expired and refresh materials exist, it refreshes and reloads within the request slot.
 func (r *CookieRotator) Rotate(ctx context.Context) (time.Duration, error) {
 	reload, wait, err := r.rotateSession(ctx)
 	if err == nil && reload {
@@ -90,7 +90,7 @@ func (r *CookieRotator) Rotate(ctx context.Context) (time.Duration, error) {
 	return wait, err
 }
 
-// rotateSession 在账号请求槽内按各自到期时间刷新设备绑定 Cookie 与轮换页 Cookie，会话失效时续签并重读，返回是否还需重读账号状态与下次等待时间
+// rotateSession refreshes device-bound and rotation-page cookies according to their respective expirations inside the account request slot, renewing and reloading if the session expired, and returns whether account state should be reloaded plus the next wait duration.
 func (r *CookieRotator) rotateSession(ctx context.Context) (bool, time.Duration, error) {
 	c := r.client
 	release, err := c.AcquireRequest(ctx)
@@ -140,7 +140,7 @@ func (r *CookieRotator) rotateSession(ctx context.Context) (bool, time.Duration,
 	return false, r.scheduleNext(time.Now(), boundWait), c.reload(ctx)
 }
 
-// scheduleNext 返回下次轮换前的等待时间：设备绑定 Cookie 先于轮换页间隔到期时记下轮换页的到期时间并返回绑定 Cookie 的等待时间
+// scheduleNext returns the wait duration before the next rotation; when the device-bound cookie expires before the rotation-page interval, it records the rotation-page due time and returns the bound-cookie wait.
 func (r *CookieRotator) scheduleNext(now time.Time, boundWait time.Duration) time.Duration {
 	interval := r.interval()
 	if boundWait > 0 && boundWait < interval {
@@ -151,7 +151,7 @@ func (r *CookieRotator) scheduleNext(now time.Time, boundWait time.Duration) tim
 	return interval
 }
 
-// reload 重读首页、模型目录、偏好与用量，让目录、偏好与上下文窗口跟上账号变化，失败时保留原有 bootstrap
+// reload refreshes the home page, model catalog, preferences, and usage so catalog, preferences, and context window track account changes, preserving the previous bootstrap on failure.
 func (c *Client) reload(ctx context.Context) error {
 	if err := c.init(ctx, false); err != nil {
 		return err
@@ -162,7 +162,7 @@ func (c *Client) reload(ctx context.Context) error {
 	return nil
 }
 
-// interval 返回当前轮换间隔，尚未取得轮换页参数时为默认间隔
+// interval returns the current rotation interval, or the default interval before rotation page parameters have been loaded.
 func (r *CookieRotator) interval() time.Duration {
 	if r.rotation == nil {
 		return defaultRotationInterval
@@ -170,7 +170,7 @@ func (r *CookieRotator) interval() time.Duration {
 	return r.rotation.interval
 }
 
-// rotate 在首次轮换或续签后先加载轮换页，再发送 RotateCookies 并按响应更新间隔
+// rotate loads the rotation page on the first rotation or after renewal, then sends RotateCookies and updates the interval from the response.
 func (r *CookieRotator) rotate(ctx context.Context) error {
 	c := r.client
 	if r.rotation == nil {
@@ -198,7 +198,7 @@ func (r *CookieRotator) rotate(ctx context.Context) error {
 	req.Header.Set("priority", "u=1, i")
 	req.Header[http.HeaderOrderKey] = rotateHeaderOrder
 	req.Header[http.PHeaderOrderKey] = pseudoHeaderOrder
-	body, err := c.doRotationRequest(req, "刷新登录 Cookie")
+	body, err := c.doRotationRequest(req, "refreshing sign-in cookies")
 	if err != nil {
 		return err
 	}
@@ -208,7 +208,7 @@ func (r *CookieRotator) rotate(ctx context.Context) error {
 	return nil
 }
 
-// loadRotationPage 以 iframe 导航加载轮换页，读取 init 参数
+// loadRotationPage loads the rotation page as an iframe navigation and parses init parameters.
 func (c *Client) loadRotationPage(ctx context.Context) (cookieRotation, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpointRotateCookiesPage, nil)
 	if err != nil {
@@ -225,13 +225,13 @@ func (c *Client) loadRotationPage(ctx context.Context) (cookieRotation, error) {
 	req.Header.Set("priority", "u=0, i")
 	req.Header[http.HeaderOrderKey] = rotationPageHeaderOrder
 	req.Header[http.PHeaderOrderKey] = pseudoHeaderOrder
-	body, err := c.doRotationRequest(req, "打开 Cookie 刷新页")
+	body, err := c.doRotationRequest(req, "opening cookie rotation page")
 	if err != nil {
 		return cookieRotation{}, err
 	}
 	match := rotationInitPattern.FindSubmatch(body)
 	if match == nil {
-		return cookieRotation{}, retryableProtocolError("Cookie 刷新页缺少初始化参数", nil)
+		return cookieRotation{}, retryableProtocolError("cookie rotation page is missing init parameters", nil)
 	}
 	fields := make([]any, 4)
 	fields[1] = string(match[1])
@@ -252,7 +252,7 @@ func (c *Client) loadRotationPage(ctx context.Context) (cookieRotation, error) {
 	return cookieRotation{body: string(encoded), interval: max(time.Duration(seconds)*time.Second, minRotationInterval)}, nil
 }
 
-// doRotationRequest 发送轮换或 ListAccounts 请求、吸收响应 Cookie，返回 HTTP 200 的正文
+// doRotationRequest sends a rotation or ListAccounts request, absorbs response cookies, and returns the HTTP 200 body.
 func (c *Client) doRotationRequest(req *http.Request, operation string) ([]byte, error) {
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -272,28 +272,28 @@ func (c *Client) doRotationRequest(req *http.Request, operation string) ([]byte,
 	return body, nil
 }
 
-// sendBound 以账号的客户端发出设备绑定会话刷新请求并写回响应 Cookie，返回状态码与响应头；重定向到人机验证页时返回 ErrCaptcha
+// sendBound sends a device-bound session refresh request using the account's client, persists response cookies, and returns status code and headers; returns ErrCaptcha on captcha redirect.
 func (c *Client) sendBound(req *http.Request) (int, http.Header, error) {
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return 0, nil, transportProtocolError("刷新设备绑定会话", err)
+		return 0, nil, transportProtocolError("refreshing device-bound session", err)
 	}
 	defer resp.Body.Close()
 	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
-		return 0, nil, transportProtocolError("刷新设备绑定会话", err)
+		return 0, nil, transportProtocolError("refreshing device-bound session", err)
 	}
 	if err := c.absorbResponseCookies(req.URL, resp); err != nil {
 		return resp.StatusCode, resp.Header, err
 	}
 	if resp.StatusCode >= http.StatusMultipleChoices && resp.StatusCode < http.StatusBadRequest {
-		if statusErr := responseStatusError(resp, "刷新设备绑定会话"); errors.Is(statusErr, ErrCaptcha) {
+		if statusErr := responseStatusError(resp, "refreshing device-bound session"); errors.Is(statusErr, ErrCaptcha) {
 			return resp.StatusCode, resp.Header, statusErr
 		}
 	}
 	return resp.StatusCode, resp.Header, nil
 }
 
-// listAccountsSignedIn 以 Chrome 浏览器进程的方式请求 ListAccounts，返回是否列出账号与 Cookie 中目标账号的会话是否有效
+// listAccountsSignedIn queries ListAccounts like Chrome to report whether accounts are listed and whether the target account's cookie session is valid.
 func (c *Client) listAccountsSignedIn(ctx context.Context) (bool, bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointListAccounts, strings.NewReader(" "))
 	if err != nil {
@@ -310,29 +310,29 @@ func (c *Client) listAccountsSignedIn(ctx context.Context) (bool, bool, error) {
 	req.Header.Set("priority", "u=4, i")
 	req.Header[http.HeaderOrderKey] = listAccountsHeaderOrder
 	req.Header[http.PHeaderOrderKey] = pseudoHeaderOrder
-	body, err := c.doRotationRequest(req, "读取 Cookie 中的账号列表")
+	body, err := c.doRotationRequest(req, "listing accounts from cookies")
 	if err != nil {
 		return false, false, err
 	}
 	return parseListAccounts(body, c.authUser)
 }
 
-// parseListAccounts 解析 b64bin 格式的 ListAccounts 响应，返回是否列出账号与第 index 个账号的会话是否有效：9 号字段为 1 且 14 号字段不为 1 时有效
+// parseListAccounts decodes the b64bin ListAccounts response and reports whether any account is listed and whether the index-th account session is valid (field 9 == 1 and field 14 != 1).
 func parseListAccounts(body []byte, index int) (bool, bool, error) {
 	data, err := base64.StdEncoding.DecodeString(string(bytes.TrimSpace(body)))
 	if err != nil {
-		return false, false, fmt.Errorf("解析 Cookie 中的账号列表: %w", err)
+		return false, false, fmt.Errorf("parse account list from cookies: %w", err)
 	}
 	var account []byte
 	for position := 0; len(data) > 0; {
 		number, kind, size := protowire.ConsumeTag(data)
 		if size < 0 {
-			return false, false, fmt.Errorf("解析 Cookie 中的账号列表: %w", protowire.ParseError(size))
+			return false, false, fmt.Errorf("parse account list from cookies: %w", protowire.ParseError(size))
 		}
 		data = data[size:]
 		size = protowire.ConsumeFieldValue(number, kind, data)
 		if size < 0 {
-			return false, false, fmt.Errorf("解析 Cookie 中的账号列表: %w", protowire.ParseError(size))
+			return false, false, fmt.Errorf("parse account list from cookies: %w", protowire.ParseError(size))
 		}
 		if number == 1 && kind == protowire.BytesType {
 			if position == index {
@@ -348,12 +348,12 @@ func parseListAccounts(body []byte, index int) (bool, bool, error) {
 	}
 	fields, err := protoFields(account)
 	if err != nil {
-		return false, false, fmt.Errorf("解析 Cookie 中的账号: %w", err)
+		return false, false, fmt.Errorf("parse account from cookies: %w", err)
 	}
 	return true, fields[9] == uint64(1) && fields[14] != uint64(1), nil
 }
 
-// protoFields 返回 protobuf 消息每个字段号的首个值，变长整数为 uint64，长度分隔字段为原始字节
+// protoFields returns the first value for each protobuf field number (uint64 for varints, raw bytes for length-delimited fields).
 func protoFields(data []byte) (map[protowire.Number]any, error) {
 	fields := map[protowire.Number]any{}
 	for len(data) > 0 {
@@ -379,7 +379,7 @@ func protoFields(data []byte) (map[protowire.Number]any, error) {
 	return fields, nil
 }
 
-// rotationInterval 读取 RotateCookies 响应中的 identity.hfcr 秒数
+// rotationInterval extracts the identity.hfcr seconds value from the RotateCookies response.
 func rotationInterval(body []byte) (time.Duration, bool) {
 	body = bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(body), []byte(")]}'")))
 	var entries [][]any

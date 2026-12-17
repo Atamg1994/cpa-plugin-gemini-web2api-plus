@@ -7,7 +7,7 @@ import (
 	http "github.com/bogdanfinn/fhttp"
 )
 
-// Cookie 表示可无损写回认证状态的 Cookie
+// Cookie represents an HTTP cookie whose authentication state can be persisted losslessly.
 type Cookie struct {
 	Name     string `json:"name"`
 	Value    string `json:"value"`
@@ -19,19 +19,19 @@ type Cookie struct {
 	SameSite string `json:"same_site"`
 }
 
-// AccountSource 表示账号固定身份和 Cookie 持久化入口
+// AccountSource holds an account's stable identity and cookie persistence hooks.
 type AccountSource struct {
 	ID       string
 	Cookies  []Cookie
 	Language string
-	// AuthUser 是目标账号在多账号 Cookie 中的序号，对应官网地址 /u/N，0 为默认账号
+	// AuthUser is the account index in multi-account cookies, matching the /u/N URL path (0 for the default account).
 	AuthUser int
-	// Chrome 是账号绑定的 Chrome 主版本，0 为版本池中最新的版本
+	// Chrome is the Chrome major version bound to the account (0 selects the latest version in the pool).
 	Chrome  int
 	Save    func([]Cookie) error
 	Refresh func(context.Context) ([]Cookie, error)
-	// RotateBound 在设备绑定 Cookie 将到期时刷新设备绑定会话并返回距下次刷新的等待时间，cookies 返回账号当前的 Cookie，send 以账号的客户端发出请求并写回响应 Cookie
+	// RotateBound refreshes the device-bound session when bound cookies are near expiration and returns the wait duration until the next refresh. cookies returns the account's current cookies, and send executes a request with the account's client and persists response cookies.
 	RotateBound func(ctx context.Context, cookies func() []Cookie, send func(*http.Request) (int, http.Header, error)) (time.Duration, error)
-	// Concurrency 是账号同时进行的上游请求数，零按 1 处理
+	// Concurrency is the maximum number of concurrent upstream requests for the account; 0 is treated as 1.
 	Concurrency int
 }

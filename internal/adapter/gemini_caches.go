@@ -16,10 +16,10 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// geminiCacheTTL 是未指定 ttl 与 expireTime 时显式缓存的存活时间，与 Gemini API 默认的 1 小时一致
+// geminiCacheTTL is the default explicit cache TTL when neither ttl nor expireTime is specified, matching the Gemini API default of 1 hour
 const geminiCacheTTL = time.Hour
 
-// geminiCache 是一个显式缓存：缓存的系统指令、内容与工具，以及资源元数据
+// geminiCache holds an explicit cache: cached system instruction, contents, tools, and resource metadata
 type geminiCache struct {
 	name        string
 	model       string
@@ -31,13 +31,13 @@ type geminiCache struct {
 	request     GeminiGenerateContentRequest
 }
 
-// geminiCaches 按资源名保存显式缓存，过期缓存在访问与创建缓存时删除
+// geminiCaches stores explicit caches by resource name; expired caches are evicted on access and creation
 var geminiCaches = struct {
 	sync.Mutex
 	items map[string]*geminiCache
 }{items: make(map[string]*geminiCache)}
 
-// geminiCacheRequest 是 cachedContents 创建与更新请求
+// geminiCacheRequest represents a cachedContents create or update request
 type geminiCacheRequest struct {
 	Model             string          `json:"model"`
 	DisplayName       string          `json:"displayName"`
@@ -49,7 +49,7 @@ type geminiCacheRequest struct {
 	ExpireTime        string          `json:"expireTime"`
 }
 
-// expiration 返回 expireTime 或 now 加 ttl，两者都未设置时 ok 为 false，同时设置时返回错误
+// expiration returns expireTime or now + ttl; ok is false when neither is set, and returns an error if both are set
 func (request geminiCacheRequest) expiration(now time.Time) (time.Time, bool, error) {
 	if request.ExpireTime != "" && request.TTL != "" {
 		return time.Time{}, false, fmt.Errorf("Invalid value at 'cached_content' (oneof), oneof field 'expiration' is already set. Cannot set both 'ttl' and 'expireTime'")
@@ -71,12 +71,12 @@ func (request geminiCacheRequest) expiration(now time.Time) (time.Time, bool, er
 	return time.Time{}, false, nil
 }
 
-// geminiCacheName 返回缓存资源名，接受 cachedContents/{id} 与 {id}
+// geminiCacheName normalizes a cache resource name, accepting cachedContents/{id} or {id}
 func geminiCacheName(value string) string {
 	return "cachedContents/" + strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(value), "/"), "cachedContents/")
 }
 
-// lookupGeminiCache 返回未过期缓存的副本，已过期的缓存同时删除
+// lookupGeminiCache returns a copy of an unexpired cache, deleting it if expired
 func lookupGeminiCache(name string) (*geminiCache, bool) {
 	geminiCaches.Lock()
 	defer geminiCaches.Unlock()
@@ -92,7 +92,7 @@ func lookupGeminiCache(name string) (*geminiCache, bool) {
 	return &snapshot, true
 }
 
-// geminiCacheObject 是 CachedContent 资源的元数据，字段按 proto 字段号排列
+// geminiCacheObject is the metadata of a CachedContent resource, with fields in proto field-number order
 type geminiCacheObject struct {
 	Name          string `json:"name"`
 	Model         string `json:"model"`
@@ -105,7 +105,7 @@ type geminiCacheObject struct {
 	} `json:"usageMetadata"`
 }
 
-// object 返回 CachedContent 资源的元数据
+// object returns the CachedContent resource metadata
 func (cache *geminiCache) object() geminiCacheObject {
 	object := geminiCacheObject{
 		Name: cache.name, Model: "models/" + cache.model, DisplayName: cache.displayName,
@@ -115,7 +115,7 @@ func (cache *geminiCache) object() geminiCacheObject {
 	return object
 }
 
-// applyGeminiCache 把请求引用的显式缓存的系统指令、内容与工具放在请求之前，请求未设置工具调用方式时沿用缓存的设置；缓存不存在或已过期时写出 404 并返回 false
+// applyGeminiCache prepends the referenced explicit cache's system instruction, contents, and tools to the request and inherits its toolConfig if unset; writes 404 and returns false if missing or expired
 func applyGeminiCache(c *gin.Context, name string, request *GeminiGenerateContentRequest) (*geminiCache, bool) {
 	if strings.TrimSpace(name) == "" {
 		return nil, true
@@ -144,7 +144,7 @@ func applyGeminiCache(c *gin.Context, name string, request *GeminiGenerateConten
 	return cache, true
 }
 
-// mergeGeminiTools 返回缓存的工具组接上请求的工具组，两者都为空时返回 nil
+// mergeGeminiTools returns cached tool groups followed by requested tool groups, or nil if both are empty
 func mergeGeminiTools(cached, requested json.RawMessage) json.RawMessage {
 	var groups, more []json.RawMessage
 	_ = json.Unmarshal(cached, &groups)
@@ -156,7 +156,7 @@ func mergeGeminiTools(cached, requested json.RawMessage) json.RawMessage {
 	return merged
 }
 
-// cacheUsage 把缓存的 token 数写入 usageMetadata 的 cachedContentTokenCount
+// cacheUsage writes cached token count into usageMetadata.cachedContentTokenCount
 func (cache *geminiCache) cacheUsage(usage gin.H) gin.H {
 	if cache != nil && usage != nil {
 		usage["cachedContentTokenCount"] = cache.tokens
@@ -164,7 +164,7 @@ func (cache *geminiCache) cacheUsage(usage gin.H) gin.H {
 	return usage
 }
 
-// GeminiCacheCreateHandler 保存缓存内容并以生成时的提示词编码统计缓存的 token 数
+// GeminiCacheCreateHandler stores cached content and counts its tokens using the generation prompt encoding
 func GeminiCacheCreateHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var request geminiCacheRequest
@@ -213,7 +213,7 @@ func GeminiCacheCreateHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	}
 }
 
-// GeminiCacheListHandler 按创建时间从新到旧分页列出未过期的缓存
+// GeminiCacheListHandler lists unexpired caches paginated from newest to oldest by creation time
 func GeminiCacheListHandler() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		size := 10
@@ -258,7 +258,7 @@ func GeminiCacheListHandler() gin.HandlerFunc {
 	}
 }
 
-// cmpCache 按创建时间从新到旧、同一时刻按名称排列缓存
+// cmpCache orders caches from newest to oldest creation time, breaking ties by name
 func cmpCache(a, b *geminiCache) int {
 	if order := b.created.Compare(a.created); order != 0 {
 		return order
@@ -266,7 +266,7 @@ func cmpCache(a, b *geminiCache) int {
 	return strings.Compare(a.name, b.name)
 }
 
-// GeminiCacheGetHandler 返回缓存资源的元数据
+// GeminiCacheGetHandler returns cached resource metadata
 func GeminiCacheGetHandler() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		cache, ok := lookupGeminiCache(c.Param("cache"))
@@ -278,7 +278,7 @@ func GeminiCacheGetHandler() gin.HandlerFunc {
 	}
 }
 
-// GeminiCacheUpdateHandler 按 updateMask 列出的字段更新缓存的过期时间与显示名称，没有 updateMask 时更新请求中出现的这些字段
+// GeminiCacheUpdateHandler updates cache expiration and displayName according to updateMask, or whichever of those fields appear in the request when updateMask is omitted
 func GeminiCacheUpdateHandler() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var request geminiCacheRequest
@@ -343,7 +343,7 @@ func GeminiCacheUpdateHandler() gin.HandlerFunc {
 	}
 }
 
-// GeminiCacheDeleteHandler 删除缓存
+// GeminiCacheDeleteHandler deletes a cache
 func GeminiCacheDeleteHandler() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		cache, ok := lookupGeminiCache(c.Param("cache"))
@@ -358,7 +358,7 @@ func GeminiCacheDeleteHandler() gin.HandlerFunc {
 	}
 }
 
-// writeGeminiCacheNotFound 写出缓存资源不存在或已过期时官方的 403
+// writeGeminiCacheNotFound writes the official 403 error when a cached resource is missing or expired
 func writeGeminiCacheNotFound(c *gin.Context) {
 	writeGeminiError(c, http.StatusForbidden, "PERMISSION_DENIED", "CachedContent not found (or permission denied)")
 }

@@ -6,25 +6,25 @@ import (
 	"math"
 )
 
-// histogramBase 是相邻分桶上界的比例，分位数的相对误差约为 0.5%
+// histogramBase is the ratio between adjacent bucket upper bounds, giving ~0.5% relative quantile error.
 const histogramBase = 1.01
 
-// histogramLimit 是分桶数，约 1 天以上的耗时计入最后一个分桶
+// histogramLimit is the number of buckets; durations over ~1 day land in the final bucket.
 const histogramLimit = 1840
 
-// histogramLogBase 是 histogramBase 的自然对数
+// histogramLogBase is the natural logarithm of histogramBase.
 var histogramLogBase = math.Log(histogramBase)
 
-// bucketCount 是一个分桶及其计数
+// bucketCount holds a single bucket index and its count.
 type bucketCount struct {
 	bucket int32
 	count  int64
 }
 
-// counts 是按分桶升序的稀疏耗时分布，0 号分桶保存不大于 0 的值
+// counts is a sparse latency distribution sorted ascending by bucket; bucket 0 holds values <= 0.
 type counts []bucketCount
 
-// histogramBucket 返回毫秒值所在的分桶
+// histogramBucket returns the bucket index for a millisecond duration.
 func histogramBucket(milliseconds int64) int32 {
 	if milliseconds <= 0 {
 		return 0
@@ -32,7 +32,7 @@ func histogramBucket(milliseconds int64) int32 {
 	return min(int32(math.Floor(math.Log(float64(milliseconds))/histogramLogBase))+1, histogramLimit-1)
 }
 
-// histogramValue 返回分桶的代表值，取分桶上下界的几何中点
+// histogramValue returns the representative value for a bucket as the geometric midpoint of its bounds.
 func histogramValue(bucket int32) float64 {
 	if bucket == 0 {
 		return 0
@@ -40,12 +40,12 @@ func histogramValue(bucket int32) float64 {
 	return math.Exp((float64(bucket) - 0.5) * histogramLogBase)
 }
 
-// single 返回只含一个毫秒值的分布
+// single returns a distribution containing a single millisecond sample.
 func single(milliseconds int64) counts {
 	return counts{{bucket: histogramBucket(milliseconds), count: 1}}
 }
 
-// mergeCounts 合并两个有序稀疏分布
+// mergeCounts merges two sorted sparse distributions.
 func mergeCounts(left, right counts) counts {
 	merged := make(counts, 0, len(left)+len(right))
 	for len(left) > 0 && len(right) > 0 {
@@ -62,7 +62,7 @@ func mergeCounts(left, right counts) counts {
 	return append(append(merged, left...), right...)
 }
 
-// encode 将分布编码为 (分桶增量, 数量) 变长整数序列
+// encode encodes the distribution as a varint sequence of (bucketDelta, count) pairs.
 func (values counts) encode() []byte {
 	data := make([]byte, 0, len(values)*4)
 	previous := int32(0)
@@ -74,19 +74,19 @@ func (values counts) encode() []byte {
 	return data
 }
 
-// decodeCounts 解析 encode 生成的分布
+// decodeCounts decodes a distribution produced by encode.
 func decodeCounts(data []byte) (counts, error) {
 	values := make(counts, 0, len(data)/2)
 	bucket := int32(0)
 	for len(data) > 0 {
 		delta, size := binary.Uvarint(data)
 		if size <= 0 {
-			return nil, errors.New("耗时分布编码无效")
+			return nil, errors.New("invalid latency histogram encoding")
 		}
 		data = data[size:]
 		count, size := binary.Uvarint(data)
 		if size <= 0 {
-			return nil, errors.New("耗时分布编码无效")
+			return nil, errors.New("invalid latency histogram encoding")
 		}
 		data = data[size:]
 		bucket += int32(delta)
@@ -95,13 +95,13 @@ func decodeCounts(data []byte) (counts, error) {
 	return values, nil
 }
 
-// dense 是查询汇总使用的稠密分布，覆盖从 low 起的连续分桶并按需扩展
+// dense is a dense distribution used for query aggregation, covering contiguous buckets from low and growing on demand.
 type dense struct {
 	low    int32
 	counts []int64
 }
 
-// add 累加一个稀疏分布
+// add accumulates a sparse distribution into the dense distribution.
 func (distribution *dense) add(values counts) {
 	if len(values) == 0 {
 		return
@@ -120,7 +120,7 @@ func (distribution *dense) add(values counts) {
 	}
 }
 
-// quantiles 按最近秩法返回各分位数的代表值，分布为空时返回 0
+// quantiles returns representative values at the given fractions using nearest-rank, or 0 if empty.
 func (distribution *dense) quantiles(fractions ...float64) []float64 {
 	result := make([]float64, len(fractions))
 	total := int64(0)

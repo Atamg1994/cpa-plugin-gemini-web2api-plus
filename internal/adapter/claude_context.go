@@ -15,13 +15,13 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// claudeClearedToolResult 是清理后的工具结果占位文本
+// claudeClearedToolResult is the placeholder text for cleared tool results
 const claudeClearedToolResult = "[cleared]"
 
-// claudeCompactionPrompt 是 compact_20260112 没有 instructions 时追加在历史末尾的摘要提示词
+// claudeCompactionPrompt is the summary prompt appended at the end of history when compact_20260112 has no instructions
 const claudeCompactionPrompt = "You have written a partial transcript for the initial task above. Please write a summary of the transcript. The purpose of this summary is to provide continuity so you can continue to make progress towards solving the task in a future context, where the raw history above may not be accessible and will be replaced with this summary. Write down anything that would be helpful, including the state, next steps, learnings etc. You must wrap your summary in a <summary></summary> block."
 
-// claudeContextResult 是上下文管理写入响应的内容：生效的编辑与本次压缩
+// claudeContextResult holds context management details written to the response: applied edits and current compaction
 type claudeContextResult struct {
 	requested  bool
 	compacting bool
@@ -29,14 +29,14 @@ type claudeContextResult struct {
 	compaction *claudeCompaction
 }
 
-// claudeCompaction 是本次请求生成的压缩摘要与其用量
+// claudeCompaction holds the compaction summary generated for this request and its token usage
 type claudeCompaction struct {
 	summary string
 	usage   *gemini.Usage
 	pause   bool
 }
 
-// claudeBlockHead 是定位思考块、工具调用与工具结果所需的块字段
+// claudeBlockHead contains block fields needed to locate thinking, tool-use, and tool-result blocks
 type claudeBlockHead struct {
 	Type      string `json:"type"`
 	ID        string `json:"id"`
@@ -44,7 +44,7 @@ type claudeBlockHead struct {
 	ToolUseID string `json:"tool_use_id"`
 }
 
-// compactedClaudeMessages 丢弃最后一个 compaction 块之前的全部内容，摘要成为首个 user 消息
+// compactedClaudeMessages drops everything before the last compaction block, making its summary the first user message
 func compactedClaudeMessages(messages []claude.Message) []claude.Message {
 	for index := len(messages) - 1; index >= 0; index-- {
 		var blocks []json.RawMessage
@@ -74,7 +74,7 @@ func compactedClaudeMessages(messages []claude.Message) []claude.Message {
 	return messages
 }
 
-// claudeHistoryBlocks 把各消息的块数组拆为块，字符串内容为 nil
+// claudeHistoryBlocks unpacks each message's block array into raw blocks, leaving string-content messages as nil
 func claudeHistoryBlocks(messages []claude.Message) [][]json.RawMessage {
 	history := make([][]json.RawMessage, len(messages))
 	for index, message := range messages {
@@ -83,7 +83,7 @@ func claudeHistoryBlocks(messages []claude.Message) [][]json.RawMessage {
 	return history
 }
 
-// withClaudeBlocks 返回把改写后的块写回后的消息副本
+// withClaudeBlocks returns a copy of messages with rewritten block arrays serialized back
 func withClaudeBlocks(messages []claude.Message, history [][]json.RawMessage) []claude.Message {
 	edited := slices.Clone(messages)
 	for index, blocks := range history {
@@ -94,7 +94,7 @@ func withClaudeBlocks(messages []claude.Message, history [][]json.RawMessage) []
 	return edited
 }
 
-// claudeInputTokens 以生成时的提示词编码返回请求的输入 token 数，不读取网页
+// claudeInputTokens returns the request's input token count using the generation prompt encoding, without fetching web pages
 func claudeInputTokens(c *gin.Context, pool *balancer.AccountPool, request claude.ClaudeRequest) (int, error) {
 	bridge, err := claudeToolBridge(request)
 	if err != nil {
@@ -108,7 +108,7 @@ func claudeInputTokens(c *gin.Context, pool *balancer.AccountPool, request claud
 	return tokencount.Content(prompt) + mediaTokens(files), nil
 }
 
-// applyClaudeContextEdits 按顺序执行思考与工具结果清理并改写 request.Messages，返回请求的上下文管理结果
+// applyClaudeContextEdits applies thinking and tool-result clearing edits in order, rewrites request.Messages, and returns the context management result
 func applyClaudeContextEdits(c *gin.Context, pool *balancer.AccountPool, request *claude.ClaudeRequest) (claudeContextResult, error) {
 	result := claudeContextResult{requested: request.ContextManagement != nil, applied: []gin.H{}}
 	if request.ContextManagement == nil {
@@ -140,7 +140,7 @@ func applyClaudeContextEdits(c *gin.Context, pool *balancer.AccountPool, request
 	return result, nil
 }
 
-// clearClaudeThinking 去掉保留轮数之前的 assistant 轮中的 thinking 与 redacted_thinking 块，keep 省略或为 all 时保留全部
+// clearClaudeThinking removes thinking and redacted_thinking blocks from assistant turns older than the retained turn count; keeps all when keep is omitted or "all"
 func clearClaudeThinking(c *gin.Context, pool *balancer.AccountPool, request *claude.ClaudeRequest, edit claude.ContextEdit) (gin.H, error) {
 	if len(edit.Keep) == 0 || string(edit.Keep) == `"all"` {
 		return nil, nil
@@ -169,14 +169,14 @@ func clearClaudeThinking(c *gin.Context, pool *balancer.AccountPool, request *cl
 	return commitClaudeEdit(c, pool, request, history, edit, gin.H{"type": edit.Type, "cleared_thinking_turns": len(cleared)})
 }
 
-// claudeThinkingBlock 判断块是否为 thinking 或 redacted_thinking
+// claudeThinkingBlock reports whether a block is thinking or redacted_thinking
 func claudeThinkingBlock(raw json.RawMessage) bool {
 	var head claudeBlockHead
 	_ = json.Unmarshal(raw, &head)
 	return head.Type == "thinking" || head.Type == "redacted_thinking"
 }
 
-// clearClaudeToolUses 在触发条件满足时把保留数量之前的工具结果替换为占位文本，按 clear_tool_inputs 清空调用参数
+// clearClaudeToolUses replaces tool results older than the retained count with a placeholder when triggered, and clears tool call inputs if clear_tool_inputs matches
 func clearClaudeToolUses(c *gin.Context, pool *balancer.AccountPool, request *claude.ClaudeRequest, edit claude.ContextEdit) (gin.H, error) {
 	trigger := claude.EditAmount{Type: "input_tokens", Value: 100000}
 	if edit.Trigger != nil {
@@ -269,7 +269,7 @@ func clearClaudeToolUses(c *gin.Context, pool *balancer.AccountPool, request *cl
 	return commitClaudeEdit(c, pool, request, history, edit, gin.H{"type": edit.Type, "cleared_tool_uses": cleared})
 }
 
-// commitClaudeEdit 计算编辑清理的输入 token，未达到 clear_at_least 时不改写请求
+// commitClaudeEdit computes cleared input tokens for an edit and skips rewriting the request if clear_at_least is not met
 func commitClaudeEdit(c *gin.Context, pool *balancer.AccountPool, request *claude.ClaudeRequest, history [][]json.RawMessage, edit claude.ContextEdit, applied gin.H) (gin.H, error) {
 	edited := *request
 	edited.Messages = withClaudeBlocks(request.Messages, history)
@@ -290,7 +290,7 @@ func commitClaudeEdit(c *gin.Context, pool *balancer.AccountPool, request *claud
 	return applied, nil
 }
 
-// compactClaude 在输入超过 compact_20260112 的触发值时生成摘要，摘要替换请求的全部历史，摘要的用量计入本次请求
+// compactClaude generates a summary when input tokens exceed the compact_20260112 trigger, replaces the entire history with the summary, and records compaction usage on the request
 func compactClaude(c *gin.Context, pool *balancer.AccountPool, request *claude.ClaudeRequest, responseID string, thinkingLevel gemini.ThinkingLevel) (*claudeCompaction, error) {
 	index := slices.IndexFunc(request.ContextManagement.Edits, func(edit claude.ContextEdit) bool { return edit.Type == "compact_20260112" })
 	edit := request.ContextManagement.Edits[index]
@@ -332,7 +332,7 @@ func compactClaude(c *gin.Context, pool *balancer.AccountPool, request *claude.C
 	return &claudeCompaction{summary: summary, usage: usage, pause: edit.PauseAfterCompaction}, nil
 }
 
-// iterations 在请求带 compact_20260112 时返回各次采样的用量：压缩一次、回答一次，暂停时只有压缩
+// iterations returns per-sampling usage when compact_20260112 is present: one for compaction and one for the message, or only compaction when paused
 func (result claudeContextResult) iterations(message *gemini.Usage) []map[string]any {
 	if !result.compacting {
 		return nil
@@ -354,7 +354,7 @@ func (result claudeContextResult) iterations(message *gemini.Usage) []map[string
 	return iterations
 }
 
-// management 返回响应的 context_management 字段，请求没有 context_management 时为 nil
+// management returns the context_management field for the response, or nil if the request had no context_management
 func (result claudeContextResult) management() gin.H {
 	if !result.requested {
 		return nil
@@ -362,13 +362,13 @@ func (result claudeContextResult) management() gin.H {
 	return gin.H{"applied_edits": result.applied}
 }
 
-// contentBlock 返回非流式 Message 中的 compaction 块
+// contentBlock returns the compaction block for a non-streaming Message response
 func (compaction claudeCompaction) contentBlock() claude.ContentBlock {
 	content, _ := json.Marshal(compaction.summary)
 	return claude.ContentBlock{Type: "compaction", Content: content, EncryptedContent: json.RawMessage("null")}
 }
 
-// writeClaudeCompactionPause 在 pause_after_compaction 时只返回 compaction 块，stop_reason 为 compaction
+// writeClaudeCompactionPause returns only the compaction block with stop_reason="compaction" when pause_after_compaction is enabled
 func writeClaudeCompactionPause(c *gin.Context, pool *balancer.AccountPool, request claude.ClaudeRequest, responseID string, contextResult claudeContextResult) {
 	model := publicModelID(pool, request.Model)
 	if !request.Stream {

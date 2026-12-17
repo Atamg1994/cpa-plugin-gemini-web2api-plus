@@ -20,10 +20,10 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// speechChunkBytes 是 stream_format=sse 时每个 speech.audio.delta 携带的音频字节数
+// speechChunkBytes is the number of audio bytes carried in each speech.audio.delta when stream_format=sse
 const speechChunkBytes = 32 << 10
 
-// speechRequest 是 OpenAI /v1/audio/speech 请求
+// speechRequest represents an OpenAI /v1/audio/speech request
 type speechRequest struct {
 	Model          string          `json:"model"`
 	Input          string          `json:"input"`
@@ -34,7 +34,7 @@ type speechRequest struct {
 	StreamFormat   string          `json:"stream_format"`
 }
 
-// SpeechHandler 处理 OpenAI /v1/audio/speech：以官网回答菜单的 Listen 朗读合成音频，model 选择执行朗读的账号
+// SpeechHandler handles OpenAI /v1/audio/speech: synthesizes audio via Gemini Web's Listen read-aloud menu, using model to select the account
 func SpeechHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var request speechRequest
@@ -84,7 +84,7 @@ func SpeechHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 		setUnsupportedParameters(c, unsupported)
 
 		modelID := config.MapModel(request.Model)
-		trace.SetStage("等待账号")
+		trace.SetStage("Waiting for account")
 		client, accountID, release, err := pool.AcquireForModel(c.Request.Context(), "", modelID, nil)
 		if err != nil {
 			err = cancelledError(c.Request.Context(), err)
@@ -141,7 +141,7 @@ func SpeechHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	}
 }
 
-// transcriptionTask 区分转写与翻译
+// transcriptionTask distinguishes transcription from translation
 type transcriptionTask string
 
 const (
@@ -149,7 +149,7 @@ const (
 	taskTranslate  transcriptionTask = "translate"
 )
 
-// transcriptionRequest 是 OpenAI 转写与翻译的表单字段
+// transcriptionRequest holds form fields for OpenAI transcription and translation
 type transcriptionRequest struct {
 	model         string
 	language      string
@@ -163,21 +163,21 @@ type transcriptionRequest struct {
 	speakers      []knownSpeaker
 }
 
-// transcriptSegment 是带时间戳的一段转写
+// transcriptSegment is a timestamped transcription segment
 type transcriptSegment struct {
 	Start float64 `json:"start"`
 	End   float64 `json:"end"`
 	Text  string  `json:"text"`
 }
 
-// transcriptWord 是带时间戳的一个词
+// transcriptWord is a timestamped word
 type transcriptWord struct {
 	Word  string  `json:"word"`
 	Start float64 `json:"start"`
 	End   float64 `json:"end"`
 }
 
-// timedTranscript 是带时间戳格式要求模型返回的 JSON
+// timedTranscript is the JSON structure requested from the model for timestamped formats
 type timedTranscript struct {
 	Language string              `json:"language"`
 	Text     string              `json:"text"`
@@ -185,7 +185,7 @@ type timedTranscript struct {
 	Words    []transcriptWord    `json:"words"`
 }
 
-// timedTranscriptSchema 返回带时间戳转写的 JSON Schema
+// timedTranscriptSchema returns the JSON Schema for timestamped transcription
 func timedTranscriptSchema(words bool) json.RawMessage {
 	timed := func(field string) gin.H {
 		return gin.H{"type": "object", "required": []string{field, "start", "end"}, "properties": gin.H{
@@ -205,12 +205,12 @@ func timedTranscriptSchema(words bool) json.RawMessage {
 	return schema
 }
 
-// timedFormat 判断输出格式是否需要时间戳
+// timedFormat reports whether the output format requires timestamps
 func timedFormat(format string) bool {
 	return format == "verbose_json" || format == "srt" || format == "vtt"
 }
 
-// transcriptionPrompt 返回让模型转写或翻译音频的提示词
+// transcriptionPrompt returns the prompt instructing the model to transcribe or translate audio
 func transcriptionPrompt(task transcriptionTask, request transcriptionRequest) string {
 	var builder strings.Builder
 	if task == taskTranslate {
@@ -249,7 +249,7 @@ func transcriptionPrompt(task transcriptionTask, request transcriptionRequest) s
 	return builder.String()
 }
 
-// parseTranscriptionRequest 读取转写与翻译的 multipart 表单，srt、vtt 与 verbose_json 与官方 whisper-1 一样忽略 stream
+// parseTranscriptionRequest reads the multipart form for transcription and translation; srt, vtt, and verbose_json ignore stream just like official whisper-1
 func parseTranscriptionRequest(c *gin.Context, task transcriptionTask) (transcriptionRequest, error) {
 	if err := c.Request.ParseMultipartForm(32 << 20); err != nil {
 		return transcriptionRequest{}, err
@@ -311,17 +311,17 @@ func parseTranscriptionRequest(c *gin.Context, task transcriptionTask) (transcri
 	return request, err
 }
 
-// TranscriptionHandler 处理 OpenAI /v1/audio/transcriptions
+// TranscriptionHandler handles OpenAI /v1/audio/transcriptions
 func TranscriptionHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	return transcriptionHandler(pool, taskTranscribe)
 }
 
-// TranslationHandler 处理 OpenAI /v1/audio/translations：把音频中的语音翻译为英文
+// TranslationHandler handles OpenAI /v1/audio/translations: translates speech in audio into English
 func TranslationHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	return transcriptionHandler(pool, taskTranslate)
 }
 
-// transcriptionHandler 把上传的音频交给对话模型转写或翻译，并按 response_format 输出
+// transcriptionHandler sends uploaded audio to a chat model for transcription or translation and formats the response according to response_format
 func transcriptionHandler(pool *balancer.AccountPool, task transcriptionTask) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		request, err := parseTranscriptionRequest(c, task)
@@ -428,7 +428,7 @@ func transcriptionHandler(pool *balancer.AccountPool, task transcriptionTask) gi
 	}
 }
 
-// streamTranscription 以 transcript.text.delta 与 transcript.text.done 事件流式输出转写
+// streamTranscription streams transcription output using transcript.text.delta and transcript.text.done events
 func streamTranscription(c *gin.Context, pool *balancer.AccountPool, request transcriptionRequest, id string, bridge ToolBridge, prepare func(*gemini.Client, bool) (string, []gemini.FileData, error)) {
 	setSSEHeaders(c)
 	defer startKeepalive(c, openAIKeepalive)()
@@ -457,7 +457,7 @@ func streamTranscription(c *gin.Context, pool *balancer.AccountPool, request tra
 	})
 }
 
-// transcriptionUsage 返回 gpt-4o-transcribe 形状的 tokens 用量，音频 token 按 Gemini 每秒 32 计
+// transcriptionUsage returns token usage in the gpt-4o-transcribe shape, counting audio tokens at Gemini's 32 tokens/sec rate
 func transcriptionUsage(usage *gemini.Usage, file gemini.FileData) gin.H {
 	audioTokens := mediaTokens([]gemini.FileData{file})
 	input, output := audioTokens, 0
@@ -470,7 +470,7 @@ func transcriptionUsage(usage *gemini.Usage, file gemini.FileData) gin.H {
 	}
 }
 
-// verboseTranscription 返回 whisper verbose_json 形状的转写结果
+// verboseTranscription returns the transcription result in Whisper verbose_json format
 func verboseTranscription(task transcriptionTask, request transcriptionRequest, transcript timedTranscript) gin.H {
 	duration := request.audioDuration
 	if count := len(transcript.Segments); count > 0 && transcript.Segments[count-1].End > duration {
@@ -496,7 +496,7 @@ func verboseTranscription(task transcriptionTask, request transcriptionRequest, 
 	return body
 }
 
-// subtitles 把转写分段写成 SRT 或 WebVTT 字幕
+// subtitles formats transcription segments as SRT or WebVTT subtitles
 func subtitles(segments []transcriptSegment, vtt bool) string {
 	var builder strings.Builder
 	if vtt {
@@ -511,7 +511,7 @@ func subtitles(segments []transcriptSegment, vtt bool) string {
 	return builder.String()
 }
 
-// subtitleTime 把秒数写成字幕时间戳，SRT 毫秒分隔符为逗号，WebVTT 为句点
+// subtitleTime formats seconds as a subtitle timestamp; SRT uses a comma as the millisecond separator and WebVTT uses a period
 func subtitleTime(seconds float64, vtt bool) string {
 	total := time.Duration(math.Round(max(seconds, 0)*1000)) * time.Millisecond
 	separator := ","

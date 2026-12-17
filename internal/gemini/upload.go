@@ -19,7 +19,7 @@ const (
 	uploadTenantID  = "bard-storage"
 )
 
-// uploadStartHeaderOrder 是 Chrome 稳定版发起断点续传上传的请求头顺序
+// uploadStartHeaderOrder is the header order used by Chrome stable when starting a resumable upload.
 var uploadStartHeaderOrder = []string{
 	"content-length", "sec-ch-ua-full-version-list", "sec-ch-ua-platform", "sec-ch-ua",
 	"sec-ch-ua-bitness", "sec-ch-ua-model", "sec-ch-ua-mobile", "sec-ch-ua-form-factors",
@@ -31,7 +31,7 @@ var uploadStartHeaderOrder = []string{
 	"accept-encoding", "accept-language", "cookie", "priority",
 }
 
-// uploadFinalizeHeaderOrder 是 Chrome 稳定版写入文件内容并完成上传的请求头顺序
+// uploadFinalizeHeaderOrder is the header order used by Chrome stable when writing file data and finalizing an upload.
 var uploadFinalizeHeaderOrder = []string{
 	"content-length", "sec-ch-ua-full-version-list", "sec-ch-ua-platform", "sec-ch-ua",
 	"sec-ch-ua-bitness", "sec-ch-ua-model", "sec-ch-ua-mobile", "sec-ch-ua-form-factors",
@@ -43,7 +43,7 @@ var uploadFinalizeHeaderOrder = []string{
 	"accept-encoding", "accept-language", "cookie", "priority",
 }
 
-// processFileHeaderOrder 是 Chrome 稳定版页面 ProcessFile XHR 的请求头顺序
+// processFileHeaderOrder is the header order used by Chrome stable for ProcessFile XHR requests.
 var processFileHeaderOrder = []string{
 	"content-length", "sec-ch-ua-full-version-list", "sec-ch-ua-platform", "x-goog-ext-525001261-jspb",
 	"sec-ch-ua", "sec-ch-ua-bitness", "sec-ch-ua-model", "sec-ch-ua-mobile", "x-same-domain",
@@ -54,7 +54,7 @@ var processFileHeaderOrder = []string{
 	"accept-encoding", "accept-language", "cookie", "priority",
 }
 
-// acceptUploadTerms 在账号的上传条款确认超过官网有效期时，按官网同意按钮把确认时间写入账号偏好
+// acceptUploadTerms records the upload terms acceptance timestamp in account preferences when the previous acceptance has exceeded the validity window.
 func (c *Client) acceptUploadTerms(ctx context.Context, bootstrap *Bootstrap, model Model, level ThinkingLevel) error {
 	acceptedAt, _ := bootstrap.Preferences.Field(preferenceUploadTerms).(float64)
 	now := time.Now()
@@ -82,10 +82,10 @@ func (c *Client) acceptUploadTerms(ctx context.Context, bootstrap *Bootstrap, mo
 	return nil
 }
 
-// uploadLimit 是同一请求同时上传的附件数，与官网的附件数量上限相同
+// uploadLimit is the maximum number of attachments uploaded per request, matching the Gemini Web limit.
 const uploadLimit = 10
 
-// uploadFile 按官网断点续传协议上传附件内容，返回带上传路径与 MIME 类型的附件
+// uploadFile uploads attachment content via the web resumable upload protocol and returns FileData with upload path and MIME type.
 func (c *Client) uploadFile(ctx context.Context, bootstrap Bootstrap, file FileData) (FileData, error) {
 	data, filename := file.Data, file.FileName
 	mimeType := uploadMIME(file.MimeType, data)
@@ -110,7 +110,7 @@ func (c *Client) uploadFile(ctx context.Context, bootstrap Bootstrap, file FileD
 	resp.Body.Close()
 	uploadURL := resp.Header.Get("x-goog-upload-url")
 	if uploadURL == "" {
-		return FileData{}, retryableProtocolError("上传附件时官网没有返回上传地址", nil)
+		return FileData{}, retryableProtocolError("Gemini Web did not return an upload URL", nil)
 	}
 
 	finalize, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, bytes.NewReader(data))
@@ -128,15 +128,15 @@ func (c *Client) uploadFile(ctx context.Context, bootstrap Bootstrap, file FileD
 	defer resp.Body.Close()
 	path, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return FileData{}, retryableProtocolError("上传附件时读取结果失败", err)
+		return FileData{}, retryableProtocolError("failed to read attachment upload response", err)
 	}
 	return FileData{URL: strings.TrimSpace(string(path)), FileName: filename, MimeType: mimeType}, nil
 }
 
-// audioMIMEAliases 把旧式与嗅探得到的音频 MIME 换成 Chrome 选择文件时给出的标准写法
+// audioMIMEAliases maps legacy and sniffed audio MIME types to the standard values Chrome reports when selecting files.
 var audioMIMEAliases = map[string]string{"audio/wave": "audio/wav", "audio/x-wav": "audio/wav", "audio/x-flac": "audio/flac", "audio/x-aac": "audio/aac", "audio/mp3": "audio/mpeg"}
 
-// uploadMIME 返回登记附件用的 MIME：未声明时按内容嗅探，旧式音频 MIME 换成标准写法，内容为文本而类型不是 text/* 与 application/json 时为 text/plain
+// uploadMIME returns the MIME type for registering an attachment: sniffs content if undeclared, normalizes legacy audio MIME types, and falls back to text/plain for text content whose type is neither text/* nor application/json.
 func uploadMIME(declared string, data []byte) string {
 	mimeType, _, _ := strings.Cut(cmp.Or(declared, http.DetectContentType(data)), ";")
 	mimeType = cmp.Or(audioMIMEAliases[mimeType], mimeType)
@@ -146,7 +146,7 @@ func uploadMIME(declared string, data []byte) string {
 	return "text/plain"
 }
 
-// textContent 报告内容开头 512 字节是否为不含二进制控制字符的 UTF-8 文本，截断处不完整的字符不计
+// textContent reports whether the first 512 bytes are valid UTF-8 text without binary control bytes, ignoring an incomplete trailing rune at the 512-byte boundary.
 func textContent(data []byte) bool {
 	head := data[:min(len(data), 512)]
 	valid := utf8.Valid(head)
@@ -156,7 +156,7 @@ func textContent(data []byte) bool {
 	return valid && strings.HasPrefix(http.DetectContentType(head), "text/")
 }
 
-// applyUploadHeaders 写入页面向上传服务发起跨站 XHR 的请求头与上传租户标识
+// applyUploadHeaders sets cross-site XHR headers and upload tenant identifier for requests to the upload service.
 func (c *Client) applyUploadHeaders(req *http.Request, bootstrap Bootstrap, order []string) {
 	c.applyChromeHeaders(req, true)
 	req.Header.Set("accept", "*/*")
@@ -174,11 +174,11 @@ func (c *Client) applyUploadHeaders(req *http.Request, bootstrap Bootstrap, orde
 	req.Header[http.PHeaderOrderKey] = pseudoHeaderOrder
 }
 
-// doUpload 发送一步上传请求并吸收 Cookie，非 200 状态返回协议错误
+// doUpload sends a single upload step request and absorbs cookies, returning a protocol error on non-200 status.
 func (c *Client) doUpload(req *http.Request) (*http.Response, error) {
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, transportProtocolError("上传附件", err)
+		return nil, transportProtocolError("uploading attachment", err)
 	}
 	if err := c.absorbResponseCookies(req.URL, resp); err != nil {
 		resp.Body.Close()
@@ -186,12 +186,12 @@ func (c *Client) doUpload(req *http.Request) (*http.Response, error) {
 	}
 	if resp.StatusCode != http.StatusOK {
 		resp.Body.Close()
-		return nil, responseStatusError(resp, "上传附件")
+		return nil, responseStatusError(resp, "uploading attachment")
 	}
 	return resp, nil
 }
 
-// processFile 按官网 ProcessFile 登记已上传的附件，返回生成请求引用的文件 ID
+// processFile registers an uploaded attachment via ProcessFile and returns the file ID referenced by generate requests.
 func (c *Client) processFile(ctx context.Context, bootstrap Bootstrap, model Model, level ThinkingLevel, file FileData) (string, error) {
 	inner, err := pageJSON([]any{
 		[]any{[]any{file.URL, nil, 1, file.MimeType}, file.FileName, nil, nil, nil, nil, nil, nil, []any{0}},
@@ -222,7 +222,7 @@ func (c *Client) processFile(ctx context.Context, bootstrap Bootstrap, model Mod
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return "", transportProtocolError("处理附件", err)
+		return "", transportProtocolError("processing attachment", err)
 	}
 	if err := c.absorbResponseCookies(req.URL, resp); err != nil {
 		resp.Body.Close()
@@ -230,14 +230,14 @@ func (c *Client) processFile(ctx context.Context, bootstrap Bootstrap, model Mod
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", responseStatusError(resp, "处理附件")
+		return "", responseStatusError(resp, "processing attachment")
 	}
-	missing := retryableProtocolError("处理附件时官网没有返回附件 ID", nil)
+	missing := retryableProtocolError("Gemini Web did not return an attachment ID from ProcessFile", nil)
 	payload, err := rpcPayload(resp.Body, "", func(record []any) error {
 		if record == nil {
 			return missing
 		}
-		return rpcStatusError("处理附件", record)
+		return rpcStatusError("processing attachment", record)
 	})
 	if err != nil {
 		return "", err

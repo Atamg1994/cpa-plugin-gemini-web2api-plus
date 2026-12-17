@@ -16,7 +16,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-// DecompressMiddleware 按 Content-Encoding 解压 gzip 与 zstd 请求体，解压在处理函数读取请求体时同步进行，请求体上限作用于解压后的字节，请求结束时关闭解压器
+// DecompressMiddleware decompresses gzip and zstd request bodies per Content-Encoding on read, enforces the body size limit on decompressed bytes, and closes the decompressor on request completion
 func DecompressMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		encoding := strings.ToLower(strings.TrimSpace(c.GetHeader("Content-Encoding")))
@@ -29,7 +29,7 @@ func DecompressMiddleware() gin.HandlerFunc {
 		case "gzip", "x-gzip":
 			reader, err := gzip.NewReader(c.Request.Body)
 			if err != nil {
-				writeProtocolError(c, http.StatusBadRequest, fmt.Sprintf("请求体不是有效的 %s 数据：%v", encoding, err))
+				writeProtocolError(c, http.StatusBadRequest, fmt.Sprintf("request body is not valid %s data: %v", encoding, err))
 				c.Abort()
 				return
 			}
@@ -37,13 +37,13 @@ func DecompressMiddleware() gin.HandlerFunc {
 		case "zstd":
 			decoder, err := zstd.NewReader(c.Request.Body, zstd.WithDecoderConcurrency(1))
 			if err != nil {
-				writeProtocolError(c, http.StatusBadRequest, fmt.Sprintf("请求体不是有效的 %s 数据：%v", encoding, err))
+				writeProtocolError(c, http.StatusBadRequest, fmt.Sprintf("request body is not valid %s data: %v", encoding, err))
 				c.Abort()
 				return
 			}
 			body = decoder.IOReadCloser()
 		default:
-			writeProtocolError(c, http.StatusUnsupportedMediaType, fmt.Sprintf("不支持请求体压缩格式 %q，可用 gzip 或 zstd", encoding))
+			writeProtocolError(c, http.StatusUnsupportedMediaType, fmt.Sprintf("unsupported Content-Encoding %q; supported encodings are gzip and zstd", encoding))
 			c.Abort()
 			return
 		}
@@ -55,7 +55,7 @@ func DecompressMiddleware() gin.HandlerFunc {
 	}
 }
 
-// writeProtocolError 按请求所属协议写出错误
+// writeProtocolError writes an error formatted for the request's protocol
 func writeProtocolError(c *gin.Context, status int, message string) {
 	switch {
 	case IsGeminiRequest(c):
@@ -67,7 +67,7 @@ func writeProtocolError(c *gin.Context, status int, message string) {
 	}
 }
 
-// RequestMiddleware 为公开 API 请求分配 ID、跟踪生成请求的阶段，结束时输出结果并把生成请求写入账本
+// RequestMiddleware assigns IDs to public API requests, tracks generation stages, and logs/records completed generation requests to the ledger
 func RequestMiddleware(store *requestdb.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		started := time.Now()
@@ -88,23 +88,23 @@ func RequestMiddleware(store *requestdb.Store) gin.HandlerFunc {
 		target := c.Request.Method + " " + c.Request.URL.Path
 		switch {
 		case status == http.StatusNotFound && c.FullPath() == "":
-			logging.Warn(logging.SourceRequest, "未知路由", "", target, "IP", c.ClientIP())
+			logging.Warn(logging.SourceRequest, "Unknown route", "", target, "IP", c.ClientIP())
 		case status >= 400:
-			logging.Warn(logging.SourceRequest, "请求被拒绝", "", target, "", status, "", info.Error)
+			logging.Warn(logging.SourceRequest, "Request rejected", "", target, "", status, "", info.Error)
 		default:
-			logging.Debug(logging.SourceRequest, "访问", "", target, "", status, "", time.Since(started))
+			logging.Debug(logging.SourceRequest, "Request", "", target, "", status, "", time.Since(started))
 		}
 	}
 }
 
-// bodyCapture 保存请求与响应正文的前 requestdb.BodyLimit 字节与原始字节数
+// bodyCapture captures the first requestdb.BodyLimit bytes and total byte counts of request and response bodies
 type bodyCapture struct {
 	gin.ResponseWriter
 	request  limitedBuffer
 	response limitedBuffer
 }
 
-// limitedBuffer 只保留前 requestdb.BodyLimit 字节并统计总字节数
+// limitedBuffer retains only the first requestdb.BodyLimit bytes while counting total bytes written
 type limitedBuffer struct {
 	data  bytes.Buffer
 	total int64
@@ -118,7 +118,7 @@ func (buffer *limitedBuffer) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
-// captureBodies 在请求体被读取与响应写出时同步记录正文
+// captureBodies tees request body reads and response body writes to capture bodies synchronously
 func captureBodies(c *gin.Context) *bodyCapture {
 	capture := &bodyCapture{ResponseWriter: c.Writer}
 	if c.Request.Body != nil {
@@ -141,7 +141,7 @@ func (capture *bodyCapture) WriteString(data string) (int, error) {
 	return capture.ResponseWriter.WriteString(data)
 }
 
-// body 返回捕获的正文，未捕获时为 nil
+// body returns the captured request and response bodies, or nil if capture was not enabled
 func (capture *bodyCapture) body() *requestdb.Body {
 	if capture == nil {
 		return nil
@@ -152,7 +152,7 @@ func (capture *bodyCapture) body() *requestdb.Body {
 	}
 }
 
-// thinkingLevelNames 返回模型可选思考强度的小写名称
+// thinkingLevelNames returns lowercase names of a model's available thinking levels
 func thinkingLevelNames(levels []gemini.ThinkingLevel) []string {
 	names := make([]string, 0, len(levels))
 	for _, level := range levels {
@@ -161,7 +161,7 @@ func thinkingLevelNames(levels []gemini.ThinkingLevel) []string {
 	return names
 }
 
-// IsGeminiRequest 判断请求是否属于 Gemini 协议，/v1 上的请求以模型方法路径、x-goog-api-key 头识别，与 OpenAI 共用的模型与文件查询路由上另以不带 Authorization 与 anthropic-version 头的 key 查询参数识别
+// IsGeminiRequest reports whether the request targets the Gemini protocol: /v1 model action paths or x-goog-api-key header, plus key query param without Authorization or anthropic-version on routes shared with OpenAI
 func IsGeminiRequest(c *gin.Context) bool {
 	path := c.Request.URL.Path
 	return strings.HasPrefix(path, "/v1beta/") || strings.HasPrefix(path, "/upload/") || strings.HasPrefix(path, "/ws/google.ai.generativelanguage.") ||
@@ -169,7 +169,7 @@ func IsGeminiRequest(c *gin.Context) bool {
 		c.GetHeader("x-goog-api-key") != "" || c.Query("key") != "" && c.GetHeader("Authorization") == "" && c.GetHeader("anthropic-version") == "" && sharedGeminiRoute(c)
 }
 
-// sharedGeminiRoute 报告请求是否落在 Gemini 与 OpenAI 共用的路由：GET /v1/models、/v1/models/{id}、/v1/files、/v1/files/{id} 与 DELETE /v1/files/{id}
+// sharedGeminiRoute reports whether the request targets a route shared by Gemini and OpenAI: GET /v1/models, /v1/models/{id}, /v1/files, /v1/files/{id}, and DELETE /v1/files/{id}
 func sharedGeminiRoute(c *gin.Context) bool {
 	path := c.Request.URL.Path
 	switch c.Request.Method {
@@ -181,7 +181,7 @@ func sharedGeminiRoute(c *gin.Context) bool {
 	return false
 }
 
-// GeminiOr 在 Gemini 与 OpenAI 共用的路径上按请求协议选择处理函数
+// GeminiOr dispatches between Gemini and OpenAI handlers on shared routes based on request protocol
 func GeminiOr(gemini, openAI gin.HandlerFunc) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if IsGeminiRequest(c) {

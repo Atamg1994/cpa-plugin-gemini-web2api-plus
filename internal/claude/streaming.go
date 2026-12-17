@@ -10,7 +10,7 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/streamio"
 )
 
-// StreamProcessor 将规范事件编码为 Claude SSE
+// StreamProcessor encodes canonical events as Claude SSE.
 type StreamProcessor struct {
 	writer           io.Writer
 	messageID        string
@@ -21,41 +21,41 @@ type StreamProcessor struct {
 	currentBlockType string
 	usage            *gemini.Usage
 	conversationID   string
-	// providerModel 是上游实际回答的模型 ID，写在 message_delta 中
+	// providerModel is the actual upstream model ID that answered, written into message_delta.
 	providerModel string
-	// webSearchRequests 与 webFetchRequests 为 message_delta usage.server_tool_use 的搜索与读取网页次数
+	// webSearchRequests and webFetchRequests count search and fetch tool calls for message_delta usage.server_tool_use.
 	webSearchRequests int
 	webFetchRequests  int
-	// stopSequence 为 message_delta 中命中的停止序列
+	// stopSequence is the matched stop sequence reported in message_delta.
 	stopSequence *string
-	// contextManagement 与 iterations 为 message_delta 中生效的上下文编辑与各次采样的用量
+	// contextManagement and iterations hold the active context edits and per-sample usage reported in message_delta.
 	contextManagement map[string]any
 	iterations        []map[string]any
 }
 
-// NewStreamProcessor 创建 Claude SSE 编码器，messageID 为 message_start 中的消息 ID
+// NewStreamProcessor creates a Claude SSE encoder with messageID used in message_start.
 func NewStreamProcessor(model string, writer io.Writer, messageID string) *StreamProcessor {
 	return &StreamProcessor{writer: writer, messageID: messageID, model: model, usage: &gemini.Usage{}}
 }
 
-// SetConversationID 设置最终消息携带的显式会话标识
+// SetConversationID sets the explicit conversation ID carried on the final message.
 func (p *StreamProcessor) SetConversationID(conversationID string) {
 	p.conversationID = conversationID
 }
 
-// SetProviderModel 设置 message_delta 携带的上游实际模型
+// SetProviderModel sets the actual upstream model carried in message_delta.
 func (p *StreamProcessor) SetProviderModel(model string) {
 	p.providerModel = model
 }
 
-// SetModel 设置校验后的实际模型
+// SetModel sets the validated actual model.
 func (p *StreamProcessor) SetModel(model string) {
 	if !p.messageStartSent && model != "" {
 		p.model = model
 	}
 }
 
-// ProcessEvent 消费一个 Gemini 规范事件
+// ProcessEvent consumes a single Gemini canonical event.
 func (p *StreamProcessor) ProcessEvent(event gemini.Event) error {
 	if event.Usage != nil {
 		p.usage = event.Usage
@@ -73,7 +73,7 @@ func (p *StreamProcessor) ProcessEvent(event gemini.Event) error {
 	return nil
 }
 
-// EmitToolCall 输出完整 Claude 工具调用块
+// EmitToolCall emits a complete Claude tool_use block.
 func (p *StreamProcessor) EmitToolCall(id string, name string, arguments json.RawMessage) error {
 	if err := p.ensureStarted(); err != nil {
 		return err
@@ -101,7 +101,7 @@ func (p *StreamProcessor) EmitToolCall(id string, name string, arguments json.Ra
 	return p.closeBlock()
 }
 
-// EmitThinking 输出带代理签名的完整思考块
+// EmitThinking emits a complete thinking block with a proxy signature.
 func (p *StreamProcessor) EmitThinking(thinking string, signature string) error {
 	if err := p.emitContent("thinking", gemini.Event{Kind: gemini.EventThought, Operation: gemini.SnapshotAppend, Delta: thinking}); err != nil {
 		return err
@@ -109,7 +109,7 @@ func (p *StreamProcessor) EmitThinking(thinking string, signature string) error 
 	return p.FinishThinking(signature)
 }
 
-// FinishThinking 完成当前思考块并输出签名
+// FinishThinking finishes the current thinking block and emits its signature.
 func (p *StreamProcessor) FinishThinking(signature string) error {
 	if err := p.emit("content_block_delta", map[string]interface{}{
 		"type":  "content_block_delta",
@@ -121,12 +121,12 @@ func (p *StreamProcessor) FinishThinking(signature string) error {
 	return p.closeBlock()
 }
 
-// SetContextManagement 设置 message_delta 携带的上下文编辑结果与各次采样的用量
+// SetContextManagement sets the context edit result and per-sample usage carried in message_delta.
 func (p *StreamProcessor) SetContextManagement(management map[string]any, iterations []map[string]any) {
 	p.contextManagement, p.iterations = management, iterations
 }
 
-// EmitCompaction 输出本次请求压缩上下文得到的 compaction 块，摘要以 compaction_delta 发送
+// EmitCompaction emits a compaction block produced by context compaction for this request, sending the summary via compaction_delta.
 func (p *StreamProcessor) EmitCompaction(summary string) error {
 	if err := p.ensureStarted(); err != nil {
 		return err
@@ -150,13 +150,13 @@ func (p *StreamProcessor) EmitCompaction(summary string) error {
 	return p.closeBlock()
 }
 
-// FinishStopSequence 以命中的停止序列完成 Claude SSE 消息
+// FinishStopSequence finishes the Claude SSE message with the matched stop sequence.
 func (p *StreamProcessor) FinishStopSequence(sequence string) error {
 	p.stopSequence = &sequence
 	return p.Finish("stop_sequence")
 }
 
-// Finish 完成 Claude SSE 消息
+// Finish completes the Claude SSE message.
 func (p *StreamProcessor) Finish(stopReason string) error {
 	if p.messageStopSent {
 		return nil
@@ -196,7 +196,7 @@ func (p *StreamProcessor) Finish(stopReason string) error {
 	return p.emit("message_stop", map[string]interface{}{"type": "message_stop"})
 }
 
-// EmitErrorType 以指定错误类型输出 Claude 流式错误
+// EmitErrorType emits a Claude streaming error with the specified error type.
 func (p *StreamProcessor) EmitErrorType(errorType string, err error) error {
 	if err == nil {
 		return nil
@@ -207,7 +207,7 @@ func (p *StreamProcessor) EmitErrorType(errorType string, err error) error {
 	})
 }
 
-// EmitServerToolUse 输出一次服务端工具调用块，输入以 input_json_delta 发送
+// EmitServerToolUse emits a server_tool_use block with input sent as input_json_delta.
 func (p *StreamProcessor) EmitServerToolUse(id string, name string, input any) error {
 	if err := p.ensureStarted(); err != nil {
 		return err
@@ -241,7 +241,7 @@ func (p *StreamProcessor) EmitServerToolUse(id string, name string, input any) e
 	return p.closeBlock()
 }
 
-// EmitBlock 以一对 content_block_start 与 content_block_stop 输出完整内容块，例如 web_search_tool_result
+// EmitBlock emits a complete content block (such as web_search_tool_result) as a content_block_start and content_block_stop pair.
 func (p *StreamProcessor) EmitBlock(block map[string]any) error {
 	if err := p.ensureStarted(); err != nil {
 		return err
@@ -258,7 +258,7 @@ func (p *StreamProcessor) EmitBlock(block map[string]any) error {
 	return p.closeBlock()
 }
 
-// EmitCitedText 输出一个带引用的文本块，引用以 citations_delta 先于正文发送
+// EmitCitedText emits a text block with citations, sending citations via citations_delta before the text body.
 func (p *StreamProcessor) EmitCitedText(text string, citations []map[string]any) error {
 	if err := p.ensureStarted(); err != nil {
 		return err

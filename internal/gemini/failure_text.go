@@ -7,10 +7,10 @@ import (
 	"strings"
 )
 
-// ErrUpstreamFailureText 表示 Gemini Web 用固定失败文字代替回答
-var ErrUpstreamFailureText = errors.New("官网返回了固定的失败回复")
+// ErrUpstreamFailureText indicates that Gemini Web returned a fixed failure text instead of an answer.
+var ErrUpstreamFailureText = errors.New("Gemini Web returned a fixed failure reply")
 
-// upstreamFailureTexts 为 Gemini Web 以正文形式返回的已知固定失败文字
+// upstreamFailureTexts lists known fixed failure texts returned by Gemini Web in the response body.
 var upstreamFailureTexts = []string{
 	"Sorry, something went wrong. Please try your request again.",
 	"Something went wrong. Please try again.",
@@ -37,30 +37,30 @@ var upstreamFailureTexts = []string{
 	"我只是個語言模型，沒有必要的相關資訊或能力，所以幫不上忙。",
 }
 
-// ErrInputBlocked 表示 Gemini Web 按输入本身拦截了请求，同一输入重发仍被拦截
-var ErrInputBlocked = errors.New("Gemini Web 按输入拦截了请求")
+// ErrInputBlocked indicates that Gemini Web blocked the request based on the input itself; resending the same input will still be blocked.
+var ErrInputBlocked = errors.New("Gemini Web blocked the request based on input")
 
-// inputBlockNotice 是 Gemini Web 按输入拦截时先写入回答正文的过滤提示开头，随后正文改写为带失败回复标记的拒答
+// inputBlockNotice is the filter notice prefix written into the response body when Gemini Web blocks by input, before the body is rewritten to a refusal flagged as a failure reply.
 const inputBlockNotice = "This request was blocked by Gemini's filters."
 
-// errorCardPrefix 是官网临时故障时主候选正文中错误卡片链接的前缀，页面显示重试按钮
+// errorCardPrefix is the prefix of error card links in the primary candidate body during temporary upstream failures, where the page renders a retry button.
 const errorCardPrefix = "http://googleusercontent.com/card_content/"
 
-// errorCardPattern 匹配整段正文为错误卡片链接
+// errorCardPattern matches an entire body consisting of an error card link.
 var errorCardPattern = regexp.MustCompile(`^http://googleusercontent\.com/card_content/\d+$`)
 
-// failureTextGuard 在主候选正文仍可能是失败回复或过滤提示时暂缓正文事件，结束时按输入拦截返回不可重试错误，上游标为失败回复或最终正文整段为固定失败文字则返回可重试错误
+// failureTextGuard buffers text events while the primary candidate body could still turn out to be a failure reply or filter notice; on completion, input blocks return a non-retryable error, while upstream-flagged failure replies or final bodies matching a fixed failure text return a retryable error.
 type failureTextGuard struct {
 	emit    func(Event) error
 	pending []Event
 	text    string
-	// released 是已放行的主候选正文快照
+	// released is the primary candidate text snapshot already released downstream.
 	released string
-	// notice 是正文中从过滤提示开始的完整提示
+	// notice is the full notice text starting from the filter notice in the body.
 	notice string
-	// flagged 表示上游元数据把本次回答标为失败回复
+	// flagged indicates whether upstream metadata marked this reply as a failure reply.
 	flagged bool
-	// media 表示主候选带有媒体，官网在失败文字旁仍交付视频时按正常回答处理
+	// media indicates that the primary candidate includes media; when Gemini Web still delivers a video alongside failure text, it is treated as a normal reply.
 	media   bool
 	decided bool
 }
@@ -69,7 +69,7 @@ func newFailureTextGuard(emit func(Event) error) *failureTextGuard {
 	return &failureTextGuard{emit: emit}
 }
 
-// Emit 转发事件，正文可能是失败回复或过滤提示时暂存，结束时按 failure 返回错误
+// Emit forwards events, buffering text when it could still be a failure reply or filter notice, and returns an error on completion according to failure.
 func (g *failureTextGuard) Emit(event Event) error {
 	switch {
 	case event.Kind == EventText && event.Candidate == 0:
@@ -133,7 +133,7 @@ func (g *failureTextGuard) release() error {
 	return nil
 }
 
-// holding 报告当前正文是否仍可能是失败回复，或尚未放行的部分是否仍可能是过滤提示
+// holding reports whether the current text could still be a failure reply, or the unreleased tail could still be a filter notice.
 func (g *failureTextGuard) holding() bool {
 	tail := g.text
 	if strings.HasPrefix(g.text, g.released) {
@@ -143,7 +143,7 @@ func (g *failureTextGuard) holding() bool {
 	return g.flagged || isFailureTextPrefix(g.text) || tail != "" && (strings.HasPrefix(inputBlockNotice, tail) || strings.HasPrefix(tail, inputBlockNotice))
 }
 
-// failure 返回本次回答的错误：过滤提示之后改写为带失败回复标记、不是固定失败文字的拒答时为输入拦截，失败回复为可重试错误，正常回答为 nil
+// failure returns the error for this reply: input block if a filter notice was later rewritten into a failure-flagged refusal that is not a fixed failure text, a retryable error for failure replies, or nil for normal replies.
 func (g *failureTextGuard) failure() error {
 	switch {
 	case g.notice != "" && g.flagged && !g.media && !isFailureText(g.text):
@@ -154,7 +154,7 @@ func (g *failureTextGuard) failure() error {
 	return nil
 }
 
-// failed 报告本次回答是否为失败回复
+// failed reports whether this reply is a failure reply.
 func (g *failureTextGuard) failed() bool {
 	return !g.media && (g.flagged || isFailureText(g.text))
 }
@@ -186,9 +186,9 @@ func isFailureText(text string) bool {
 }
 
 func failureTextError(text string) *ProtocolError {
-	message := fmt.Sprintf("官网返回了固定的失败回复：%s", strings.TrimSpace(text))
+	message := fmt.Sprintf("Gemini Web returned a fixed failure reply: %s", strings.TrimSpace(text))
 	if errorCardPattern.MatchString(strings.TrimSpace(text)) {
-		message = "官网返回了“出错了，请重试”的错误卡片"
+		message = "Gemini Web returned a \"Something went wrong\" error card"
 	}
 	return &ProtocolError{
 		HTTPStatus: 502,

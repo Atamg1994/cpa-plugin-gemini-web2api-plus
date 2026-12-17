@@ -4,6 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/accounts"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/adapter"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/auth"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/balancer"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/config"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/logging"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/requestdb"
 	"io"
 	"net/http"
 	"os"
@@ -13,14 +21,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"github.com/Mag1cFall/Gemini-Web2API/internal/accounts"
-	"github.com/Mag1cFall/Gemini-Web2API/internal/adapter"
-	"github.com/Mag1cFall/Gemini-Web2API/internal/auth"
-	"github.com/Mag1cFall/Gemini-Web2API/internal/balancer"
-	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
-	"github.com/Mag1cFall/Gemini-Web2API/internal/config"
-	"github.com/Mag1cFall/Gemini-Web2API/internal/logging"
-	"github.com/Mag1cFall/Gemini-Web2API/internal/requestdb"
 )
 
 const dataDir = "data"
@@ -57,21 +57,21 @@ func PinnedAccountIDFromContext(ctx context.Context) string {
 
 // PluginRuntime wraps the Gemini-Web2API runtime components for in-process CLIProxyAPI plugin hosting.
 type PluginRuntime struct {
-	ctx        context.Context
-	cancel     context.CancelFunc
-	DataDir    string
-	AuthDir    string
-	Cfg        config.Config
-	Pool       *balancer.AccountPool
-	Accounts   *accounts.Manager
-	Store      *requestdb.Store
-	Handler    http.Handler
-	StartedAt  time.Time
-	stopping   chan struct{}
-	stopOnce   sync.Once
-	running    atomic.Bool
-	startMu    sync.Mutex
-	started    bool
+	ctx       context.Context
+	cancel    context.CancelFunc
+	DataDir   string
+	AuthDir   string
+	Cfg       config.Config
+	Pool      *balancer.AccountPool
+	Accounts  *accounts.Manager
+	Store     *requestdb.Store
+	Handler   http.Handler
+	StartedAt time.Time
+	stopping  chan struct{}
+	stopOnce  sync.Once
+	running   atomic.Bool
+	startMu   sync.Mutex
+	started   bool
 }
 
 // NewPluginRuntime initializes an in-process Gemini-Web2API runtime without opening a network listener.
@@ -148,8 +148,8 @@ func NewPluginRuntime(ctx context.Context, cfg config.Config, runtimeDataDir str
 	stopping := make(chan struct{})
 	startedAt := time.Now()
 	router := NewRouter(Deps{
-		Pool:     pool,
-		Store:    store,
+		Pool:  pool,
+		Store: store,
 	})
 
 	rt := &PluginRuntime{
@@ -191,7 +191,7 @@ func (rt *PluginRuntime) StartBackground(guestEnabled bool) {
 
 	loaded, err := auth.LoadFiles(authPaths)
 	if err != nil {
-		logging.Warn(logging.SourceService, "加载认证目录失败", "错误", err)
+		logging.Warn(logging.SourceService, "failed to load auth directory", "error", err)
 	}
 	ids := make([]string, 0, len(loaded))
 	for _, acc := range loaded {

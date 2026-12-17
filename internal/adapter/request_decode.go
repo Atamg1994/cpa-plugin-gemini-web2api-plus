@@ -16,7 +16,7 @@ func decodeRequest(c *gin.Context, target interface{}) error {
 	return json.Unmarshal(body, target)
 }
 
-// decodeGeminiRequest 读取 Gemini 原生请求，字段名按 proto3 JSON 规则接受下划线与驼峰两种写法
+// decodeGeminiRequest reads a native Gemini request, accepting both snake_case and camelCase field names per proto3 JSON rules
 func decodeGeminiRequest(c *gin.Context, target interface{}) error {
 	body, err := io.ReadAll(c.Request.Body)
 	if err != nil {

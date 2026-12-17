@@ -13,7 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// openAIAudioOutput 把生成的音轨转为 Chat message.audio，返回去掉该音轨的候选输出供正文渲染
+// openAIAudioOutput converts a generated audio track into Chat message.audio and returns the candidate output without that track for text rendering
 func openAIAudioOutput(id string, output CandidateOutput, transcript string, options *ChatAudioOptions) (gin.H, CandidateOutput, error) {
 	index := -1
 	for position, media := range output.Media {
@@ -29,7 +29,7 @@ func openAIAudioOutput(id string, output CandidateOutput, transcript string, opt
 	output.Media = append(append([]gemini.Media(nil), output.Media[:index]...), output.Media[index+1:]...)
 	_, data, ok := splitDataURL(audio.URL)
 	if !ok {
-		return nil, output, fmt.Errorf("生成音频尚未下载")
+		return nil, output, fmt.Errorf("generated audio has not been downloaded yet")
 	}
 	if options != nil && options.Format != "" && options.Format != "mp3" {
 		raw, err := base64.StdEncoding.DecodeString(data)
@@ -45,7 +45,7 @@ func openAIAudioOutput(id string, output CandidateOutput, transcript string, opt
 	return gin.H{"id": "audio_" + id, "data": data, "expires_at": time.Now().Add(time.Hour).Unix(), "transcript": transcript}, output, nil
 }
 
-// citationSources 返回按首次出现顺序去重后的来源与每条引用对应的来源序号
+// citationSources returns deduplicated sources in first-appearance order along with the source index for each citation
 func citationSources(citations []gemini.Citation) ([]gemini.Citation, []int) {
 	sources := make([]gemini.Citation, 0, len(citations))
 	indexes := make([]int, len(citations))
@@ -62,7 +62,7 @@ func citationSources(citations []gemini.Citation) ([]gemini.Citation, []int) {
 	return sources, indexes
 }
 
-// runeByteOffset 返回 text 中第 runes 个字符的字节偏移
+// runeByteOffset returns the byte offset of the runes-th rune in text
 func runeByteOffset(text string, runes int) int {
 	if runes <= 0 {
 		return 0
@@ -75,7 +75,7 @@ func runeByteOffset(text string, runes int) int {
 	return offset
 }
 
-// geminiGroundingMetadata 按 Gemini API Google Search grounding 的形状返回来源、引用片段与搜索入口
+// geminiGroundingMetadata returns sources, cited segments, and search entry points in the Gemini API Google Search grounding format
 func geminiGroundingMetadata(text string, citations []gemini.Citation) gin.H {
 	sources, indexes := citationSources(citations)
 	chunks := make([]gin.H, 0, len(sources))
@@ -111,13 +111,13 @@ func geminiGroundingMetadata(text string, citations []gemini.Citation) gin.H {
 	return gin.H{"webSearchQueries": []string{}, "groundingChunks": chunks, "groundingSupports": supports}
 }
 
-// anthropicSearchID 返回由响应 ID 派生的 server_tool_use 标识
+// anthropicSearchID returns a server_tool_use ID derived from the response ID
 func anthropicSearchID(responseID string) string {
 	digest := sha256.Sum256([]byte(responseID + ":web_search"))
 	return "srvtoolu_" + base64.RawURLEncoding.EncodeToString(digest[:18])
 }
 
-// anthropicSearchBlocks 返回 web_search 的 server_tool_use 与 web_search_tool_result 块
+// anthropicSearchBlocks returns the server_tool_use and web_search_tool_result blocks for web_search
 func anthropicSearchBlocks(responseID string, citations []gemini.Citation) []gin.H {
 	sources, _ := citationSources(citations)
 	results := make([]gin.H, 0, len(sources))
@@ -134,13 +134,13 @@ func anthropicSearchBlocks(responseID string, citations []gemini.Citation) []gin
 	}
 }
 
-// citedTextBlock 是带 web_search_result_location 引用的一段正文
+// citedTextBlock is a text segment annotated with web_search_result_location citations
 type citedTextBlock struct {
 	Text      string
 	Citations []map[string]any
 }
 
-// anthropicCitedText 按引用范围把正文切成文本块，被引用的片段带 web_search_result_location
+// anthropicCitedText splits text into blocks by citation spans, attaching web_search_result_location to cited segments
 func anthropicCitedText(text string, citations []gemini.Citation) []citedTextBlock {
 	runes := []rune(text)
 	type span struct {

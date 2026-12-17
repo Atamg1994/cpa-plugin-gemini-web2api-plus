@@ -5,10 +5,10 @@ import (
 	"slices"
 )
 
-// ErrAccountNotFound 表示账号池中没有该账号
-var ErrAccountNotFound = errors.New("账号不存在")
+// ErrAccountNotFound indicates the account does not exist in the pool.
+var ErrAccountNotFound = errors.New("account not found")
 
-// ClearCooldown 清除账号的一项冷却并保存冷却记录，model 为空时清除账号级冷却，否则清除该模型的冷却
+// ClearCooldown clears a cooldown for an account and persists cooldown records; an empty model clears the account-level cooldown, otherwise the model-specific cooldown.
 func (p *AccountPool) ClearCooldown(accountID string, model string) error {
 	p.mu.Lock()
 	entry := p.entry(accountID)

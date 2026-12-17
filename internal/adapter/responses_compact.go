@@ -19,15 +19,15 @@ import (
 )
 
 const (
-	// compactionRecentTokens 是压缩项原样保留的最近条目 token 预算
+	// compactionRecentTokens is the token budget for recent items retained verbatim in a compaction item
 	compactionRecentTokens = 20000
-	// compactionRetainedTokens 是压缩输出保留 user 消息的 token 预算
+	// compactionRetainedTokens is the token budget for user messages retained in the compaction output
 	compactionRetainedTokens = 64000
-	// compactionImageTokens 是预算中每张图片的估算 token 数
+	// compactionImageTokens is the estimated token count per image used in compaction budgeting
 	compactionImageTokens = 258
 )
 
-// compactionSummaryPrompt 是首次压缩的结构化摘要提示词
+// compactionSummaryPrompt is the structured summary prompt used for initial compaction
 const compactionSummaryPrompt = `The conversation above is the complete history to summarize. The API replaces every message in this request with your summary; no message you leave out survives.
 
 Summarize the conversation into a structured handoff summary for another LLM to resume the task. If the conversation ends with an unanswered question or a request awaiting user response, preserve that exact question or request.
@@ -46,22 +46,22 @@ Use this format and omit sections that do not apply:
 
 Keep sections concise. Preserve exact file paths, function names, identifiers, numbers, error messages, code, and relevant tool outputs or command results. Output only the summary and do not call any tools.`
 
-// compactionUpdatePrompt 是已有摘要时合并新条目的增量摘要提示词
+// compactionUpdatePrompt is the incremental summary prompt used to merge new items into an existing summary
 const compactionUpdatePrompt = `The first message above holds the previous handoff summary in <previous-summary> tags; the messages after it are new.
 
 Update the summary for another LLM to resume the task: keep all previous information, add new progress, decisions and context, move completed work to Done, update Next Steps, and record any unanswered user question. Keep the same section format, preserve exact file paths, identifiers, numbers, error messages, code and relevant tool outputs. Output only the summary and do not call any tools.`
 
-// compactionSummaryContext 是摘要还原为 user 消息时的文本模板
+// compactionSummaryContext is the text template when expanding a summary back into a user message
 const compactionSummaryContext = "Prior model work and tool state are summarized below. Build on this work and do not repeat it.\n\n<summary>\n%s\n</summary>"
 
-// compactionPayload 是 compaction 项 encrypted_content 解码后的内容：前文摘要与原样保留的最近条目
+// compactionPayload is the decoded contents of a compaction item's encrypted_content: prior summary and verbatim retained recent items
 type compactionPayload struct {
 	Version int               `json:"v"`
 	Summary string            `json:"summary"`
 	Items   []json.RawMessage `json:"items"`
 }
 
-// compactionWindow 是按最后一个 compaction 项拆分的输入：之前的条目、摘要、原样条目与之后的新条目
+// compactionWindow represents input split around the last compaction item: prior items, summary, verbatim items, and trailing new items
 type compactionWindow struct {
 	before  []json.RawMessage
 	summary string
@@ -69,7 +69,7 @@ type compactionWindow struct {
 	after   []json.RawMessage
 }
 
-// responsesItemType 返回输入条目的 type，没有 type 的消息为空串
+// responsesItemType returns the type field of an input item, or empty for untyped messages
 func responsesItemType(raw json.RawMessage) string {
 	var head struct {
 		Type string `json:"type"`
@@ -78,7 +78,7 @@ func responsesItemType(raw json.RawMessage) string {
 	return head.Type
 }
 
-// splitCompaction 按最后一个 compaction 项拆分输入，丢弃更早的 compaction 项与和原样条目重复的 user 消息
+// splitCompaction splits input around the last compaction item, dropping earlier compaction items and user messages duplicated in verbatim items
 func splitCompaction(items []json.RawMessage) (compactionWindow, error) {
 	last := -1
 	for index, item := range items {
@@ -119,7 +119,7 @@ func splitCompaction(items []json.RawMessage) (compactionWindow, error) {
 	return window, nil
 }
 
-// items 返回展开后的输入条目：之前的条目、摘要 user 消息、原样条目与之后的新条目
+// items returns the expanded input items: prior items, summary user message, verbatim items, and trailing new items
 func (window compactionWindow) items() []json.RawMessage {
 	items := slices.Clone(window.before)
 	if window.summary != "" {
@@ -128,7 +128,7 @@ func (window compactionWindow) items() []json.RawMessage {
 	return slices.Concat(items, window.recent, window.after)
 }
 
-// expandCompaction 把输入中的 compaction 项展开为摘要 user 消息与原样保留的条目
+// expandCompaction expands compaction items in input into a summary user message plus verbatim retained items
 func expandCompaction(raw json.RawMessage) (json.RawMessage, error) {
 	var items []json.RawMessage
 	if json.Unmarshal(raw, &items) != nil {
@@ -144,13 +144,13 @@ func expandCompaction(raw json.RawMessage) (json.RawMessage, error) {
 	return json.Marshal(window.items())
 }
 
-// userTextMessage 返回只含一段文本的 user 消息条目
+// userTextMessage builds a user message item containing a single text block
 func userTextMessage(text string) json.RawMessage {
 	raw, _ := json.Marshal(gin.H{"type": "message", "role": "user", "content": []gin.H{{"type": "input_text", "text": text}}})
 	return raw
 }
 
-// userMessageText 返回 user 消息条目的全部文本
+// userMessageText extracts the full text of a user message item
 func userMessageText(raw json.RawMessage) (string, bool) {
 	var message struct {
 		Type    string          `json:"type"`
@@ -177,7 +177,7 @@ func userMessageText(raw json.RawMessage) (string, bool) {
 	return strings.Join(texts, "\n"), true
 }
 
-// compactionItemTokens 返回条目的 token 数：消息计文本与图片，其他条目计去掉 encrypted_content 后的 JSON
+// compactionItemTokens returns the token count of an item: text and images for messages, or JSON without encrypted_content for other items
 func compactionItemTokens(raw json.RawMessage) int {
 	var message struct {
 		Type    string          `json:"type"`
@@ -212,7 +212,7 @@ func compactionItemTokens(raw json.RawMessage) int {
 	return tokencount.Text(string(encoded))
 }
 
-// compactionItemSide 把条目分为 user 轮（user 消息与 agent_message）、工具输出、指令与模型侧条目
+// compactionItemSide classifies an item as user (user message or agent_message), output (tool output), instruction, or model
 func compactionItemSide(raw json.RawMessage) string {
 	var head struct {
 		Type string `json:"type"`
@@ -230,7 +230,7 @@ func compactionItemSide(raw json.RawMessage) string {
 	return "model"
 }
 
-// compactionCut 返回原样保留部分的起点：从新到旧按完整的模型侧条目组与 user 消息累计，最新一组总是保留，切点不落在工具输出上
+// compactionCut returns the start index of the verbatim-retained suffix: accumulates newest-to-oldest by whole model item groups and user messages, always keeping the newest group and never splitting on tool output
 func compactionCut(items []json.RawMessage) int {
 	cut, tokens := -1, 0
 	for index := len(items) - 1; index >= 0; index-- {
@@ -247,7 +247,7 @@ func compactionCut(items []json.RawMessage) int {
 	return max(cut, 0)
 }
 
-// retainedUserMessages 从新到旧保留 user 消息直到预算用完，跨预算的一条保留首尾文本
+// retainedUserMessages keeps user messages newest-to-oldest until the budget is exhausted, keeping head/tail text of a message that straddles the budget
 func retainedUserMessages(items []json.RawMessage) []json.RawMessage {
 	remaining := compactionRetainedTokens
 	var retained []json.RawMessage
@@ -271,7 +271,7 @@ func retainedUserMessages(items []json.RawMessage) []json.RawMessage {
 	return retained
 }
 
-// ResponsesCompactHandler 处理 /v1/responses/compact：较早的条目由模型摘要，最近的条目原样保留，返回保留的 user 消息与一个 compaction 项
+// ResponsesCompactHandler handles /v1/responses/compact: summarizes older items with the model, keeps recent items verbatim, and returns retained user messages plus one compaction item
 func ResponsesCompactHandler(pool *balancer.AccountPool, store *requestdb.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var request ResponsesRequest
@@ -342,7 +342,7 @@ func ResponsesCompactHandler(pool *balancer.AccountPool, store *requestdb.Store)
 	}
 }
 
-// compactionUsage 返回压缩摘要生成的 Responses 用量
+// compactionUsage returns Responses usage for compaction summary generation
 func compactionUsage(usage *gemini.Usage) gin.H {
 	if usage == nil {
 		usage = &gemini.Usage{}

@@ -1,7 +1,7 @@
 # cpa-plugin-gemini-web2api (Gemini-Web2API for CLIProxyAPI)
 
 <p align="center">
-  <strong>简体中文</strong> | <a href="./README_EN.md">English</a>
+  <strong>English</strong> | <a href="./README_EN.md">English (Summary)</a>
 </p>
 
 <p align="center">
@@ -10,38 +10,38 @@
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="MIT License" /></a>
 </p>
 
-> **项目说明与致谢（Upstream Attribution）**  
-> 本项目是将 **[Mag1cFall/Gemini-Web2API](https://github.com/Mag1cFall/Gemini-Web2API)** 完整移植为 **[CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI)** 原生动态库插件（Native C ABI v1 / Schema v10）的开源项目。  
-> 核心协议栈（`gemini.google.com` Bard/StreamGenerate 批量 RPC、Chrome 142–157 TLS/HTTP2 指纹伪装、Cookie 自动轮换保活、免登录访客会话池、多账号轮询/填充负载均衡与多协议转换）均源自 **[Mag1cFall/Gemini-Web2API](https://github.com/Mag1cFall/Gemini-Web2API)**，遵循 [MIT License](./LICENSE)。
+> **Upstream Attribution & Acknowledgements**  
+> This repository is a native **[CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI)** dynamic-library plugin port (C ABI v1 / Schema v10) of **[Mag1cFall/Gemini-Web2API](https://github.com/Mag1cFall/Gemini-Web2API)**.  
+> The core Google Gemini Web protocol stack (`gemini.google.com` Bard/StreamGenerate batch RPC, Chrome 142–157 TLS/HTTP2 fingerprint emulation, automatic Cookie rotation, keyless Guest sessions, multi-account load balancing, and multi-protocol translation) originates from **[Mag1cFall/Gemini-Web2API](https://github.com/Mag1cFall/Gemini-Web2API)** under the [MIT License](./LICENSE).
 
 ---
 
-## 核心特性
+## Key Features
 
-- **纯 Go 原生编译 · 零外部运行时依赖**：基于 `Mag1cFall/fhttp` 与 `bogdanfinn/tls-client` 按真实市场份额分配并模拟 Chrome 142–157 TLS/HTTP2 指纹（含 `x-sec-ch-ua-not-a-border`、`Sec-CH-UA` 与平台指纹），直接编译为原生共享库（`.dylib` / `.so` / `.dll`），无需 Python、Node.js、Playwright 或无头浏览器。
-- **全功能 Google Gemini Web 模型与能力接入**：
-  - **核心对话与推理模型**：支持 `gemini-default`、`gemini-3.8-flash`、`gemini-3.5-flash-lite`、`gemini-4-carbon`、`gemini-4-argon`（含自动跟踪官网模型改名、`google/` 与 `models/` 前缀兼容及自定义模型映射），支持思维链（Thinking Levels）控制。
-  - **专属功能变体与多模态**：支持 `gemini-3.1-flash-image`（绘图生成/编辑）、`gemini-video`（Veo 视频生成）、`gemini-music`（Lyria 音乐）、`gemini-canvas`、`gemini-deep-research`（深度研究）、`gemini-guided-learning` 以及语音 TTS/STT（`/v1/audio/*`）。
-  - **扩展协议与上下文能力**：支持 Interactions API（`/v1/interactions`、`/v1beta/interactions`）、Gemini Context Caching（`/v1/cachedContents`、`/v1beta/cachedContents`）、OpenAI Responses API 与 MCP 协议端点。
-- **免登录访客会话 + 多源 Google 账号池**：
-  - 支持**免登录访客（Guest）会话**开箱即用；
-  - 支持**本机 Chrome 独立无痕窗口一键登录**与**Cookie / Playwright StorageState 粘贴导入**；
-  - 内置后台 Cookie 自动轮换（`RotateCookies`）保活。
-- **四协议原生输入输出**：同时支持 `chat-completions`（OpenAI Chat）、`responses`（OpenAI Responses）、`anthropic`（Claude Messages）与 `gemini`（Google Gemini Native）请求/流式响应。
-- **全套 CLIProxyAPI 插件能力接入（9 大能力）**：
-  1. `auth_provider`：支持在 ECPA / CPA 控制台直接点击 **「开始登录」** 一键拉起本机独立 Chrome 窗口完成登录与自动轮询（`auth.login_start` / `auth.login_poll`），并 1 对 1 自动同步至 `~/.cli-proxy-api/gemini-web2api-<id>.json`。
-  2. `model_provider`：静态目录 + 按账户/访客动态发现模型目录與能力（1M 上下文窗口）。
-  3. `model_router`：支持 `gemini-web/<model>` 前缀、自定义 `model_mapping` 别名及无前缀模型名自动路由。
-  4. `scheduler`：复用 Gemini-Web2API 原生 `AccountPool`（支持 `round-robin` 轮询与 `fill-first` 填充策略）、按账号并发限制与按模型冷却感知调度。
-  5. `executor`：同步/流式生成、客户端工具桥接（XML / Native Function Call）、本地 SentencePiece Token 计数与多模态文件上传。
-  6. `request_lifecycle_plugin`：跟踪请求完成度与状态码。
-  7. `quota_provider`：在 CPA 控制台实时展示账户订阅等级（Free / Plus / Pro / Ultra）、状态与按模型冷却恢复倒计时，支持一键重置冷却。
-  8. `command_line_plugin`：扩展 `--gemini-web2api-status` 与 `--gemini-web2api-login` 命令行参数。
-  9. `management_api` + 内置控制台页面（`/v0/resource/plugins/gemini-web2api/accounts`）：提供服务启停、访客会话启停/重建、本机 Chrome 独立无痕窗口登录、Cookie/StorageState 账户导入、冷却清理与实时运行日志。
+- **Pure Go Native Shared Library · Zero External Runtime Dependencies**: Uses `Mag1cFall/fhttp` and `bogdanfinn/tls-client` to emulate Chrome 142–157 TLS/HTTP2 fingerprints (including `x-sec-ch-ua-not-a-border`, `Sec-CH-UA`, and weighted platform pools) directly inside the compiled shared library (`.dylib` / `.so` / `.dll`)—no Python, Node.js, Playwright, or headless browser required.
+- **Full Google Gemini Web Model & Feature Coverage**:
+  - **Core Chat & Reasoning Models**: `gemini-default`, `gemini-3.8-flash`, `gemini-3.5-flash-lite`, `gemini-4-carbon`, `gemini-4-argon` (with persistent upstream model-rename tracking, `google/` & `models/` prefix compatibility, and custom model mappings), with Thinking Level controls.
+  - **Feature Variants & Multimodal**: `gemini-3.1-flash-image` (image generation & editing), `gemini-video` (Veo video generation), `gemini-music` (Lyria music), `gemini-canvas`, `gemini-deep-research`, `gemini-guided-learning`, and audio TTS/STT (`/v1/audio/*`).
+  - **Extended Endpoints**: Interactions API (`/v1/interactions`, `/v1beta/interactions`), Gemini Context Caching (`/v1/cachedContents`, `/v1beta/cachedContents`), OpenAI Responses API, and MCP protocol endpoint.
+- **Keyless Guest Session + Multi-Source Google Account Pool**:
+  - Out-of-the-box **keyless Guest session** support;
+  - **One-click isolated local Chrome login** and **Cookie / Playwright StorageState import**;
+  - Built-in background Cookie rotation (`RotateCookies`).
+- **Native 4-Protocol Input/Output**: Accepts and streams `chat-completions` (OpenAI Chat), `responses` (OpenAI Responses), `anthropic` (Claude Messages), and `gemini` (Google Gemini Native) formats.
+- **Complete CLIProxyAPI Plugin Capabilities (All 9 Interfaces)**:
+  1. `auth_provider`: Supports clicking **"Start Login"** directly in the ECPA / CPA OAuth dashboard (`auth.login_start` / `auth.login_poll`) to launch an isolated local Chrome window and auto-capture credentials, syncing 1-to-1 with `~/.cli-proxy-api/gemini-web2api-<id>.json`.
+  2. `model_provider`: Static + per-credential dynamic discovery of Gemini Web models and capabilities (1M context window).
+  3. `model_router`: Routes prefixed (`gemini-web/<model>`), custom `model_mapping` aliases, and unprefixed model requests.
+  4. `scheduler`: Delegates to Gemini-Web2API's `AccountPool` (`round-robin` and `fill-first`), per-account concurrency limits, and per-model cooldown tracking.
+  5. `executor`: Synchronous & streaming generation, client tool bridging (XML / Native Function Calling), local SentencePiece token counting, and multimodal file uploads.
+  6. `request_lifecycle_plugin`: Tracks request completion and upstream status codes.
+  7. `quota_provider`: Reports account subscription tiers (Free / Plus / Pro / Ultra), status, and per-model cooldown recovery timers in the CPA dashboard with one-click reset.
+  8. `command_line_plugin`: Adds `--gemini-web2api-status` and `--gemini-web2api-login` CLI flags.
+  9. `management_api` + Embedded Web Console (`/v0/resource/plugins/gemini-web2api/accounts`): Service start/stop toggle, Guest session toggle/relaunch, local isolated Chrome login, Cookie/StorageState account import, cooldown management, and live logs.
 
 ---
 
-## 架构概览
+## Architecture
 
 ```mermaid
 flowchart LR
@@ -58,45 +58,45 @@ flowchart LR
 
 ---
 
-## 安装方式
+## Installation
 
-### 方式一：通过 CLIProxyAPI 插件商店安装（推荐）
-在 CLIProxyAPI 管理中心（或 EasyCLIProxyAPI 桌面端）进入 **插件（Plugins） -> 插件商店（Store）**，搜索 **`Gemini-Web2API`**（ID: `gemini-web2api`）点击一键安装。
+### Option 1: Install from CLIProxyAPI Plugin Store (Recommended)
+Open the CLIProxyAPI Management Center (or EasyCLIProxyAPI desktop app), navigate to **Plugins -> Store**, search for **`Gemini-Web2API`** (`gemini-web2api`), and click **Install**.
 
-### 方式二：从 GitHub Releases 下载预编译包
-1. 前往 [Releases](https://github.com/jianli9158/cpa-plugin-gemini-web2api/releases) 下载对应平台的压缩包：
+### Option 2: Download Prebuilt Binary from GitHub Releases
+1. Download the archive for your platform from [Releases](https://github.com/jianli9158/cpa-plugin-gemini-web2api/releases):
    - macOS Apple Silicon: `gemini-web2api_1.0.12_darwin_arm64.zip`
    - macOS Intel: `gemini-web2api_1.0.12_darwin_amd64.zip`
    - Linux x86_64: `gemini-web2api_1.0.12_linux_amd64.zip`
    - Linux ARM64: `gemini-web2api_1.0.12_linux_arm64.zip`
    - Windows x86_64: `gemini-web2api_1.0.12_windows_amd64.zip`
-2. 解压出动态库文件（`gemini-web2api.dylib` / `gemini-web2api.so` / `gemini-web2api.dll`），放入 CLIProxyAPI 的插件目录：
+2. Extract the dynamic library (`gemini-web2api.dylib` / `gemini-web2api.so` / `gemini-web2api.dll`) into CLIProxyAPI's plugin directory:
    ```text
    plugins/<goos>/<goarch>/gemini-web2api.{dylib,so,dll}
    ```
 
-### 方式三：从源码构建
-#### 环境要求
-- Go 1.26+（需开启 `CGO_ENABLED=1`）
-- C 编译器（macOS: Xcode Command Line Tools；Linux: GCC/Clang；Windows: MinGW-w64 / LLVM-MinGW）
+### Option 3: Build from Source
+#### Prerequisites
+- Go 1.26+ with `CGO_ENABLED=1`
+- C compiler (macOS: Xcode Command Line Tools; Linux: GCC/Clang; Windows: MinGW-w64 / LLVM-MinGW / Zig)
 
-#### 构建命令
+#### Build Commands
 ```bash
 git clone https://github.com/jianli9158/cpa-plugin-gemini-web2api.git
 cd cpa-plugin-gemini-web2api
 
-# 编译动态库到 dist/plugins/<goos>/<goarch>/
+# Build dynamic library into dist/plugins/<goos>/<goarch>/
 make build
 
-# 运行完整单元测试与 dlopen C ABI 集成测试
+# Run unit tests and dlopen C ABI integration tests
 make test
 ```
 
 ---
 
-## 配置说明 (`config.yaml`)
+## Configuration (`config.yaml`)
 
-在 CLIProxyAPI 的 `config.yaml` 中启用插件：
+Enable the plugin in CLIProxyAPI's `config.yaml`:
 
 ```yaml
 plugins:
@@ -122,47 +122,48 @@ plugins:
       sync_auth_files: true
 ```
 
-| 配置项 | 类型 | 默认值 | 说明 |
+| Option | Type | Default | Description |
 | :--- | :---: | :---: | :--- |
-| `data_dir` | `string` | `"~/.gemini-web2api"` | 插件内部账户凭证、冷却状态与请求历史数据库存储路径 |
-| `guest_enabled` | `bool` | `true` | 是否开启免登录访客（`guest`）匿名会话 |
-| `proxy` | `string` | `""` | 访问 `gemini.google.com` 的上游代理（支持 `http://`、`https://`、`socks5://`） |
-| `continue_session` | `bool` | `false` | 是否跨后续请求恢复并续接持久化网页会话（`false` 时每次新建网页会话） |
-| `per_account_concurrency` | `int` | `2` | 单 Google 账号最大并发请求数 |
-| `routing_strategy` | `string` | `"round-robin"` | 多账号路由策略（`round-robin` 轮询 / `fill-first` 优先占满） |
-| `account_order` | `string` | `""` | `fill-first` 模式下逗号分隔的账号优先级顺序 |
-| `model_accounts` | `string` | `""` | 按模型限定可用账号（如 `gemini-4-carbon:acc1|acc2`） |
-| `first_event_hedge` | `string` | `"auto"` | 首事件备用请求方式（`auto` / `off` / 毫秒或秒数如 `15s`） |
-| `first_event_hedge_models` | `string` | `"gemini-4-carbon,gemini-4-argon"` | 启用首事件备用请求的模型列表 |
-| `account_cooldown` | `string` | `"2m"` | 账号触发限流或异常后的默认冷却时长 |
-| `session_ttl` | `string` | `"30m"` | 多轮对话上下文绑定同一账号的保持时长 |
-| `init_timeout` | `string` | `"20s"` | 单个账号初始化探测超时时长 |
-| `model_mapping` | `map[string]string` | `{}` | 自定义模型别名映射（如 `{"my-gemini": "gemini-4-carbon"}`） |
-| `model_prefix` | `string` | `"gemini-web/"` | 模型路由前缀（如 `gemini-web/gemini-4-carbon`） |
-| `route_unprefixed_models` | `bool` | `true` | 是否直接路由无前缀 Gemini Web 模型（如 `gemini-4-carbon`、`gemini-3.1-flash-image`） |
-| `sync_auth_files` | `bool` | `true` | 导入/删除账号时自动在 `~/.cli-proxy-api/` 下 1 对 1 同步/清理 `gemini-web2api-<id>.json` |
+| `data_dir` | `string` | `"~/.gemini-web2api"` | Storage directory for account credentials, cooldown state, and request history SQLite DB |
+| `guest_enabled` | `bool` | `true` | Enable keyless anonymous guest (`guest`) session |
+| `proxy` | `string` | `""` | Upstream proxy for `gemini.google.com` (`http://`, `https://`, `socks5://`) |
+| `continue_session` | `bool` | `false` | Resume and continue persisted web chat sessions across follow-up requests (`false` creates a fresh web chat per request) |
+| `per_account_concurrency` | `int` | `2` | Maximum concurrent requests per Google account |
+| `routing_strategy` | `string` | `"round-robin"` | Multi-account load balancing strategy (`round-robin` or `fill-first`) |
+| `account_order` | `string` | `""` | Comma-separated account priority list for `fill-first` mode |
+| `model_accounts` | `string` | `""` | Restrict models to specific accounts (e.g. `gemini-4-carbon:acc1\|acc2`) |
+| `first_event_hedge` | `string` | `"auto"` | Hedge request timing (`auto` / `off` / duration such as `15s`) |
+| `first_event_hedge_models` | `string` | `"gemini-4-carbon,gemini-4-argon"` | Comma-separated model list where first-event hedging applies |
+| `account_cooldown` | `string` | `"2m"` | Default cooldown duration when an account hits rate limits or transient failures |
+| `session_ttl` | `string` | `"30m"` | Duration to keep multi-turn conversation affinity pinned to the same account |
+| `init_timeout` | `string` | `"20s"` | Timeout for initializing and probing a single account |
+| `model_mapping` | `map[string]string` | `{}` | Custom model alias mappings (e.g. `{"my-gemini": "gemini-4-carbon"}`) |
+| `model_prefix` | `string` | `"gemini-web/"` | Model routing prefix (e.g. `gemini-web/gemini-4-carbon`) |
+| `route_unprefixed_models` | `bool` | `true` | Directly route unprefixed Gemini Web model names (e.g. `gemini-4-carbon`, `gemini-3.1-flash-image`) |
+| `sync_auth_files` | `bool` | `true` | Automatically sync/delete 1-to-1 `gemini-web2api-<id>.json` files under `~/.cli-proxy-api/` on account import/delete |
 
 ---
 
-## 账号登录与导入指南
+## Account Sign-In & Import Guide
 
-启动 CLIProxyAPI 后，插件会**随服务自动启动**（若开启 `guest_enabled` 且未导入账号，还会自动初始化免登录访客会话）。支持以下三种方式管理账号：
+Once CLIProxyAPI starts, the plugin starts automatically (and initializes an anonymous guest session if `guest_enabled` is true and no accounts are imported). Three account management options are supported:
 
-### 方式一：在 ECPA / CPA 控制台直接点击「开始登录」或内置面板启动独立 Chrome
-1. 在 EasyCLIProxyAPI（或 CLIProxyAPI 管理中心）的 **OAuth 登录** 页面或插件内置管理面板（`/v0/resource/plugins/gemini-web2api/accounts`）找到 **`Gemini-Web2API`**，点击 **「开始登录」** 或 **「🌐 启动本机 Chrome 无痕登录」**。
-2. 插件会自动在后台弹出一个**隔离临时目录的本机 Chrome / Edge / Brave 窗口**，登录 `gemini.google.com` 后自动提取凭证并关闭窗口。
+### Option 1: One-Click Login via ECPA / CPA Dashboard or Embedded Console
+1. Open the **OAuth Login** page in EasyCLIProxyAPI (or CLIProxyAPI Management Center) or the embedded console (`/v0/resource/plugins/gemini-web2api/accounts`), find **`Gemini-Web2API`**, and click **"Start Login"** or **"🌐 Launch Local Chrome Incognito Login"**.
+2. An isolated local Chrome / Edge / Brave incognito window opens using a temporary profile directory; once you sign in to `gemini.google.com`, credentials are captured and the window closes automatically.
 
-### 方式二：手动粘贴 Cookie / StorageState 导入（适用于远程服务器）
-在插件内置管理面板中粘贴包含 `SAPISID` 与 `__Secure-1PSID` 的浏览器请求头 Cookie 字符串、Cookie-Editor JSON 数组、Netscape `cookies.txt` 或 Playwright `storage-state.json` 内容，点击 **「导入 Cookie / StorageState 账户」**。
+### Option 2: Paste Cookie / StorageState Import (for Headless / Remote Servers)
+In the embedded console, paste a browser `Cookie` request header containing `SAPISID` and `__Secure-1PSID`, Cookie-Editor JSON array, Netscape `cookies.txt`, or Playwright `storage-state.json`, and click **"Import Cookie / StorageState Account"**.
 
-### 方式三：免登录访客会话（Guest Session）
-开启 `guest_enabled: true` 时，插件会自动维护一个免登录访客会话（`guest`），也可在内置管理面板随时点击 **「重启访客」** 或 **「停止访客」**。
+### Option 3: Keyless Guest Session
+When `guest_enabled: true`, the plugin maintains an anonymous `guest` session automatically. You can click **"Relaunch Guest"** or **"Stop Guest"** at any time in the embedded console.
+
 ---
 
-## 调用示例
+## Usage Examples
 
 ```bash
-# 调用 Gemini 4 Carbon 对话模型
+# Call Gemini 4 Carbon chat model
 curl http://127.0.0.1:8317/v1/chat/completions \
   -H "Authorization: Bearer YOUR_CPA_API_KEY" \
   -H "Content-Type: application/json" \
@@ -172,7 +173,7 @@ curl http://127.0.0.1:8317/v1/chat/completions \
     "stream": true
   }'
 
-# 使用 gemini-web/ 前缀显式指定路由到 Gemini-Web2API 插件
+# Explicitly route to Gemini-Web2API using the gemini-web/ prefix
 curl http://127.0.0.1:8317/v1/chat/completions \
   -H "Authorization: Bearer YOUR_CPA_API_KEY" \
   -H "Content-Type: application/json" \
@@ -185,8 +186,8 @@ curl http://127.0.0.1:8317/v1/chat/completions \
 
 ---
 
-## 开源协议 (License)
+## License
 
-本项目基于 **[MIT License](./LICENSE)** 开源：
-- 原项目版权归属于 **[Mag1cFall/Gemini-Web2API](https://github.com/Mag1cFall/Gemini-Web2API)** (`Copyright (c) 2026 Mag1cFall`)。
-- CLIProxyAPI 插件适配层版权归属于 `Copyright (c) 2026 jianli9158`。
+Released under the **[MIT License](./LICENSE)**:
+- Original project copyright: **[Mag1cFall/Gemini-Web2API](https://github.com/Mag1cFall/Gemini-Web2API)** (`Copyright (c) 2026 Mag1cFall`).
+- CLIProxyAPI native plugin port copyright: `Copyright (c) 2026 jianli9158`.

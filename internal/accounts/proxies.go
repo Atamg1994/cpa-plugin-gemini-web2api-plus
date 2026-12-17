@@ -15,10 +15,10 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/proxypool"
 )
 
-// proxyCheckInterval 是定时检测代理池的间隔
+// proxyCheckInterval is the interval for periodic proxy pool checks.
 const proxyCheckInterval = 5 * time.Minute
 
-// accountProxy 返回账号实际使用的代理与来源：固定代理优先，direct 表示直连，否则从代理池分配
+// accountProxy returns the proxy actually used by an account and its source: fixed proxy takes precedence, "direct" means direct connection, otherwise assigned from the proxy pool.
 func (m *Manager) accountProxy(account auth.LoadedAccount) (string, string) {
 	switch fixed := fixedProxy(account); fixed {
 	case "":
@@ -33,7 +33,7 @@ func (m *Manager) accountProxy(account auth.LoadedAccount) (string, string) {
 	}
 }
 
-// poolProxy 返回代理池为 id 分配的代理与来源，代理池为空时返回系统代理
+// poolProxy returns the proxy assigned by the pool for id and its source, or the system proxy if the pool is empty.
 func (m *Manager) poolProxy(id string) (string, string) {
 	if m.proxies.Empty() {
 		return proxypool.System(), "system"
@@ -41,7 +41,7 @@ func (m *Manager) poolProxy(id string) (string, string) {
 	return m.proxies.Assign(id), "pool"
 }
 
-// fixedProxy 返回账号状态中的固定代理
+// fixedProxy returns the fixed proxy from the account state.
 func fixedProxy(account auth.LoadedAccount) string {
 	if account.File == nil {
 		return ""
@@ -49,12 +49,12 @@ func fixedProxy(account auth.LoadedAccount) string {
 	return strings.TrimSpace(account.File.Metadata().Proxy)
 }
 
-// importProxy 返回导入时没有指定账号代理的请求使用的代理
+// importProxy returns the proxy used for import requests when no account proxy is specified.
 func (m *Manager) importProxy() string {
 	return m.proxies.Pick()
 }
 
-// requestProxyCheck 请求立即检测代理池，已有待处理的请求时忽略
+// requestProxyCheck requests an immediate proxy pool check; ignored if a check is already pending.
 func (m *Manager) requestProxyCheck() {
 	select {
 	case m.proxyCheck <- struct{}{}:
@@ -62,7 +62,7 @@ func (m *Manager) requestProxyCheck() {
 	}
 }
 
-// watchProxies 启动后立即检测代理池，之后按间隔或收到请求时检测，直到服务停止
+// watchProxies checks the proxy pool immediately on startup, then checks on interval or on request until the service stops.
 func (m *Manager) watchProxies() {
 	ticker := time.NewTicker(proxyCheckInterval)
 	defer ticker.Stop()
@@ -77,7 +77,7 @@ func (m *Manager) watchProxies() {
 	}
 }
 
-// CheckProxies 检测未处于人机验证停用期的代理池，把绑定在不可用代理上的账号与访客会话改绑到可用代理并重新初始化，返回检测后的状态；探测本身遇到人机验证拦截时停用该代理并冷却仍经该出口的账号
+// CheckProxies checks proxies in the pool not currently in a captcha block period, reassigns accounts and the guest session bound to unavailable proxies to healthy ones and reinitializes them, and returns the post-check status; if probing hits a captcha block, the proxy is blocked and accounts still using that exit are put on cooldown.
 func (m *Manager) CheckProxies(ctx context.Context) []proxypool.Status {
 	var blocked []string
 	var mu sync.Mutex
@@ -86,7 +86,7 @@ func (m *Manager) CheckProxies(ctx context.Context) []proxypool.Status {
 		if errors.Is(err, gemini.ErrCaptcha) {
 			until := time.Now().Add(balancer.CaptchaCooldown)
 			m.proxies.Block(proxyURL, until)
-			logging.Warn(logging.SourceService, "代理探测被人机验证拦截，暂停使用", "出口", proxypool.Redact(proxyURL), "恢复时间", until)
+			logging.Warn(logging.SourceService, "proxy probe blocked by captcha, suspending proxy", "exit", proxypool.Redact(proxyURL), "resumeAt", until)
 			mu.Lock()
 			blocked = append(blocked, proxyURL)
 			mu.Unlock()
@@ -95,7 +95,7 @@ func (m *Manager) CheckProxies(ctx context.Context) []proxypool.Status {
 	})
 	for _, status := range m.proxies.Status() {
 		if !status.Healthy {
-			logging.Warn(logging.SourceService, "代理不可用", "代理", status.URL, "原因", status.Error)
+			logging.Warn(logging.SourceService, "proxy unavailable", "proxy", status.URL, "reason", status.Error)
 		}
 	}
 	m.moveAccounts(moved)
@@ -105,7 +105,7 @@ func (m *Manager) CheckProxies(ctx context.Context) []proxypool.Status {
 	return m.proxies.Status()
 }
 
-// moveAccounts 并行为账号与访客会话重新分配代理池中的代理，代理有变化的以新代理重新初始化
+// moveAccounts concurrently reassigns proxies from the pool for accounts and the guest session, reinitializing any whose proxy changed.
 func (m *Manager) moveAccounts(ids []string) {
 	var wait sync.WaitGroup
 	for _, id := range ids {
@@ -122,10 +122,10 @@ func (m *Manager) moveAccounts(ids []string) {
 	wait.Wait()
 }
 
-// handleCaptcha 在账号被人机验证页拦截后停用它的出口 balancer.CaptchaCooldown：出口来自代理池且还有其他可用代理时，绑定该出口的账号与访客会话改用其他代理，仍经该出口的账号冷却到同一时刻
+// handleCaptcha suspends an account's exit for balancer.CaptchaCooldown after a captcha block: if the exit is from the pool and other healthy proxies exist, bound accounts and the guest session switch to another proxy, while accounts still using that exit cool down until the same time.
 func (m *Manager) handleCaptcha(accountID string, proxy string, pooled bool) {
 	until := time.Now().Add(balancer.CaptchaCooldown)
-	logging.Warn(accountID, "出口被人机验证拦截，暂停使用", "出口", cmp.Or(proxypool.Redact(proxy), "直连"), "恢复时间", until)
+	logging.Warn(accountID, "exit blocked by captcha, suspending", "exit", cmp.Or(proxypool.Redact(proxy), "direct"), "resumeAt", until)
 	if pooled {
 		if moved := m.proxies.Block(proxy, until); len(moved) > 0 {
 			m.moveAccounts(moved)
@@ -134,12 +134,12 @@ func (m *Manager) handleCaptcha(accountID string, proxy string, pooled bool) {
 	m.pool.CoolExit(proxy, until)
 }
 
-// ProxyStatus 返回代理池中每个代理的状态
+// ProxyStatus returns the status of each proxy in the pool.
 func (m *Manager) ProxyStatus() []proxypool.Status {
 	return m.proxies.Status()
 }
 
-// rebind 为从代理池分配代理的账号重新分配，代理有变化时以新代理重新初始化
+// rebind reassigns a proxy from the pool for an account using pooled proxies, reinitializing if the proxy changed.
 func (m *Manager) rebind(accountID string) {
 	defer m.operate(accountID)()
 	m.mu.Lock()
@@ -157,11 +157,11 @@ func (m *Manager) rebind(accountID string) {
 		return
 	}
 	stopped.account.ProxyURL, _ = m.accountProxy(stopped.account)
-	logging.Info(accountID, "账号代理切换", "原代理", cmp.Or(proxypool.Redact(previous), "直连"), "新代理", cmp.Or(proxypool.Redact(stopped.account.ProxyURL), "直连"))
+	logging.Info(accountID, "account proxy switched", "from", cmp.Or(proxypool.Redact(previous), "direct"), "to", cmp.Or(proxypool.Redact(stopped.account.ProxyURL), "direct"))
 	_ = m.restart(stopped.account)
 }
 
-// relaunchGuest 以重新分配的代理与当前设置替换访客客户端并等待首轮初始化结束，期间原访客客户端照常处理请求
+// relaunchGuest replaces the guest client with the reassigned proxy and current settings and waits for its first init round to finish while the previous guest client continues serving requests.
 func (m *Manager) relaunchGuest() {
 	m.guestMu.Lock()
 	defer m.guestMu.Unlock()

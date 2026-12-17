@@ -12,7 +12,7 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
 )
 
-// StateCookie 表示 Playwright storage-state 中的 Cookie
+// StateCookie represents a cookie in Playwright storage-state format.
 type StateCookie struct {
 	Name     string  `json:"name"`
 	Value    string  `json:"value"`
@@ -24,34 +24,34 @@ type StateCookie struct {
 	SameSite string  `json:"sameSite,omitempty"`
 }
 
-// ImportSource 记录认证状态的浏览器来源
+// ImportSource records the browser origin of the auth state.
 type ImportSource struct {
 	Browser string `json:"browser,omitempty"`
 	Profile string `json:"profile,omitempty"`
 }
 
-// OAuthMaterial 保存无需再次读取浏览器的续签材料
+// OAuthMaterial holds renewal material that avoids re-reading the browser.
 type OAuthMaterial struct {
 	GaiaID            string `json:"gaiaId"`
 	RefreshToken      string `json:"refreshToken"`
 	WrappedBindingKey []byte `json:"wrappedBindingKey,omitempty"`
 }
 
-// BoundSession 保存 OAuthMultilogin 登记的 Google DBSC 会话参数
+// BoundSession stores Google DBSC session parameters registered via OAuthMultilogin.
 type BoundSession struct {
 	ID          string   `json:"id"`
 	RefreshURL  string   `json:"refreshUrl"`
 	Credentials []string `json:"credentials"`
 }
 
-// Metadata 保存账号固定身份
+// Metadata holds the account's fixed identity.
 type Metadata struct {
 	ID       string       `json:"id"`
 	Proxy    string       `json:"proxy,omitempty"`
 	Source   ImportSource `json:"source,omitempty"`
 	Language string       `json:"language,omitempty"`
 	AuthUser int          `json:"authUser,omitempty"`
-	// Chrome 是账号绑定的 Chrome 主版本，生成、轮换与续签请求都以该版本的身份发出
+	// Chrome is the Chrome major version bound to the account; generate, rotate, and renewal requests impersonate this version.
 	Chrome         int            `json:"chrome,omitempty"`
 	OAuth          *OAuthMaterial `json:"oauth,omitempty"`
 	BoundSession   *BoundSession  `json:"boundSession,omitempty"`
@@ -59,34 +59,34 @@ type Metadata struct {
 	Disabled       bool           `json:"disabled,omitempty"`
 }
 
-// StorageState 是兼容 Playwright 的认证状态文件
+// StorageState is a Playwright-compatible auth state file.
 type StorageState struct {
 	Cookies  []StateCookie     `json:"cookies"`
 	Origins  []json.RawMessage `json:"origins"`
 	Metadata Metadata          `json:"geminiWeb2api"`
 }
 
-// LoadedAccount 是服务启动使用的账号配置
+// LoadedAccount is the account configuration used at service startup.
 type LoadedAccount struct {
 	ID           string
 	ProxyURL     string
 	Source       gemini.AccountSource
 	OAuth        *OAuthMaterial
 	BoundSession *BoundSession
-	// Profile 为 Chrome 导入的 Profile 目录名，Cookie Header 导入时为空
+	// Profile is the Chrome profile directory name for Chrome imports, or empty for Cookie header imports.
 	Profile  string
 	Disabled bool
 	File     *File
 }
 
-// File 管理一个可原子写回的认证状态文件
+// File manages an auth state file that can be atomically written back.
 type File struct {
 	path  string
 	state StorageState
 	mu    sync.Mutex
 }
 
-// LoadFiles 加载全部认证状态文件
+// LoadFiles loads all auth state files.
 func LoadFiles(paths []string) ([]LoadedAccount, error) {
 	expanded, err := expandPaths(paths)
 	if err != nil {
@@ -101,7 +101,7 @@ func LoadFiles(paths []string) ([]LoadedAccount, error) {
 		}
 		account := file.Account()
 		if _, exists := seen[account.ID]; exists {
-			return nil, fmt.Errorf("账号标识 %q 重复", account.ID)
+			return nil, fmt.Errorf("duplicate account ID %q", account.ID)
 		}
 		seen[account.ID] = struct{}{}
 		accounts = append(accounts, account)
@@ -115,7 +115,7 @@ func expandPaths(paths []string) ([]string, error) {
 		path = strings.TrimSpace(path)
 		info, err := os.Stat(path)
 		if err != nil {
-			return nil, fmt.Errorf("读取认证状态路径 %s: %w", path, err)
+			return nil, fmt.Errorf("stat auth state path %s: %w", path, err)
 		}
 		if !info.IsDir() {
 			result = append(result, path)
@@ -128,7 +128,7 @@ func expandPaths(paths []string) ([]string, error) {
 		}
 		entries, err := os.ReadDir(path)
 		if err != nil {
-			return nil, fmt.Errorf("读取认证状态目录 %s: %w", path, err)
+			return nil, fmt.Errorf("read auth state dir %s: %w", path, err)
 		}
 		for _, entry := range entries {
 			if !entry.IsDir() {
@@ -143,23 +143,23 @@ func expandPaths(paths []string) ([]string, error) {
 	return result, nil
 }
 
-// Load 读取一个认证状态文件，账号没有版本池中的 Chrome 版本时按各版本占比分配一个并写回
+// Load reads an auth state file; if the account lacks a Chrome version from the pool, assigns one proportionally and writes it back.
 func Load(path string) (*File, error) {
 	absPath, err := filepath.Abs(strings.TrimSpace(path))
 	if err != nil {
-		return nil, fmt.Errorf("解析认证状态路径 %q: %w", path, err)
+		return nil, fmt.Errorf("resolve auth state path %q: %w", path, err)
 	}
 	data, err := os.ReadFile(absPath)
 	if err != nil {
-		return nil, fmt.Errorf("读取认证状态 %s: %w", absPath, err)
+		return nil, fmt.Errorf("read auth state %s: %w", absPath, err)
 	}
 
 	var state StorageState
 	if err := json.Unmarshal(data, &state); err != nil {
-		return nil, fmt.Errorf("解析认证状态 %s: %w", absPath, err)
+		return nil, fmt.Errorf("parse auth state %s: %w", absPath, err)
 	}
 	if len(state.Cookies) == 0 {
-		return nil, fmt.Errorf("认证状态 %s 没有 Cookie", absPath)
+		return nil, fmt.Errorf("auth state %s has no cookies", absPath)
 	}
 	if state.Origins == nil {
 		state.Origins = []json.RawMessage{}
@@ -185,7 +185,7 @@ func accountIDFromPath(path string) string {
 	return name
 }
 
-// Inherit 让本次导入的 metadata 沿用 path 处已导入账号的停用标记、Chrome 版本、配对续签摘要与未重新填写的固定代理
+// Inherit copies the disabled flag, Chrome version, pairing renewal digest, and unset fixed proxy from an existing account at path into metadata.
 func Inherit(path string, metadata Metadata) Metadata {
 	if previous, err := Load(path); err == nil {
 		metadata.Disabled = previous.state.Metadata.Disabled
@@ -196,17 +196,17 @@ func Inherit(path string, metadata Metadata) Metadata {
 	return metadata
 }
 
-// New 创建一个待写入的认证状态文件
+// New creates a pending auth state file ready to be written.
 func New(path string, state StorageState) (*File, error) {
 	absPath, err := filepath.Abs(strings.TrimSpace(path))
 	if err != nil {
-		return nil, fmt.Errorf("解析认证状态路径 %q: %w", path, err)
+		return nil, fmt.Errorf("resolve auth state path %q: %w", path, err)
 	}
 	if len(state.Cookies) == 0 {
-		return nil, fmt.Errorf("认证状态没有 Cookie")
+		return nil, fmt.Errorf("auth state has no cookies")
 	}
 	if strings.TrimSpace(state.Metadata.ID) == "" {
-		return nil, fmt.Errorf("认证状态缺少账号标识")
+		return nil, fmt.Errorf("auth state is missing account ID")
 	}
 	if state.Origins == nil {
 		state.Origins = []json.RawMessage{}
@@ -214,14 +214,14 @@ func New(path string, state StorageState) (*File, error) {
 	return &File{path: absPath, state: state}, nil
 }
 
-// Write 将当前状态原子写入磁盘
+// Write atomically writes the current state to disk.
 func (f *File) Write() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.writeLocked()
 }
 
-// Account 返回协议客户端使用的账号来源
+// Account returns the account source used by the protocol client.
 func (f *File) Account() LoadedAccount {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -242,19 +242,19 @@ func (f *File) Account() LoadedAccount {
 	}
 }
 
-// Path 返回认证状态文件的绝对路径
+// Path returns the absolute path of the auth state file.
 func (f *File) Path() string {
 	return f.path
 }
 
-// Metadata 返回账号固定身份
+// Metadata returns the account's fixed identity.
 func (f *File) Metadata() Metadata {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.state.Metadata
 }
 
-// SetDisabled 修改账号停用标记并写回
+// SetDisabled updates the account's disabled flag and writes it back.
 func (f *File) SetDisabled(disabled bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -262,7 +262,7 @@ func (f *File) SetDisabled(disabled bool) error {
 	return f.writeLocked()
 }
 
-// SetProxy 修改账号固定代理并写回，空值表示从代理池分配，direct 表示直连
+// SetProxy updates the account's fixed proxy and writes it back; empty string assigns from the pool, and "direct" uses a direct connection.
 func (f *File) SetProxy(proxy string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -270,7 +270,7 @@ func (f *File) SetProxy(proxy string) error {
 	return f.writeLocked()
 }
 
-// SetOAuthAndBound 更新续签材料、DBSC 会话登记与来源 Profile 并写回
+// SetOAuthAndBound updates the renewal material, DBSC session registration, and source profile, and writes them back.
 func (f *File) SetOAuthAndBound(material OAuthMaterial, bound *BoundSession, profile string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -280,7 +280,7 @@ func (f *File) SetOAuthAndBound(material OAuthMaterial, bound *BoundSession, pro
 	return f.writeLocked()
 }
 
-// SetBoundSession 更新 DBSC 会话登记并写回
+// SetBoundSession updates the DBSC session registration and writes it back.
 func (f *File) SetBoundSession(bound *BoundSession) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -288,7 +288,7 @@ func (f *File) SetBoundSession(bound *BoundSession) error {
 	return f.writeLocked()
 }
 
-// SetPairingRenewal 更新远程配对续签凭据摘要并写回
+// SetPairingRenewal updates the remote pairing renewal credential digest and writes it back.
 func (f *File) SetPairingRenewal(digest string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -296,7 +296,7 @@ func (f *File) SetPairingRenewal(digest string) error {
 	return f.writeLocked()
 }
 
-// SaveCookies 更新 Cookie 并原子写回认证状态
+// SaveCookies updates the cookies and atomically writes the auth state back.
 func (f *File) SaveCookies(cookies []gemini.Cookie) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -306,41 +306,41 @@ func (f *File) SaveCookies(cookies []gemini.Cookie) error {
 
 func (f *File) writeLocked() error {
 	if err := os.MkdirAll(filepath.Dir(f.path), 0o700); err != nil {
-		return fmt.Errorf("创建认证状态目录: %w", err)
+		return fmt.Errorf("create auth state dir: %w", err)
 	}
 	data, err := json.MarshalIndent(f.state, "", "  ")
 	if err != nil {
-		return fmt.Errorf("编码认证状态: %w", err)
+		return fmt.Errorf("encode auth state: %w", err)
 	}
 	data = append(data, '\n')
 	temp, err := os.CreateTemp(filepath.Dir(f.path), ".auth-state-*.json")
 	if err != nil {
-		return fmt.Errorf("创建认证状态临时文件: %w", err)
+		return fmt.Errorf("create temp auth state file: %w", err)
 	}
 	tempPath := temp.Name()
 	defer os.Remove(tempPath)
 	if err := temp.Chmod(0o600); err != nil {
 		temp.Close()
-		return fmt.Errorf("设置认证状态权限: %w", err)
+		return fmt.Errorf("set auth state permissions: %w", err)
 	}
 	if _, err := temp.Write(data); err != nil {
 		temp.Close()
-		return fmt.Errorf("写入认证状态: %w", err)
+		return fmt.Errorf("write auth state: %w", err)
 	}
 	if err := temp.Sync(); err != nil {
 		temp.Close()
-		return fmt.Errorf("同步认证状态: %w", err)
+		return fmt.Errorf("sync auth state: %w", err)
 	}
 	if err := temp.Close(); err != nil {
-		return fmt.Errorf("关闭认证状态: %w", err)
+		return fmt.Errorf("close auth state: %w", err)
 	}
 	if err := replaceFile(tempPath, f.path); err != nil {
-		return fmt.Errorf("替换认证状态 %s: %w", f.path, err)
+		return fmt.Errorf("replace auth state %s: %w", f.path, err)
 	}
 	return nil
 }
 
-// GeminiCookies 把认证状态中的 Cookie 转为协议客户端使用的 Cookie
+// GeminiCookies converts auth state cookies into protocol client cookies.
 func GeminiCookies(cookies []StateCookie) []gemini.Cookie {
 	result := make([]gemini.Cookie, 0, len(cookies))
 	for _, cookie := range cookies {
@@ -352,7 +352,7 @@ func GeminiCookies(cookies []StateCookie) []gemini.Cookie {
 	return result
 }
 
-// StateCookies 把协议客户端的 Cookie 转为认证状态中的 Cookie
+// StateCookies converts protocol client cookies into auth state cookies.
 func StateCookies(cookies []gemini.Cookie) []StateCookie {
 	result := make([]StateCookie, 0, len(cookies))
 	for _, cookie := range cookies {

@@ -19,20 +19,20 @@ import (
 
 const maxProtocolFrameSize = 64 * 1024 * 1024
 
-// errStreamEnded 表示生成流在结束帧前被服务端关闭
-var errStreamEnded = errors.New("官网的回答在结束前中断")
+// errStreamEnded indicates the generation stream was closed by the server before the end frame.
+var errStreamEnded = errors.New("Gemini Web response interrupted before completion")
 
-// ErrConversationLost 表示续接的网页会话在上游已不存在：上游在新会话中作答或返回 1097
-var ErrConversationLost = errors.New("Gemini Web 网页会话已失效")
+// ErrConversationLost indicates the continued web conversation no longer exists upstream (replied in a new conversation or returned 1097).
+var ErrConversationLost = errors.New("Gemini Web conversation has expired")
 
-// FrameDecoder 将 Google 累计帧转换为唯一规范事件流
+// FrameDecoder converts cumulative Google frames into a deduplicated normalized event stream.
 type FrameDecoder struct {
 	texts       map[int]string
 	emittedText map[int]string
 	thoughts    map[int]string
 	codes       map[codeEventKey]codeSnapshot
 	citations   map[int][]Citation
-	// markerCitations 是各候选正文中引用标记指向的网页来源
+	// markerCitations maps candidate indices to web sources referenced by inline citation markers.
 	markerCitations map[int][]Citation
 	imageProgress   Phase
 	media           map[string]struct{}
@@ -41,15 +41,15 @@ type FrameDecoder struct {
 	sawComplete     bool
 	sawError        bool
 	sawEnd          bool
-	// background 表示生成流以后台生成记录或运行中的 Task 状态结束，成品由 hNvQHb 读取
+	// background indicates the stream ended as a background generation record or running Task state; the final output is fetched via hNvQHb.
 	background bool
-	// awaitIncomplete 表示生成流没有完成的候选时按后台生成处理，用于 Deep Research 计划轮
+	// awaitIncomplete treats a stream with no completed candidates as background generation (used for the Deep Research plan turn).
 	awaitIncomplete bool
-	// continuedCID 是本轮续接的网页会话 ID，新会话为空
+	// continuedCID is the web conversation ID being continued in this turn, or empty for a new conversation.
 	continuedCID string
-	// researchConfirm 为 Deep Research 计划卡片上确认按钮的文字
+	// researchConfirm holds the confirm button label from the Deep Research plan card.
 	researchConfirm string
-	// heartbeat 在收到上游等待心跳帧 [{"37":[n]}] 时调用
+	// heartbeat is invoked upon receiving an upstream keepalive heartbeat frame [{"37":[n]}].
 	heartbeat func()
 }
 
@@ -68,21 +68,21 @@ type codeSnapshot struct {
 	Complete bool
 }
 
-// NewFrameDecoder 创建独立的单响应解码器
+// NewFrameDecoder creates an isolated decoder for a single response.
 func NewFrameDecoder() *FrameDecoder {
 	decoder := &FrameDecoder{}
 	decoder.reset()
 	return decoder
 }
 
-// begin 为新一轮回答重置解码状态
+// begin resets decoder state for a new response turn.
 func (d *FrameDecoder) begin(state *ConversationState) {
 	d.reset()
 	d.lastSession = state.Snapshot()
 	d.continuedCID = d.lastSession.CID
 }
 
-// Decode 依次解析 records 给出的生成流记录并原子更新会话状态
+// Decode parses stream records produced by records in order and atomically updates conversation state.
 func (d *FrameDecoder) Decode(records func(yield func(streamRecord) error) error, state *ConversationState, emit func(Event) error) error {
 	d.begin(state)
 
@@ -92,7 +92,7 @@ func (d *FrameDecoder) Decode(records func(yield func(streamRecord) error) error
 		case record.bardCode != 0:
 			protocolErr = bardProtocolError(record.bardCode)
 			if record.bardCode == 1097 && d.continuedCID != "" {
-				protocolErr = conversationLostError(fmt.Sprintf("续接的网页会话 %s 已在 Gemini Web 中失效 (1097)", d.continuedCID))
+				protocolErr = conversationLostError(fmt.Sprintf("continued web conversation %s has expired in Gemini Web (1097)", d.continuedCID))
 			}
 			d.sawError = true
 			return emit(Event{Kind: EventError, Err: protocolErr, FinishReason: FinishError})
@@ -134,7 +134,7 @@ func (d *FrameDecoder) Decode(records func(yield func(streamRecord) error) error
 	return nil
 }
 
-// isHeartbeat 判断载荷是否为上游生成期间约每 60 s 一帧的等待心跳 [{"37":[n]}]
+// isHeartbeat reports whether payload is an upstream wait heartbeat frame [{"37":[n]}] (~every 60s during generation).
 func isHeartbeat(payload []any) bool {
 	if len(payload) != 1 {
 		return false
@@ -147,7 +147,7 @@ func isHeartbeat(payload []any) bool {
 	return ok && len(fields) == 1
 }
 
-// decodeTurn 解析 hNvQHb 读取到的已完成回答，只输出解码器此前未输出的正文
+// decodeTurn parses a completed turn fetched via hNvQHb, emitting only text not yet emitted by the decoder.
 func (d *FrameDecoder) decodeTurn(payload []any, state *ConversationState, emit func(Event) error) error {
 	if err := d.decodePayload(payload, state, emit); err != nil {
 		return err
@@ -155,10 +155,10 @@ func (d *FrameDecoder) decodeTurn(payload []any, state *ConversationState, emit 
 	return d.finish(state, emit)
 }
 
-// finish 在回答结束时发布剩余正文与结束原因
+// finish flushes remaining text and emits the completion event with finish reason.
 func (d *FrameDecoder) finish(state *ConversationState, emit func(Event) error) error {
 	if !d.sawComplete && !d.sawError {
-		return retryableProtocolError("官网的回答没有完成就结束了", nil)
+		return retryableProtocolError("Gemini Web response ended before completion", nil)
 	}
 	for candidateIndex := range d.texts {
 		if err := d.flushText(candidateIndex, emit); err != nil {
@@ -172,34 +172,34 @@ func (d *FrameDecoder) finish(state *ConversationState, emit func(Event) error) 
 	return emit(Event{Kind: EventDone, FinishReason: finish, Session: state.Snapshot()})
 }
 
-// bardProtocolError 把 BardErrorInfo 错误码映射为公开状态与重试策略
+// bardProtocolError maps a BardErrorInfo error code to public HTTP status and retry policy.
 func bardProtocolError(code int) *ProtocolError {
 	err := &ProtocolError{HTTPStatus: 502, Code: code, Retryable: true}
 	switch code {
 	case 1037:
 		err.HTTPStatus = 429
-		err.Message = "Gemini Web 账号的当前模型用量已达上限 (1037)"
+		err.Message = "Gemini Web account has reached the usage limit for this model (1037)"
 	case 1050:
 		err.HTTPStatus = 400
 		err.Retryable = false
-		err.Message = "Gemini Web 模型与会话历史不一致 (1050)"
+		err.Message = "Gemini Web model is incompatible with conversation history (1050)"
 	case 1052:
 		err.Retryable = false
-		err.Message = "Gemini Web 拒绝了模型请求头，模型暂不可用或协议已变化 (1052)"
+		err.Message = "Gemini Web rejected the model request header; model temporarily unavailable or protocol changed (1052)"
 	case 1095:
 		err.HTTPStatus = 429
-		err.Message = "Gemini Web 暂时限制了该账号的请求频率 (1095)"
+		err.Message = "Gemini Web temporarily rate-limited this account (1095)"
 	case 1060:
 		err.HTTPStatus = 403
-		err.Message = "Google 暂时限制了当前出口 IP (1060)"
+		err.Message = "Google temporarily restricted the current egress IP (1060)"
 	case 1100:
 		err.HTTPStatus = 400
 		err.Retryable = false
-		err.Message = "Gemini Web 无法读取请求中的附件，例如附件为 0 字节 (1100)"
+		err.Message = "Gemini Web could not read an attachment in the request, e.g., a 0-byte file (1100)"
 	case 1152, 1185:
-		err.Message = fmt.Sprintf("Gemini Web 本轮回答在官网侧失败 (%d)", code)
+		err.Message = fmt.Sprintf("Gemini Web failed to generate this turn upstream (%d)", code)
 	default:
-		err.Message = fmt.Sprintf("Gemini Web 返回错误码 %d", code)
+		err.Message = fmt.Sprintf("Gemini Web returned error code %d", code)
 	}
 	return err
 }
@@ -221,7 +221,7 @@ func (d *FrameDecoder) reset() {
 	d.background = false
 }
 
-// conversationLostError 返回续接的网页会话已失效的 409 错误
+// conversationLostError returns a 409 error indicating the continued web conversation has expired.
 func conversationLostError(message string) *ProtocolError {
 	return &ProtocolError{HTTPStatus: 409, Message: message, Cause: ErrConversationLost}
 }
@@ -229,7 +229,7 @@ func conversationLostError(message string) *ProtocolError {
 func (d *FrameDecoder) decodePayload(payload []any, state *ConversationState, emit func(Event) error) error {
 	session := d.sessionFromPayload(payload, state.Snapshot())
 	if d.continuedCID != "" && session.CID != d.continuedCID {
-		return conversationLostError(fmt.Sprintf("续接的网页会话 %s 已在 Gemini Web 中失效，上游在新会话 %s 中作答", d.continuedCID, session.CID))
+		return conversationLostError(fmt.Sprintf("continued web conversation %s has expired in Gemini Web; upstream replied in new conversation %s", d.continuedCID, session.CID))
 	}
 	if session != d.lastSession {
 		state.Update(session)
@@ -383,7 +383,7 @@ func (d *FrameDecoder) decodeContent(candidate []any, candidateIndex int, emit f
 	raw, _ := stringAt(candidate, 1, 0)
 	text, codes, citations := visibleContent(candidate, raw)
 	if documentChipPattern.MatchString(text) {
-		return retryableProtocolError("官网的回答已完成，但缺少其中的文档内容（Deep Research 报告或 Canvas 文档）", nil)
+		return retryableProtocolError("Gemini Web response completed, but document content (Deep Research report or Canvas document) is missing", nil)
 	}
 	d.markerCitations[candidateIndex] = citations
 	seen := make(map[codeEventKey]struct{}, len(codes))
@@ -432,10 +432,10 @@ func (d *FrameDecoder) decodeContent(candidate []any, candidateIndex int, emit f
 	return nil
 }
 
-// transcriptEnd 是提示词转录的轮次结束标记，模型有时在回答末尾仿写
+// transcriptEnd is the prompt transcript turn-end marker that models sometimes echo at the end of a reply.
 const transcriptEnd = "<|im_end|>"
 
-// trimTranscriptEnd 去掉回答末尾的轮次结束标记及其尚未写完的开头
+// trimTranscriptEnd strips the turn-end marker and any incomplete prefix of it from the end of a reply.
 func trimTranscriptEnd(text string) string {
 	for size := len(transcriptEnd); size > 1; size-- {
 		if strings.HasSuffix(text, transcriptEnd[:size]) {
@@ -445,7 +445,7 @@ func trimTranscriptEnd(text string) string {
 	return text
 }
 
-// visibleContent 把候选正文原文 raw 转为输出的正文与代码块，返回正文、代码块与引用标记指向的网页来源，代码块偏移为它在正文中的 rune 位置
+// visibleContent converts raw candidate text into visible output text, code execution blocks, and web sources referenced by inline citation markers; code block offsets are rune positions in the output text.
 func visibleContent(candidate []any, raw string) (string, []codeSnapshot, []Citation) {
 	raw = stripFollowUps(expandImageResults(candidate, renderWidgets(candidate, stripContentCards(candidate, raw))))
 	tables := citationTables(candidate)
@@ -537,7 +537,7 @@ func (d *FrameDecoder) decodeMedia(candidate []any, candidateIndex int, session 
 	return nil
 }
 
-// emitGeneratedFile 发布视频与音乐条目中的成品文件，下载地址为条目链接列表的第 2 项，视频的第 1 项为缩略图
+// emitGeneratedFile emits finished video and music files; the download URL is index 2 of the item's link list (index 1 is the thumbnail for videos).
 func (d *FrameDecoder) emitGeneratedFile(candidate []any, candidateIndex int, mediaType MediaType, file any, placeholder string, emit func(Event) error) error {
 	mediaURL, _ := stringAt(file, 7, 1)
 	fileName, _ := stringAt(file, 2)
@@ -573,7 +573,7 @@ func isGeneratedImagePlaceholder(value string) bool {
 
 var (
 	structuredCodePattern = regexp.MustCompile("(?m)^```([^?`\\r\\n]*)\\?(code_reference|code_stdout|code_stderr)&code_event_index=(\\d+)\\r?\\n")
-	// generatedImageTagPattern 匹配正文中标出生成图片位置的图片标记，第 1 组为占位地址去掉 http://googleusercontent.com/ 的部分
+	// generatedImageTagPattern matches generated image tags in text; group 1 is the placeholder path after stripping http://googleusercontent.com/.
 	generatedImageTagPattern = regexp.MustCompile(`<Image alt="[^"]*" src="(image_generation_content/\d+)"/>`)
 	artifactPattern          = regexp.MustCompile("(?m)^(?:https?://googleusercontent\\.com/(?:image_generation_content|generated_video_content|generated_music_content)/\\S+|" + generatedImageTagPattern.String() + ")\\s*")
 	generatedVideoPattern    = regexp.MustCompile(`https?://googleusercontent\.com/generated_video_content/\S+`)
@@ -625,7 +625,7 @@ func parseStructuredContent(raw string) (string, []codeSnapshot) {
 	return normalizeSnapshot(stripArtifacts(text.String())), codes
 }
 
-// stripArtifacts 去掉正文中的生成内容占位行与生成图片标记
+// stripArtifacts removes generated-content placeholder lines and generated image tags from body text.
 func stripArtifacts(text string) string {
 	if !strings.Contains(text, "googleusercontent.com/") && !strings.Contains(text, "<Image alt=") {
 		return text
@@ -712,7 +712,7 @@ func hasJSPBValue(value any) bool {
 	}
 }
 
-// stripContentCards 去掉正文中富内容第 28 项列出数据的卡片占位链接及其后的换行，官网在该位置显示天气等卡片
+// stripContentCards removes card placeholder links listed in rich content slot 28 and any trailing newline, where the web UI renders weather and similar cards.
 func stripContentCards(candidate []any, raw string) string {
 	cards, _ := richContentField(candidate, 27)
 	first, _ := valueAt(cards, 0)
@@ -729,13 +729,13 @@ func stripContentCards(candidate []any, raw string) string {
 	return strings.NewReplacer(pairs...).Replace(raw)
 }
 
-// imageTagPattern 匹配正文中网页图片检索结果的图片标记
+// imageTagPattern matches web image search result tags in body text.
 var imageTagPattern = regexp.MustCompile(`<Image\s[^>]*/>`)
 
-// imageAttributePattern 匹配图片标记中的一个属性
+// imageAttributePattern matches a single attribute inside an image tag.
 var imageAttributePattern = regexp.MustCompile(`(\w+)="([^"]*)"`)
 
-// expandImageResults 把正文中的图片轮播标记换成富内容第 2 项列出的网页图片，每张图片写为链接到来源页的 Markdown 图片
+// expandImageResults replaces image carousel tags with web images from rich content slot 2, formatting each as a Markdown image linked to its source page.
 func expandImageResults(candidate []any, raw string) string {
 	if !strings.Contains(raw, "<Image") {
 		return raw
@@ -772,16 +772,16 @@ func expandImageResults(candidate []any, raw string) string {
 	})
 }
 
-// followUpPattern 匹配官网渲染为追问按钮的 FollowUp、Elicitation 标记与 ElicitationsGroup 标记组
+// followUpPattern matches FollowUp, Elicitation, and ElicitationsGroup tags rendered as follow-up buttons on the web UI.
 var followUpPattern = regexp.MustCompile(`(?s)<(?:FollowUp|Elicitation)\s[^>]*/>\n?|<ElicitationsGroup[\s>].*?</ElicitationsGroup>\n?`)
 
-// followUpStartPattern 匹配追问标记的开头
+// followUpStartPattern matches the start of a follow-up tag.
 var followUpStartPattern = regexp.MustCompile(`<(?:FollowUp|Elicitation)\s|<ElicitationsGroup[\s>]`)
 
-// followUpTags 是追问标记的开头，正文末尾是其前缀的片段可能是标记的开始
+// followUpTags lists follow-up tag prefixes; a trailing fragment matching a prefix may be the start of a tag.
 var followUpTags = []string{"<FollowUp ", "<Elicitation ", "<ElicitationsGroup "}
 
-// stripFollowUps 去掉代码以外官网渲染为追问按钮的标记，尚未写完的标记从开头起截去，正文末尾可能是标记开始的片段一并去掉
+// stripFollowUps removes follow-up tags outside code, truncating incomplete tags from their start and trimming any trailing prefix of a tag start.
 func stripFollowUps(raw string) string {
 	if !strings.Contains(raw, "<FollowUp") && !strings.Contains(raw, "<Elicitation") {
 		last := strings.LastIndexByte(raw, '<')
@@ -806,16 +806,16 @@ func stripFollowUps(raw string) string {
 	return raw
 }
 
-// documentChipPattern 匹配正文中 Canvas 文档的占位链接
+// documentChipPattern matches Canvas document placeholder links in body text.
 var documentChipPattern = regexp.MustCompile(`http://googleusercontent\.com/immersive_entry_chip/\d+`)
 
-// researchPlanPattern 匹配正文中 Deep Research 计划卡片的占位链接
+// researchPlanPattern matches Deep Research plan card placeholder links in body text.
 var researchPlanPattern = regexp.MustCompile(`http://googleusercontent\.com/deep_research_confirmation_content/\d+`)
 
-// chameleonMarker 是正文开头官网页面不显示的 Bento 卡片代码块的起始行
+// chameleonMarker is the opening line of hidden Bento card code blocks at the start of the body.
 const chameleonMarker = "```json?chameleon"
 
-// stripChameleon 去掉正文开头的 chameleon 卡片代码块；正文仍可能是该代码块的开头或代码块尚未结束时返回空正文
+// stripChameleon strips a leading chameleon card code block; returns empty text while the body could still be the opening or an unclosed chameleon block.
 func stripChameleon(raw string) string {
 	if strings.HasPrefix(chameleonMarker, raw) {
 		return ""
@@ -830,16 +830,16 @@ func stripChameleon(raw string) string {
 	return strings.TrimLeft(raw[len(chameleonMarker)+end+len("\n```"):], " \r\n")
 }
 
-// citationMarkerBase 是正文中引用标记占位符的起始码位，位于补充私用区
+// citationMarkerBase is the starting code point (Supplementary Private Use Area) for inline citation marker placeholders.
 const citationMarkerBase = 0xF0000
 
-// citationTable 是正文中的一个引用标记与它指向的网页来源
+// citationTable maps an inline citation marker in text to its web sources.
 type citationTable struct {
 	marker  string
 	sources []Citation
 }
 
-// citationTables 返回富内容与 Deep Research 文档第 44 项列出的引用标记，官网把它们渲染为来源标签；指向上传文件的来源没有网页地址，只去掉标记
+// citationTables returns inline citation markers from rich content and Deep Research document slot 44, which the web UI renders as source chips; sources pointing to uploaded files have no web URL, so only the marker is stripped.
 func citationTables(candidate []any) []citationTable {
 	var fields []any
 	if field, ok := richContentField(candidate, 43); ok {
@@ -879,7 +879,7 @@ func citationTables(candidate []any) []citationTable {
 	return tables
 }
 
-// markCitations 把 tables 列出的引用标记换成占位符，占位符码位减去 citationMarkerBase 为标记在 tables 中的下标
+// markCitations replaces markers listed in tables with placeholders whose code point minus citationMarkerBase is the index into tables.
 func markCitations(raw string, tables []citationTable) string {
 	if len(tables) == 0 {
 		return raw
@@ -891,7 +891,7 @@ func markCitations(raw string, tables []citationTable) string {
 	return strings.NewReplacer(pairs...).Replace(raw)
 }
 
-// takeCitations 去掉 text 中的引用占位符，返回正文与各标记的网页来源；引用范围从标记所在段落开头或上一个标记之后的首个文字到标记位置
+// takeCitations strips citation placeholders from text and returns clean text plus web sources; each citation span covers from the start of the marker's paragraph or first non-punctuation/space after the previous marker up to the marker position.
 func takeCitations(text string, tables []citationTable) (string, []Citation) {
 	if len(tables) == 0 {
 		return text, nil
@@ -920,7 +920,7 @@ func takeCitations(text string, tables []citationTable) (string, []Citation) {
 	return string(runes), citations
 }
 
-// expandDocuments 把 Deep Research 计划占位链接换成计划标题与步骤；回答完成后把文档占位链接换成 candidate[30] 的文档内容，没有文档内容的占位链接保留原样，完成前正文截止到第一个文档占位链接
+// expandDocuments replaces Deep Research plan placeholder links with plan title and steps; after completion, replaces document placeholder links with content from candidate[30] (leaving links without content unchanged), and truncates before the first document placeholder until complete.
 func expandDocuments(candidate []any, raw string) string {
 	if strings.Contains(raw, "googleusercontent.com/deep_research_confirmation_content/") {
 		if plan, ok := richContentField(candidate, 55); ok {
@@ -972,13 +972,13 @@ func expandDocuments(candidate []any, raw string) string {
 	})
 }
 
-// autolinkPattern 匹配 Markdown 链接 [文字](地址)，地址中可以有一层成对的括号
+// autolinkPattern matches Markdown links [label](target) allowing one level of balanced parentheses in target.
 var autolinkPattern = regexp.MustCompile(`\[([^\[\]\s]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)`)
 
-// pendingLinkPattern 匹配正文末尾尚未写完的 Markdown 链接
+// pendingLinkPattern matches an incomplete Markdown link at the end of body text.
 var pendingLinkPattern = regexp.MustCompile(`\[[^\[\]\s]*(?:\](?:\((?:[^()\s]|\([^()\s]*\)?)*)?)?$`)
 
-// restoreAutolinks 把围栏代码块以外官网自动改写的 [http 或 https 地址](地址)、[域名路径](https://域名路径) 与 [邮箱](mailto:邮箱) 还原为原文，行内代码中的地址官网同样改写；Markdown 图片 ![文字](地址) 保持原样
+// restoreAutolinks restores auto-linked URLs ([url](url), [host/path](https://host/path), [email](mailto:email)) outside fenced code blocks back to plain text (including inside inline code, which the web frontend also autolinks), while leaving Markdown images ![alt](url) intact.
 func restoreAutolinks(text string) string {
 	if !strings.Contains(text, "](") {
 		return text
@@ -1000,7 +1000,7 @@ func restoreAutolinks(text string) string {
 	})
 }
 
-// autolinked 报告链接是否为官网对文字中地址的自动改写：文字与目标或去掉协议的目标相同，比较时 \/ 视为 /，不计末尾的 /
+// autolinked reports whether a link is a web-frontend autolink of a plain address: label matches target or target without scheme, treating \/ as / and ignoring trailing /.
 func autolinked(label, target string) bool {
 	normal := func(value string) string { return strings.TrimSuffix(strings.ReplaceAll(value, `\/`, "/"), "/") }
 	for _, scheme := range []string{"https://", "http://", "mailto:"} {
@@ -1011,7 +1011,7 @@ func autolinked(label, target string) bool {
 	return false
 }
 
-// pendingLinkStart 返回代码以外正文末尾尚未写完的 Markdown 链接的起点，写完后它可能还原为原文，没有时返回正文长度
+// pendingLinkStart returns the start index of an incomplete Markdown link at the end of text outside code (which might restore to plain text once finished), or len(text) if none.
 func pendingLinkStart(text string) int {
 	tail := strings.LastIndexAny(text, " \t\n\f\r") + 1
 	if strings.IndexByte(text[tail:], '[') < 0 {
@@ -1029,12 +1029,12 @@ func pendingLinkStart(text string) int {
 	return len(text)
 }
 
-// outsideCode 对代码以外的各段正文调用 transform，代码原样保留
+// outsideCode applies transform to each prose segment outside code, leaving code intact.
 func outsideCode(text string, transform func(string) string) string {
 	return transformRanges(text, proseRanges(text), transform)
 }
 
-// transformRanges 对 spans 中的各段文字调用 transform，其余内容原样保留
+// transformRanges applies transform to each text span in spans, leaving all other content intact.
 func transformRanges(text string, spans [][2]int, transform func(string) string) string {
 	var result strings.Builder
 	cursor := 0
@@ -1047,12 +1047,12 @@ func transformRanges(text string, spans [][2]int, transform func(string) string)
 	return result.String()
 }
 
-// proseRanges 返回 Markdown 正文中围栏代码块与行内代码以外的字节区间，未闭合的围栏延伸到正文末尾，未闭合的行内代码延伸到段落末尾
+// proseRanges returns byte ranges outside fenced code blocks and inline code in Markdown text; unclosed fences extend to the end of text and unclosed inline code extends to the end of the paragraph.
 func proseRanges(text string) [][2]int {
 	return markdownRanges(text, true)
 }
 
-// markdownRanges 返回围栏代码块以外的字节区间，inline 为真时同时排除行内代码；inline 为假时按官网的判定，围栏内的任何围栏行都结束代码块
+// markdownRanges returns byte ranges outside fenced code blocks, also excluding inline code when inline is true; when inline is false, any fence line inside a fence closes the block per the web frontend's behavior.
 func markdownRanges(text string, inline bool) [][2]int {
 	var ranges [][2]int
 	prose, fence, ticks := 0, "", 0
@@ -1104,7 +1104,7 @@ func markdownRanges(text string, inline bool) [][2]int {
 	return ranges
 }
 
-// fenceOpening 返回作为围栏代码块开头的行的围栏标记，其他行返回空
+// fenceOpening returns the fence marker if line opens a fenced code block, or empty otherwise.
 func fenceOpening(line string) string {
 	trimmed := strings.TrimLeft(line, " \t")
 	if trimmed == "" || trimmed[0] != '`' && trimmed[0] != '~' {
@@ -1117,14 +1117,14 @@ func fenceOpening(line string) string {
 	return marker
 }
 
-// closesFence 判断行是否结束以 fence 开头的围栏代码块
+// closesFence reports whether line closes a fenced code block opened with fence.
 func closesFence(line string, fence string) bool {
 	trimmed := strings.TrimLeft(line, " \t")
 	rest := strings.TrimLeft(trimmed, fence[:1])
 	return len(trimmed)-len(rest) >= len(fence) && strings.TrimSpace(rest) == ""
 }
 
-// InFencedCode 判断字节位置是否在 Markdown 围栏代码块内，未闭合的围栏延伸到正文末尾
+// InFencedCode reports whether byte position lies inside a Markdown fenced code block (unclosed fences extend to end of text).
 func InFencedCode(text string, position int) bool {
 	fence := ""
 	for start := 0; start <= position; {
@@ -1145,7 +1145,7 @@ func InFencedCode(text string, position int) bool {
 	return fence != ""
 }
 
-// mediaPlaceholderOffset 返回媒体占位链接或指向它的生成图片标记在输出正文中的 rune 位置，两者都没有时返回 -1
+// mediaPlaceholderOffset returns the rune offset in visible output text of the media placeholder URL or generated image tag pointing to it, or -1 if neither is present.
 func mediaPlaceholderOffset(candidate []any, placeholder string) int {
 	if placeholder == "" {
 		return -1
@@ -1189,7 +1189,7 @@ func diffSnapshot(kind EventKind, candidate int, previous, current string) (Even
 	}, true
 }
 
-// commonPrefix 返回两段文本相同前缀的字节长度，结尾落在 UTF-8 字符边界上
+// commonPrefix returns the byte length of the common prefix of left and right, aligned to a UTF-8 rune boundary.
 func commonPrefix(left, right string) int {
 	prefix := 0
 	for prefix < len(left) && prefix < len(right) && left[prefix] == right[prefix] {
@@ -1231,7 +1231,7 @@ func scanProtocolRecords(reader io.Reader, handle func([]any) error) error {
 				}
 				continue
 			}
-			return fmt.Errorf("解析官网回答失败: %w", err)
+			return fmt.Errorf("failed to parse upstream response: %w", err)
 		}
 		pending = nil
 		for _, rawRecord := range frame {
@@ -1244,7 +1244,7 @@ func scanProtocolRecords(reader io.Reader, handle func([]any) error) error {
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return transportProtocolError("接收回答", err)
+		return transportProtocolError("receiving response", err)
 	}
 	return nil
 }
@@ -1260,7 +1260,7 @@ func isCandidate(candidate []any) bool {
 
 var snapshotReplacer = strings.NewReplacer(`\<`, `<`, `\>`, `>`, `\_`, `_`, `\[`, `[`, `\]`, `]`)
 
-// normalizeSnapshot 去掉代码以外正文中的 Markdown 转义
+// normalizeSnapshot removes Markdown escapes in prose outside code.
 func normalizeSnapshot(value string) string {
 	if !strings.Contains(value, `\`) {
 		return value

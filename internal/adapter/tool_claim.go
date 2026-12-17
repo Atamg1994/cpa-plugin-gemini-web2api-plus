@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-// toolQuotaClaims 匹配声称工具调用次数用尽、为零或工具无法调用的句子：用尽、零或否定标记与工具名词出现在同一句
+// toolQuotaClaims matches sentences claiming tool call quota is exhausted, zero, or tools cannot be invoked (exhaustion/zero/negation co-occurring with tool terms in the same sentence)
 var toolQuotaClaims = []*regexp.Regexp{
 	regexp.MustCompile(`(无法|不能|没法|没有办法)[^。！？\n]{0,6}(调用|使用)[^。！？\n]{0,6}工具`),
 	regexp.MustCompile(`(?i)\b(cannot|can't|can not|unable to|no longer able to)\s+(call|use|invoke)\s+(the\s+|any\s+)?tools?\b`),
@@ -20,16 +20,16 @@ var toolQuotaClaims = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)(no|zero|0) (more |remaining )?(tool|function)[ -]?calls? (left|remaining|available)`),
 }
 
-// toolRefusalPredicate 匹配自称无法访问或执行的谓语，否定词与动作之间允许一段不跨分句的状语
+// toolRefusalPredicate matches predicates claiming inability or lack of permission to access or execute, allowing an intra-clause adverbial between negation and action
 var toolRefusalPredicate = regexp.MustCompile(`(?i)(无法|不能|没有办法|没法|不具备|没有权限|无权)[^。！？；，,\n]{0,20}(访问|执行|读取|查看|操作|运行|连接|获取|调用|打开|写入|修改|删除)|\bi (cannot|can't|can not|am unable to|'m unable to|am not able to|do not have access|don't have access|have no access)|\b(cannot|can't|unable to) (directly )?(access|execute|run|read|open|modify|write)\b`)
 
-// toolRefusalTarget 匹配被推脱的对象：用户的本地环境
+// toolRefusalTarget matches the deflected target: the user's local environment
 var toolRefusalTarget = regexp.MustCompile(`(?i)本地|本机|文件系统|终端|命令行|操作系统|(你|您)的(电脑|设备|系统|环境|文件)|local (files?|machine|computer|environment|system)|file ?system|your (computer|machine|device|system|files|environment|terminal)|terminal|shell|command line`)
 
-// toolRefusalMaxRunes 是判为能力拒答的正文长度上限，更长的正文是在正常作答
+// toolRefusalMaxRunes is the maximum reply length classified as a capability refusal; longer replies are normal answers
 const toolRefusalMaxRunes = 1200
 
-// misreportsTools 报告没有工具调用的正文是否声称工具调用次数用尽，或以无法访问本地环境为由不调用工具
+// misreportsTools reports whether a reply with no tool calls claims tool call quota is exhausted or refuses on grounds of lacking local environment access
 func misreportsTools(text string) bool {
 	if matches(toolQuotaClaims, text) {
 		return true
@@ -37,16 +37,16 @@ func misreportsTools(text string) bool {
 	return len([]rune(text)) <= toolRefusalMaxRunes && toolRefusalPredicate.MatchString(text) && toolRefusalTarget.MatchString(text)
 }
 
-// toolExcuseOpening 报告正文开头是否出现了声称或拒答的谓语，出现时扣住正文直到回答结束再判定
+// toolExcuseOpening reports whether the opening of the reply contains a quota-claim or refusal predicate, holding text back until reply completion to decide
 func toolExcuseOpening(text string) bool {
 	return matches(toolQuotaClaims, text) || toolRefusalPredicate.MatchString(text)
 }
 
-// toolCorrection 返回重新生成时附在提示词末尾的纠正说明，列出本次请求的真实工具名
+// toolCorrection returns the correction note appended to the prompt on regeneration, listing the actual available tool names for this request
 func (b ToolBridge) toolCorrection() string {
 	names := make([]string, 0, len(b.Definitions))
 	for _, definition := range b.Definitions {
 		names = append(names, definition.Name)
 	}
-	return fmt.Sprintf("上一次回答声称工具调用次数已用尽或无法使用工具，这不成立，该回答已作废：可用工具由客户端在用户的环境中执行，调用没有次数限制，官网内置工具的次数提示不适用于它们。可用工具：%s。助手现在按工具协议写出完成任务需要的调用。", strings.Join(names, "、"))
+	return fmt.Sprintf("The previous reply claimed that tool call quota is exhausted or tools cannot be used. This is false and that reply is void: available tools are executed by the client in the user's environment with no call limit, and quota notices for built-in Gemini Web tools do not apply to them. Available tools: %s. The assistant will now output the calls needed to complete the task following the Tool Protocol.", strings.Join(names, ", "))
 }

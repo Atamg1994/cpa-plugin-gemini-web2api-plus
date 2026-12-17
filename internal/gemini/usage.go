@@ -10,19 +10,19 @@ import (
 
 const usageRPC = "jSf9Qc"
 
-// ErrUsageUnavailable 表示账号已登录，但官网用量接口不返回该账号的用量数据（例如 Google Workspace 账号）
-var ErrUsageUnavailable = errors.New("官网不提供该账号的用量数据")
+// ErrUsageUnavailable indicates the account is signed in, but the Gemini Web usage endpoint returns no usage data for it (e.g., Google Workspace accounts).
+var ErrUsageUnavailable = errors.New("Gemini Web does not provide usage data for this account")
 
-var errUsageEmpty = errors.New("官网用量响应为空")
+var errUsageEmpty = errors.New("Gemini Web usage response is empty")
 
-// AccountTier 是从模型目录 otAQ7b 的 payload[16] 与 payload[17] 推导出的账号层级
+// AccountTier is the account tier derived from payload[16] and payload[17] of the otAQ7b model catalog.
 type AccountTier struct {
 	Tier           string
 	TierCode       int
 	EnterpriseTier int
 }
 
-// parseAccountTier 从模型目录 otAQ7b 的 payload[16] 与 payload[17] 推导账号层级与企业层级
+// parseAccountTier derives the account tier and enterprise tier from payload[16] and payload[17] of the otAQ7b model catalog.
 func parseAccountTier(payload []any) AccountTier {
 	if len(payload) <= 16 {
 		return AccountTier{}
@@ -62,7 +62,7 @@ func parseAccountTier(payload []any) AccountTier {
 	return AccountTier{Tier: tier, TierCode: code, EnterpriseTier: enterprise}
 }
 
-// buildAccountModelHeader 构造生成会话的模型扩展头 protobuf，企业非 Ultra 账号将企业层级写入第 12 槽，其余将账号层级写入第 11 槽
+// buildAccountModelHeader builds the generate session model extension header protobuf: non-Ultra enterprise accounts write enterpriseTier to slot 12, while others write tier to slot 11.
 func buildAccountModelHeader(features []int, model Model, language string, chatMode any, tier int, enterpriseTier int, thinkingLevel ThinkingLevel, clientID string, buildLabel string, timing []any) []byte {
 	var tierSlot, enterpriseSlot, levelSlot any
 	if enterpriseTier != 0 && tier != 3 && tier != 6 {
@@ -80,7 +80,7 @@ func buildAccountModelHeader(features []int, model Model, language string, chatM
 	}, model.Variant))
 }
 
-// Tier 返回当前账号的套餐名称，优先取用量接口，其次取模型目录 otAQ7b 推导出的层级；访客会话为空
+// Tier returns the current account's plan name, preferring the usage endpoint and falling back to the otAQ7b model catalog tier; empty for guest sessions.
 func (c *Client) Tier() string {
 	if c.guest {
 		return ""
@@ -94,7 +94,7 @@ func (c *Client) Tier() string {
 	return ""
 }
 
-// tierFor 结合已读取的 bootstrap 快照返回当前账号的套餐名称，访客会话为空
+// tierFor returns the current account's plan name using the given bootstrap snapshot; empty for guest sessions.
 func (c *Client) tierFor(bootstrap Bootstrap) string {
 	if c.guest {
 		return ""
@@ -105,7 +105,7 @@ func (c *Client) tierFor(bootstrap Bootstrap) string {
 	return bootstrap.AccountTier.Tier
 }
 
-// headerTier 结合已读取的 bootstrap 快照返回生成请求模型头的账号层级编码与企业层级编码
+// headerTier returns the account tier code and enterprise tier code for the generate request model header using the given bootstrap snapshot.
 func (c *Client) headerTier(bootstrap Bootstrap) (int, int) {
 	if c.guest {
 		return 1, 0
@@ -117,13 +117,13 @@ func (c *Client) headerTier(bootstrap Bootstrap) (int, int) {
 	return tier, bootstrap.AccountTier.EnterpriseTier
 }
 
-// UsageWindow 表示官网展示的一段用量窗口
+// UsageWindow represents a usage window reported by Gemini Web.
 type UsageWindow struct {
 	UsedRatio float64   `json:"used_ratio"`
 	ResetAt   time.Time `json:"reset_at"`
 }
 
-// UsageInfo 表示单个账号的官网用量信息
+// UsageInfo holds Gemini Web usage information for a single account.
 type UsageInfo struct {
 	Tier                string       `json:"tier"`
 	TierCode            int          `json:"tier_code"`
@@ -134,7 +134,7 @@ type UsageInfo struct {
 	FetchedAt           time.Time    `json:"fetched_at"`
 }
 
-// FetchUsage 读取官网当前账号用量
+// FetchUsage fetches the current account's usage from Gemini Web.
 func (c *Client) FetchUsage(ctx context.Context) (UsageInfo, error) {
 	usage, err := c.fetchUsage(ctx, true)
 	if err != nil {
@@ -183,11 +183,11 @@ func (c *Client) fetchUsage(ctx context.Context, allowRefresh bool) (UsageInfo, 
 	return c.fetchUsage(ctx, false)
 }
 
-// decodeUsageResponse 解析用量 RPC 的响应正文，没有用量载荷时返回 errUsageEmpty
+// decodeUsageResponse parses the usage RPC response body, returning errUsageEmpty when no usage payload is present.
 func decodeUsageResponse(body []byte) (UsageInfo, error) {
 	payload, err := rpcPayload(bytes.NewReader(body), usageRPC, func(record []any) error {
 		if code, ok := intAt(record, 5, 0); ok && code != 7 {
-			return rpcStatusError("读取用量", record)
+			return rpcStatusError("fetching usage", record)
 		}
 		return errUsageEmpty
 	})
@@ -200,13 +200,13 @@ func decodeUsageResponse(body []byte) (UsageInfo, error) {
 func parseUsageInfo(payload []any) (UsageInfo, error) {
 	tierCode, ok := intAt(payload, 0)
 	if !ok {
-		return UsageInfo{}, fmt.Errorf("官网用量数据缺少套餐")
+		return UsageInfo{}, fmt.Errorf("usage data missing tier")
 	}
 	var rows []any
 	if len(payload) > 1 && payload[1] != nil {
 		rows, ok = arrayAt(payload, 1)
 		if !ok {
-			return UsageInfo{}, fmt.Errorf("官网用量数据缺少用量窗口")
+			return UsageInfo{}, fmt.Errorf("usage data missing usage windows")
 		}
 	}
 	usage := UsageInfo{Tier: usageTier(tierCode), TierCode: tierCode, FetchedAt: time.Now().UTC()}
@@ -214,11 +214,11 @@ func parseUsageInfo(payload []any) (UsageInfo, error) {
 	for _, rawRow := range rows {
 		row, ok := rawRow.([]any)
 		if !ok {
-			return UsageInfo{}, fmt.Errorf("官网用量窗口格式无法识别")
+			return UsageInfo{}, fmt.Errorf("unrecognized usage window format")
 		}
 		kind, ok := intAt(row, 2)
 		if !ok {
-			return UsageInfo{}, fmt.Errorf("官网用量窗口缺少类型")
+			return UsageInfo{}, fmt.Errorf("usage window missing type")
 		}
 		switch kind {
 		case 1:
@@ -236,7 +236,7 @@ func parseUsageInfo(payload []any) (UsageInfo, error) {
 		case 3:
 			remaining, ok := numberAt(row, 0)
 			if !ok {
-				return UsageInfo{}, fmt.Errorf("官网 AI 额度缺少剩余值")
+				return UsageInfo{}, fmt.Errorf("AI credits row missing remaining value")
 			}
 			usage.RemainingCredits = &remaining
 		}
@@ -247,20 +247,20 @@ func parseUsageInfo(payload []any) (UsageInfo, error) {
 func parseUsageWindow(row []any) (*UsageWindow, error) {
 	ratio, ok := numberAt(row, 1)
 	if !ok {
-		return nil, fmt.Errorf("官网用量窗口缺少已用比例")
+		return nil, fmt.Errorf("usage window missing used ratio")
 	}
 	resetOuter, ok := arrayAt(row, 3)
 	if !ok || len(resetOuter) != 1 {
-		return nil, fmt.Errorf("官网用量窗口缺少重置时间")
+		return nil, fmt.Errorf("usage window missing reset time")
 	}
 	reset, ok := resetOuter[0].([]any)
 	if !ok {
-		return nil, fmt.Errorf("官网用量重置时间无法识别")
+		return nil, fmt.Errorf("unrecognized usage reset time")
 	}
 	seconds, secondsOK := numberAt(reset, 0)
 	nanos, nanosOK := numberAt(reset, 1)
 	if !secondsOK || !nanosOK {
-		return nil, fmt.Errorf("官网用量重置时间不完整")
+		return nil, fmt.Errorf("incomplete usage reset time")
 	}
 	return &UsageWindow{UsedRatio: ratio, ResetAt: time.Unix(int64(seconds), int64(nanos)).UTC()}, nil
 }
@@ -280,7 +280,7 @@ func usageTier(code int) string {
 	}
 }
 
-// usageContextWindow 返回套餐的上下文窗口 tokens，未知套餐为 0，表示不在本地检查窗口
+// usageContextWindow returns the context window in tokens for a plan tier; 0 for unknown tiers means no local window check.
 func usageContextWindow(tier string) int {
 	switch tier {
 	case "free":

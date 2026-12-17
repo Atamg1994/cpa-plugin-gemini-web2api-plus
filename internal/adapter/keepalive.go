@@ -10,35 +10,35 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// keepaliveInterval 是流式响应发送保活帧前允许的最长静默
+// keepaliveInterval is the maximum silence before emitting a keepalive frame in a streaming response
 const keepaliveInterval = 10 * time.Second
 
-// 各协议的 SSE 保活帧
+// SSE keepalive frames for each protocol
 var (
 	openAIKeepalive    = []byte(": ping\n\n")
 	anthropicKeepalive = []byte("event: ping\ndata: {\"type\": \"ping\"}\n\n")
 	geminiKeepalive    = []byte("\n\n")
 )
 
-// nonstreamKeepalive 与 fakeStream 是设置页的非流式保活与假流式开关
+// nonstreamKeepalive and fakeStream are the non-streaming keepalive and fake-streaming toggles from settings
 var nonstreamKeepalive, fakeStream atomic.Bool
 
-// SetResponseModes 设置非流式保活与假流式开关
+// SetResponseModes configures the non-streaming keepalive and fake-streaming toggles
 func SetResponseModes(keepalive, fake bool) {
 	nonstreamKeepalive.Store(keepalive)
 	fakeStream.Store(fake)
 }
 
-// keepaliveWriter 串行化流式写入，静默超过 keepaliveInterval 时写入保活帧；held 期间的写入暂存在 buffer
+// keepaliveWriter serializes streaming writes and emits keepalive frames when silent past keepaliveInterval; writes while held are buffered
 type keepaliveWriter struct {
 	gin.ResponseWriter
-	// status 是响应头写出之后处理函数设置的状态，只用于日志与账本
+	// status records the HTTP status set by the handler after headers are flushed, used only for logging and ledger
 	status    int
 	mu        sync.Mutex
 	lastWrite time.Time
 	started   time.Time
 	frame     []byte
-	// pulse 非空时代替保活帧在静默时调用，经 Write 写出
+	// pulse, when non-nil, is called on silence instead of a raw keepalive frame and writes via Write
 	pulse  func()
 	held   bool
 	buffer []byte
@@ -46,25 +46,25 @@ type keepaliveWriter struct {
 	done   chan struct{}
 }
 
-// setPulse 让之后的静默改为调用 pulse 写出带序号的事件
+// setPulse switches subsequent silence handling to invoke pulse for emitting sequenced events
 func (w *keepaliveWriter) setPulse(pulse func()) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.pulse = pulse
 }
 
-// startKeepalive 替换 c.Writer 并开始发送保活帧，返回的函数停止发送并等待后台写入结束
+// startKeepalive wraps c.Writer and begins sending keepalive frames, returning a stop function that waits for the background writer to exit
 func startKeepalive(c *gin.Context, frame []byte) func() {
 	_, stop := startStreamWriter(c, frame, false)
 	return stop
 }
 
-// holdStream 与 startKeepalive 相同，但 release 或开始 keepaliveInterval 之后才写出响应头与暂存的输出
+// holdStream behaves like startKeepalive, but defers flushing headers and buffered output until release or keepaliveInterval elapses
 func holdStream(c *gin.Context, frame []byte) (*keepaliveWriter, func()) {
 	return startStreamWriter(c, frame, true)
 }
 
-// startNonstreamKeepalive 在开启非流式保活时让请求等待结果期间写出换行：keepaliveInterval 内完成时按实际状态写出，之后以 200 与 JSON 类型写出响应头，返回的函数停止发送
+// startNonstreamKeepalive writes periodic newlines while waiting when non-streaming keepalive is enabled: preserves actual status if completed within keepaliveInterval, otherwise flushes 200 JSON headers; returns a stop function
 func startNonstreamKeepalive(c *gin.Context) func() {
 	if !nonstreamKeepalive.Load() {
 		return func() {}
@@ -74,7 +74,7 @@ func startNonstreamKeepalive(c *gin.Context) func() {
 	return stop
 }
 
-// startStreamWriter 替换 c.Writer 并开始发送保活帧，响应头要求反向代理不缓冲，返回写入器与停止函数，停止时写出仍暂存的输出
+// startStreamWriter wraps c.Writer, disables reverse-proxy buffering via headers, and starts keepalive frames, returning the writer and a stop function that flushes any remaining held output
 func startStreamWriter(c *gin.Context, frame []byte, held bool) (*keepaliveWriter, func()) {
 	c.Header("X-Accel-Buffering", "no")
 	now := time.Now()
@@ -94,12 +94,12 @@ func startStreamWriter(c *gin.Context, frame []byte, held bool) (*keepaliveWrite
 	}
 }
 
-// usageOnly 判断事件是否只携带生成开始时的提示词用量，这类事件不放出暂存的流式输出
+// usageOnly reports whether an event only carries initial prompt usage and should not release held streaming output
 func usageOnly(event gemini.Event) bool {
 	return event.Kind == gemini.EventMetadata && event.Usage != nil && event.Metadata == nil
 }
 
-// release 写出暂存的输出，此后的写入直接发出
+// release flushes buffered output so subsequent writes are emitted directly
 func (w *keepaliveWriter) release() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -117,7 +117,7 @@ func (w *keepaliveWriter) releaseLocked() {
 	w.buffer = nil
 }
 
-// reject 在输出仍暂存时丢弃暂存内容、流式响应头与保活帧并返回 true，调用方随后按非流式写出错误
+// reject discards buffered output, streaming headers, and keepalive frames if still held, returning true so the caller can write a non-streaming error
 func (w *keepaliveWriter) reject() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -163,7 +163,7 @@ func (w *keepaliveWriter) run() {
 	}
 }
 
-// WriteHeader 设置响应状态，响应头已写出时记录状态供日志与账本使用
+// WriteHeader sets the response status, recording it locally for logs and ledger if headers were already written
 func (w *keepaliveWriter) WriteHeader(code int) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -174,7 +174,7 @@ func (w *keepaliveWriter) WriteHeader(code int) {
 	w.ResponseWriter.WriteHeader(code)
 }
 
-// Status 返回响应状态，响应头写出之后设置的状态优先
+// Status returns the response status, preferring any status recorded after headers were written
 func (w *keepaliveWriter) Status() int {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -184,7 +184,7 @@ func (w *keepaliveWriter) Status() int {
 	return w.ResponseWriter.Status()
 }
 
-// Write 写入一段流式输出
+// Write writes a chunk of streaming output
 func (w *keepaliveWriter) Write(data []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -196,12 +196,12 @@ func (w *keepaliveWriter) Write(data []byte) (int, error) {
 	return w.ResponseWriter.Write(data)
 }
 
-// WriteString 写入一段流式输出
+// WriteString writes a string chunk of streaming output
 func (w *keepaliveWriter) WriteString(data string) (int, error) {
 	return w.Write([]byte(data))
 }
 
-// FlushError 刷新已写入的输出
+// FlushError flushes buffered output
 func (w *keepaliveWriter) FlushError() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -211,7 +211,7 @@ func (w *keepaliveWriter) FlushError() error {
 	return http.NewResponseController(w.ResponseWriter).Flush()
 }
 
-// Flush 刷新已写入的输出
+// Flush flushes buffered output
 func (w *keepaliveWriter) Flush() {
 	_ = w.FlushError()
 }

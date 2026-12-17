@@ -735,7 +735,6 @@ func formatTierDisplay(tier string) string {
 	}
 }
 
-
 func (p *Plugin) SyncAccountIDToHostAuth(callbackID string, accountID string) error {
 	if !boolOrDefault(p.Config().SyncAuthFiles, true) {
 		return nil

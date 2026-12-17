@@ -1,6 +1,6 @@
 package gemini
 
-// EventKind 表示规范化协议事件类型
+// EventKind represents the normalized protocol event type.
 type EventKind string
 
 const (
@@ -16,7 +16,7 @@ const (
 	EventDone          EventKind = "done"
 )
 
-// SnapshotOperation 表示累计快照相对上一版本的变化
+// SnapshotOperation describes how a cumulative snapshot changed relative to the previous version.
 type SnapshotOperation string
 
 const (
@@ -25,7 +25,7 @@ const (
 	SnapshotTruncate SnapshotOperation = "truncate"
 )
 
-// Phase 表示候选生成阶段
+// Phase represents the candidate generation phase.
 type Phase int
 
 const (
@@ -35,7 +35,7 @@ const (
 	PhaseToolComplete Phase = 4
 )
 
-// FinishReason 表示规范化结束原因
+// FinishReason represents the normalized finish reason.
 type FinishReason string
 
 const (
@@ -43,7 +43,7 @@ const (
 	FinishError FinishReason = "error"
 )
 
-// Usage 表示上游提供的令牌用量
+// Usage holds token usage reported by upstream.
 type Usage struct {
 	PromptTokens     int
 	CompletionTokens int
@@ -51,24 +51,24 @@ type Usage struct {
 	TotalTokens      int
 }
 
-// OutputTokens 返回包含可见思考的输出 token 数
+// OutputTokens returns output token count including visible thoughts.
 func (u Usage) OutputTokens() int {
 	return u.CompletionTokens + u.ThoughtTokens
 }
 
-// EventMetadataData 表示页面协议返回的附加元数据
+// EventMetadataData holds additional metadata returned by the web protocol.
 type EventMetadataData struct {
 	Title        string
 	ControlToken string
 	ModelHash    string
 	ModelName    string
-	// LimitNotice 是用量用满后上游随降级回答给出的额度提示
+	// LimitNotice is the quota notice returned by upstream alongside a downgraded reply after quota exhaustion.
 	LimitNotice string
-	// FailureReply 表示上游把本次回答标为固定失败回复
+	// FailureReply indicates that upstream flagged this reply as a fixed failure response.
 	FailureReply bool
 }
 
-// CodeEventType 表示 Gemini Web 内置代码执行事件类型
+// CodeEventType represents a built-in Gemini Web code execution event type.
 type CodeEventType string
 
 const (
@@ -77,7 +77,7 @@ const (
 	CodeStderr    CodeEventType = "code_stderr"
 )
 
-// CodeExecutionEvent 表示 Google 已执行的代码及其结果
+// CodeExecutionEvent represents code executed by Google and its result.
 type CodeExecutionEvent struct {
 	Index    int
 	Type     CodeEventType
@@ -86,7 +86,7 @@ type CodeExecutionEvent struct {
 	Complete bool
 }
 
-// Citation 表示正文引用标记对应的网页来源
+// Citation represents the web source corresponding to an inline citation marker in the response body.
 type Citation struct {
 	ID        int    `json:"id"`
 	SourceID  string `json:"source_id,omitempty"`
@@ -100,7 +100,7 @@ type Citation struct {
 	End       int    `json:"end"`
 }
 
-// ProtocolError 表示 HTTP 或帧内协议错误
+// ProtocolError represents an HTTP or in-frame protocol error.
 type ProtocolError struct {
 	HTTPStatus int
 	Code       int
@@ -109,7 +109,7 @@ type ProtocolError struct {
 	Cause      error
 }
 
-// Error 返回适合日志和公开错误映射的描述
+// Error returns a description suitable for logging and public error mapping.
 func (e *ProtocolError) Error() string {
 	if e == nil {
 		return ""
@@ -123,7 +123,7 @@ func (e *ProtocolError) Error() string {
 	return "gemini upstream error"
 }
 
-// Unwrap 返回底层错误
+// Unwrap returns the underlying cause error.
 func (e *ProtocolError) Unwrap() error {
 	if e == nil {
 		return nil
@@ -131,7 +131,7 @@ func (e *ProtocolError) Unwrap() error {
 	return e.Cause
 }
 
-// Event 表示所有公开适配器共享的上游事件
+// Event represents an upstream event shared across all public adapters.
 type Event struct {
 	Kind         EventKind
 	Candidate    int

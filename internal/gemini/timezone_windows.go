@@ -8,7 +8,7 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
-// localTimezone 返回本机的 IANA 时区名，注册表中的 Windows 时区名经 CLDR 对照表换算
+// localTimezone returns the host's IANA timezone name by mapping the Windows registry timezone name via the CLDR table.
 func localTimezone() string {
 	key, err := registry.OpenKey(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Control\TimeZoneInformation`, registry.QUERY_VALUE)
 	if err != nil {
@@ -25,7 +25,7 @@ func localTimezone() string {
 	return fallbackTimezone
 }
 
-// windowsIANAZones 是 CLDR windowsZones 中各 Windows 时区的默认 IANA 时区
+// windowsIANAZones maps Windows timezone names to their default IANA timezones from CLDR windowsZones.
 var windowsIANAZones = map[string]string{
 	"Egypt Standard Time":             "Africa/Cairo",
 	"Morocco Standard Time":           "Africa/Casablanca",

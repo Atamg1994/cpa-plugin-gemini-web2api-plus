@@ -20,7 +20,7 @@ import (
 
 type pinnedAccountContextKey struct{}
 
-// WithPinnedAccountID 将指定的账号 ID 附加到请求上下文中
+// WithPinnedAccountID attaches the specified account ID to the request context.
 func WithPinnedAccountID(ctx context.Context, accountID string) context.Context {
 	accountID = strings.TrimSpace(accountID)
 	if accountID == "" {
@@ -32,7 +32,7 @@ func WithPinnedAccountID(ctx context.Context, accountID string) context.Context 
 	return context.WithValue(ctx, pinnedAccountContextKey{}, accountID)
 }
 
-// PinnedAccountIDFromContext 返回请求上下文中指定的账号 ID
+// PinnedAccountIDFromContext returns the pinned account ID from the request context.
 func PinnedAccountIDFromContext(ctx context.Context) string {
 	if ctx == nil {
 		return ""
@@ -41,10 +41,10 @@ func PinnedAccountIDFromContext(ctx context.Context) string {
 	return strings.TrimSpace(val)
 }
 
-// SourceGuest 是访客会话的来源
+// SourceGuest is the source identifier for the guest session.
 const SourceGuest = "guest"
 
-// 账号状态
+// Account states.
 const (
 	StateInitializing = "initializing"
 	StateReady        = "ready"
@@ -54,24 +54,24 @@ const (
 	StateDisabled     = "disabled"
 )
 
-// AccountInfo 是账号的来源与出口
+// AccountInfo describes an account's credential source and network exit.
 type AccountInfo struct {
-	// Source 为 chrome（Chrome Profile 导入，可续签）、cookie（Cookie Header 导入）或 guest（未登录的访客会话）
+	// Source is "chrome" (Chrome Profile import, renewable), "cookie" (Cookie header import), or "guest" (unauthenticated guest session).
 	Source string
-	// Profile 为 Chrome 导入时的 Profile 目录名
+	// Profile is the Chrome profile directory name for Chrome imports.
 	Profile string
-	// Proxy 为账号实际使用的代理 URL
+	// Proxy is the proxy URL actually used by the account.
 	Proxy string
-	// ProxySource 为代理来源：fixed（账号固定代理）、direct（直连）、pool（代理池）或 system（系统代理）
+	// ProxySource is the proxy source: "fixed" (account fixed proxy), "direct" (direct connection), "pool" (proxy pool), or "system" (system proxy).
 	ProxySource string
-	// Path 为认证状态文件路径
+	// Path is the auth state file path.
 	Path string
 }
 
 type cooldown struct {
 	until  time.Time
 	reason string
-	// cause 是触发冷却的上游错误
+	// cause is the upstream error that triggered the cooldown.
 	cause string
 }
 
@@ -87,18 +87,18 @@ type accountEntry struct {
 	Cooldown         cooldown
 	ModelCooldowns   map[string]cooldown
 	ConsecutiveFails int
-	// registered 是账号的登记序号
+	// registered is the account's registration sequence number.
 	registered int
 }
 
-// ModelCooldown 是单个模型的冷却
+// ModelCooldown represents a cooldown for a single model.
 type ModelCooldown struct {
 	Model  string    `json:"model"`
 	Until  time.Time `json:"until"`
 	Reason string    `json:"reason"`
 }
 
-// AccountStatus 是账号的调度状态、层级、冷却与最近错误
+// AccountStatus holds an account's scheduling state, tier, cooldowns, and recent error.
 type AccountStatus struct {
 	AccountID        string            `json:"account_id"`
 	State            string            `json:"state"`
@@ -123,7 +123,7 @@ type AccountStatus struct {
 	Usage            *gemini.UsageInfo `json:"usage,omitempty"`
 }
 
-// PoolStatus 汇总账号池状态
+// PoolStatus summarizes the account pool state.
 type PoolStatus struct {
 	Total        int             `json:"total"`
 	Available    int             `json:"available"`
@@ -133,16 +133,16 @@ type PoolStatus struct {
 	Unavailable  int             `json:"unavailable"`
 	Disabled     int             `json:"disabled"`
 	Accounts     []AccountStatus `json:"accounts"`
-	// Guest 是访客会话的状态，不计入账号数
+	// Guest is the status of the guest session, excluded from account counts.
 	Guest *AccountStatus `json:"guest,omitempty"`
 }
 
-// Ready 报告是否有就绪的账号或访客会话可以接收请求
+// Ready reports whether a ready account or guest session is available to serve requests.
 func (s PoolStatus) Ready() bool {
 	return s.Available > 0 || s.Guest != nil && s.Guest.State == StateReady
 }
 
-// AccountUsageStatus 表示单个账号的官网用量
+// AccountUsageStatus holds an account's official web usage info.
 type AccountUsageStatus struct {
 	AccountID string            `json:"account_id"`
 	State     string            `json:"state"`
@@ -150,7 +150,7 @@ type AccountUsageStatus struct {
 	Error     string            `json:"error,omitempty"`
 }
 
-// PoolUsageStatus 汇总账号池官网用量
+// PoolUsageStatus summarizes official web usage across the pool.
 type PoolUsageStatus struct {
 	Accounts []AccountUsageStatus `json:"accounts"`
 }
@@ -160,15 +160,15 @@ type sessionBinding struct {
 	ExpiresAt time.Time
 }
 
-// 调度策略
+// Scheduling strategies.
 const (
-	// RoundRobin 在账号间轮流分配
+	// RoundRobin distributes requests across accounts in rotation.
 	RoundRobin = "round-robin"
-	// FillFirst 优先使用排在前面且有空闲请求槽的账号
+	// FillFirst prefers earlier accounts in order that have an idle request slot.
 	FillFirst = "fill-first"
 )
 
-// AccountPool 在健康账号之间调度请求并维护账号状态、冷却与显式会话粘性
+// AccountPool schedules requests across healthy accounts and manages account states, cooldowns, and explicit session affinity.
 type AccountPool struct {
 	strategy      string
 	entries       []*accountEntry
@@ -179,29 +179,29 @@ type AccountPool struct {
 	lastSessionGC time.Time
 	mu            sync.Mutex
 	transport     func()
-	// captcha 是账号被人机验证页拦截时调用的函数
+	// captcha is invoked when an account is blocked by a captcha challenge page.
 	captcha func(accountID string, proxy string, pooled bool)
-	// changed 在账号状态、冷却或请求槽变化时关闭并替换，唤醒等待账号的请求
+	// changed is closed and replaced whenever account states, cooldowns, or request slots change, waking waiting requests.
 	changed chan struct{}
-	// queues 为按排队键分组、按到达顺序排列的等待请求唤醒通道
+	// queues holds per-queue-key FIFO wake channels for waiting requests.
 	queues map[string][]chan struct{}
-	// restored 为上次运行保存、账号尚未就绪的冷却，账号就绪时恢复
+	// restored holds cooldowns loaded from the previous run for accounts not yet ready; applied when the account becomes ready.
 	restored map[string][]Cooldown
-	// saveCooldowns 为冷却变化后保存全部冷却的函数
+	// saveCooldowns persists all cooldowns whenever cooldowns change.
 	saveCooldowns func([]Cooldown)
-	// persistMu 串行化从取冷却快照到保存完成的过程
+	// persistMu serializes taking a cooldown snapshot and saving it.
 	persistMu sync.Mutex
-	// apiKeyAccounts 为各 API key 可用的账号 ID，未列出的 key 可用全部账号
+	// apiKeyAccounts maps each API key to its allowed account IDs; unlisted keys may use all accounts.
 	apiKeyAccounts map[string][]string
-	// modelAccounts 为各模型可用的账号 ID，未列出的模型可用全部账号
+	// modelAccounts maps each model to its allowed account IDs; unlisted models may use all accounts.
 	modelAccounts map[string][]string
-	// order 为 fill-first 依次使用的账号 ID
+	// order lists account IDs in preference order for fill-first.
 	order []string
-	// registered 是已登记的账号数，作为下一个账号的登记序号
+	// registered counts registered accounts and serves as the next registration sequence number.
 	registered int
 }
 
-// Cooldown 是一个账号或其某个模型的冷却，Model 为空表示整个账号
+// Cooldown represents a cooldown for an account or one of its models; empty Model means the whole account.
 type Cooldown struct {
 	Account string
 	Model   string
@@ -209,7 +209,7 @@ type Cooldown struct {
 	Reason  string
 }
 
-// NewAccountPool 创建账号池，轮询从随机位置开始
+// NewAccountPool creates an account pool starting round-robin from a random offset.
 func NewAccountPool(cooldown time.Duration, sessionTTL time.Duration) *AccountPool {
 	return &AccountPool{
 		sessions:   make(map[string]sessionBinding),
@@ -222,7 +222,7 @@ func NewAccountPool(cooldown time.Duration, sessionTTL time.Duration) *AccountPo
 	}
 }
 
-// RestoreCooldowns 恢复上次运行保存的冷却，账号尚未就绪时在就绪时恢复
+// RestoreCooldowns restores cooldowns saved from the previous run, deferring accounts that are not yet ready until they become ready.
 func (p *AccountPool) RestoreCooldowns(cooldowns []Cooldown) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -235,14 +235,14 @@ func (p *AccountPool) RestoreCooldowns(cooldowns []Cooldown) {
 	}
 }
 
-// OnCooldownChange 登记冷却变化后保存全部冷却的函数
+// OnCooldownChange registers the callback used to save all cooldowns when cooldowns change.
 func (p *AccountPool) OnCooldownChange(save func([]Cooldown)) {
 	p.mu.Lock()
 	p.saveCooldowns = save
 	p.mu.Unlock()
 }
 
-// Cooldowns 返回尚未结束的账号与模型冷却，含尚未就绪账号待恢复的冷却
+// Cooldowns returns active account and model cooldowns, including pending cooldowns for accounts not yet ready.
 func (p *AccountPool) Cooldowns() []Cooldown {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -271,7 +271,7 @@ func (p *AccountPool) cooldownsLocked(now time.Time) []Cooldown {
 	return cooldowns
 }
 
-// persistCooldowns 在冷却变化后把全部冷却交给 OnCooldownChange 登记的函数
+// persistCooldowns passes all active cooldowns to the callback registered via OnCooldownChange after a cooldown change.
 func (p *AccountPool) persistCooldowns() {
 	p.persistMu.Lock()
 	defer p.persistMu.Unlock()
@@ -283,7 +283,7 @@ func (p *AccountPool) persistCooldowns() {
 	}
 }
 
-// restore 恢复一条保存的冷却
+// restore applies a single saved cooldown.
 func (e *accountEntry) restore(value Cooldown) {
 	if value.Model == "" {
 		e.Cooldown = cooldown{until: value.Until, reason: value.Reason}
@@ -292,21 +292,21 @@ func (e *accountEntry) restore(value Cooldown) {
 	e.ModelCooldowns[value.Model] = cooldown{until: value.Until, reason: value.Reason}
 }
 
-// SetStrategy 修改无会话请求的调度策略
+// SetStrategy sets the scheduling strategy for sessionless requests.
 func (p *AccountPool) SetStrategy(strategy string) {
 	p.mu.Lock()
 	p.strategy = strategy
 	p.mu.Unlock()
 }
 
-// SetTimings 修改失败冷却时长与显式会话存活时长
+// SetTimings updates the failure cooldown duration and explicit session TTL.
 func (p *AccountPool) SetTimings(cooldown time.Duration, sessionTTL time.Duration) {
 	p.mu.Lock()
 	p.cooldown, p.sessionTTL = cooldown, sessionTTL
 	p.mu.Unlock()
 }
 
-// Register 登记账号，disabled 为 true 时登记为停用，否则为初始化中
+// Register registers an account as disabled if disabled is true, or initializing otherwise.
 func (p *AccountPool) Register(accountID string, info AccountInfo, disabled bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -325,14 +325,14 @@ func (p *AccountPool) Register(accountID string, info AccountInfo, disabled bool
 	p.sortLocked()
 }
 
-// Add 添加一个已经完成协议初始化的账号
+// Add adds an account whose protocol client is already initialized.
 func (p *AccountPool) Add(client *gemini.Client, accountID string) {
 	p.Register(accountID, AccountInfo{}, false)
 	p.SetClient(accountID, client)
 	p.MarkReady(accountID)
 }
 
-// SetClient 设置账号的协议客户端
+// SetClient sets the protocol client for an account.
 func (p *AccountPool) SetClient(accountID string, client *gemini.Client) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -343,7 +343,7 @@ func (p *AccountPool) SetClient(accountID string, client *gemini.Client) {
 	}
 }
 
-// MarkReady 把账号标为就绪并清除错误与冷却
+// MarkReady marks an account as ready and clears its errors and cooldowns.
 func (p *AccountPool) MarkReady(accountID string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -361,7 +361,7 @@ func (p *AccountPool) MarkReady(accountID string) {
 	p.notifyLocked()
 }
 
-// MarkFailed 把账号标为不可用或待认证并记录原因，返回状态是否变化
+// MarkFailed marks an account as unavailable or auth_required and records the reason, returning whether the state changed.
 func (p *AccountPool) MarkFailed(accountID string, err error) bool {
 	cooled := false
 	defer func() {
@@ -393,7 +393,7 @@ func (p *AccountPool) MarkFailed(accountID string, err error) bool {
 	return changed
 }
 
-// RecordError 记录账号最近一次后台操作错误，不改变调度状态
+// RecordError records an account's latest background error without changing its scheduling state.
 func (p *AccountPool) RecordError(accountID string, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -403,21 +403,21 @@ func (p *AccountPool) RecordError(accountID string, err error) {
 	p.reportTransport(err)
 }
 
-// OnTransportError 设置账号遇到连接、TLS 或代理错误时调用的函数
+// OnTransportError sets the callback invoked when an account encounters a connection, TLS, or proxy error.
 func (p *AccountPool) OnTransportError(fn func()) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.transport = fn
 }
 
-// reportTransport 在 err 为连接、TLS 或代理错误时调用 OnTransportError 设置的函数，调用方持有 p.mu
+// reportTransport invokes the OnTransportError callback if err is a connection, TLS, or proxy error; caller holds p.mu.
 func (p *AccountPool) reportTransport(err error) {
 	if p.transport != nil && errors.Is(err, gemini.ErrTransport) {
 		p.transport()
 	}
 }
 
-// SetDisabled 停用或启用账号，启用后账号回到初始化中
+// SetDisabled disables or enables an account; enabling transitions it back to initializing.
 func (p *AccountPool) SetDisabled(accountID string, disabled bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -435,7 +435,7 @@ func (p *AccountPool) SetDisabled(accountID string, disabled bool) {
 	}
 }
 
-// SetInfo 更新账号的来源、代理与认证文件信息，不改变账号状态
+// SetInfo updates an account's source, proxy, and auth file metadata without changing its state.
 func (p *AccountPool) SetInfo(accountID string, info AccountInfo) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -444,7 +444,7 @@ func (p *AccountPool) SetInfo(accountID string, info AccountInfo) {
 	}
 }
 
-// Remove 删除账号并解除其会话绑定
+// Remove deletes an account and clears its session bindings.
 func (p *AccountPool) Remove(accountID string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -462,7 +462,7 @@ func (p *AccountPool) Remove(accountID string) {
 	p.notifyLocked()
 }
 
-// Client 返回账号的协议客户端
+// Client returns an account's protocol client.
 func (p *AccountPool) Client(accountID string) *gemini.Client {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -472,7 +472,7 @@ func (p *AccountPool) Client(accountID string) *gemini.Client {
 	return nil
 }
 
-// AcquireForModel 选择可调度该模型的账号并占用一个请求槽，返回客户端、账号与释放函数；同一排队键的请求按到达顺序排队，队首在任一账号空出、就绪或状态变化后重新选择，没有可调度账号时客户端为空
+// AcquireForModel selects a schedulable account for the model and acquires a request slot, returning the client, account ID, and release function; requests with the same queue key wait in FIFO order, and the head retries when any account frees a slot, becomes ready, or changes state; returns a nil client when no account is schedulable.
 func (p *AccountPool) AcquireForModel(ctx context.Context, sessionKey string, modelID string, excludedAccountIDs map[string]struct{}) (*gemini.Client, string, func(), error) {
 	excludedAccountIDs = p.scopeExcluded(ctx, modelID, excludedAccountIDs)
 	pinnedID := PinnedAccountIDFromContext(ctx)
@@ -502,7 +502,7 @@ func (p *AccountPool) AcquireForModel(ctx context.Context, sessionKey string, mo
 	}
 }
 
-// nextForPinned 在指定了固定账号（或 guest）时仅当该账号未在 excludedAccountIDs 中且可调度时返回其客户端，否则回退到通用选择
+// nextForPinned uses the pinned account (or guest) if it is not in excludedAccountIDs and is schedulable, falling back to general selection otherwise.
 func (p *AccountPool) nextForPinned(pinnedID string, sessionKey string, modelID string, excludedAccountIDs map[string]struct{}) (*gemini.Client, string) {
 	p.mu.Lock()
 	now := time.Now()
@@ -535,7 +535,7 @@ func (p *AccountPool) nextForPinned(pinnedID string, sessionKey string, modelID 
 	return p.NextForModelExcluding(sessionKey, modelID, excludedAccountIDs)
 }
 
-// joinQueue 把请求排到排队键的队尾，返回排队键与唤醒通道；排队键为模型、会话绑定的账号与排除的账号
+// joinQueue appends a request to the tail of its queue key and returns the key and wake channel; the key consists of the model, session-bound account, and excluded accounts.
 func (p *AccountPool) joinQueue(pinnedID string, sessionKey string, modelID string, excludedAccountIDs map[string]struct{}) (string, chan struct{}) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -554,7 +554,7 @@ func (p *AccountPool) joinQueue(pinnedID string, sessionKey string, modelID stri
 	return key, wake
 }
 
-// leaveQueue 移除排队请求，它位于队首时唤醒下一个请求
+// leaveQueue removes a queued request and wakes the next one if it was at the head.
 func (p *AccountPool) leaveQueue(key string, wake chan struct{}) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -574,14 +574,14 @@ func (p *AccountPool) leaveQueue(key string, wake chan struct{}) {
 	}
 }
 
-// queueHead 报告排队请求是否位于队首
+// queueHead reports whether a queued request is at the head of its queue.
 func (p *AccountPool) queueHead(key string, wake chan struct{}) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.queues[key][0] == wake
 }
 
-// signal 不阻塞地唤醒排队请求
+// signal wakes a queued request without blocking.
 func signal(wake chan struct{}) {
 	select {
 	case wake <- struct{}{}:
@@ -589,14 +589,14 @@ func signal(wake chan struct{}) {
 	}
 }
 
-// notify 唤醒等待账号的请求
+// notify wakes requests waiting on accounts.
 func (p *AccountPool) notify() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.notifyLocked()
 }
 
-// notifyLocked 唤醒等待账号变化的调用方与每个排队键的队首，调用方持有 p.mu
+// notifyLocked wakes callers waiting on state changes and the head of each queue; caller holds p.mu.
 func (p *AccountPool) notifyLocked() {
 	close(p.changed)
 	p.changed = make(chan struct{})
@@ -605,7 +605,7 @@ func (p *AccountPool) notifyLocked() {
 	}
 }
 
-// NextForModelExcluding 选择会话绑定的账号或未排除的同能力账号，会话绑定的账号被排除或不可调度时客户端为空并返回该账号
+// NextForModelExcluding selects the session-bound account or an eligible non-excluded account; if the session-bound account is excluded or unschedulable, returns a nil client alongside that account ID.
 func (p *AccountPool) NextForModelExcluding(sessionKey string, modelID string, excludedAccountIDs map[string]struct{}) (*gemini.Client, string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -638,7 +638,7 @@ func (p *AccountPool) NextForModelExcluding(sessionKey string, modelID string, e
 	return entry.Client, entry.AccountID
 }
 
-// SessionIdle 判断会话绑定的账号可调度该模型且有空闲请求槽
+// SessionIdle reports whether the session-bound account is schedulable for the model and has a free request slot.
 func (p *AccountPool) SessionIdle(sessionKey string, modelID string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -651,7 +651,7 @@ func (p *AccountPool) SessionIdle(sessionKey string, modelID string) bool {
 	return entry != nil && p.schedulable(entry, now, modelID) && !entry.Client.Busy()
 }
 
-// RetryAfter 返回请求 API key 与目标模型可用账号中该模型最早结束冷却的时间，有未冷却的登录账号或没有冷却中的账号时为零值
+// RetryAfter returns the earliest cooldown expiration for the model among accounts allowed for the API key and model, or zero if an uncooled logged-in account exists or no account is cooling down.
 func (p *AccountPool) RetryAfter(ctx context.Context, modelID string) time.Time {
 	excluded := p.scopeExcluded(ctx, modelID, nil)
 	p.mu.Lock()
@@ -676,7 +676,7 @@ func (p *AccountPool) RetryAfter(ctx context.Context, modelID string) time.Time 
 	return earliest
 }
 
-// ReportSuccess 清除账号与该模型的失败状态
+// ReportSuccess clears failure state for an account and model.
 func (p *AccountPool) ReportSuccess(accountID string, modelID string) {
 	cleared := false
 	defer func() {
@@ -697,7 +697,7 @@ func (p *AccountPool) ReportSuccess(accountID string, modelID string) {
 	}
 }
 
-// ReportFailure 按错误类型把账号或该模型移入冷却，会话失效时把账号标为待认证，网络层失败只记录错误
+// ReportFailure moves an account or model into cooldown by error type, marks auth_required on session expiry, and only records transport errors.
 func (p *AccountPool) ReportFailure(accountID string, modelID string, err error) {
 	cooled := false
 	defer func() {
@@ -716,18 +716,18 @@ func (p *AccountPool) ReportFailure(accountID string, modelID string, err error)
 	now := time.Now()
 	entry.LastError, entry.LastErrorAt = errorText(err), now
 	if errors.Is(err, gemini.ErrTransport) {
-		logging.Warn(accountID, "网络错误，账号不冷却", "原因", err)
+		logging.Warn(accountID, "transport error, account not cooled down", "reason", err)
 		p.reportTransport(err)
 		return
 	}
 	if gemini.TransientError(err) {
-		logging.Warn(accountID, "上游临时失败，账号不冷却", "原因", err)
+		logging.Warn(accountID, "transient upstream failure, account not cooled down", "reason", err)
 		return
 	}
 	if gemini.IsAuthenticationError(err) {
 		entry.ConsecutiveFails++
 		entry.State = StateAuthRequired
-		logging.Warn(accountID, "账号需重新登录", "原因", err)
+		logging.Warn(accountID, "account requires re-authentication", "reason", err)
 		return
 	}
 	modelScope, reason := failureScope(err)
@@ -760,11 +760,11 @@ func (p *AccountPool) ReportFailure(accountID string, modelID string, err error)
 	cooled = true
 	if modelScope && modelID != "" {
 		entry.ModelCooldowns[modelID] = value
-		logging.Warn(accountID, "模型冷却", "模型", modelID, "至", until, "原因", reasonTexts[reason])
+		logging.Warn(accountID, "model cooldown", "model", modelID, "until", until, "reason", reasonTexts[reason])
 		return
 	}
 	entry.Cooldown = value
-	logging.Warn(accountID, "账号冷却", "至", until, "原因", reasonTexts[reason])
+	logging.Warn(accountID, "account cooldown", "until", until, "reason", reasonTexts[reason])
 	if reason == "captcha" {
 		if p.captcha != nil {
 			p.coolExitLocked(entry.Info.Proxy, until)
@@ -773,33 +773,33 @@ func (p *AccountPool) ReportFailure(accountID string, modelID string, err error)
 	}
 }
 
-// reasonTexts 是冷却原因代码在日志与账号不可用原因中的说明，与管理端的原因文案一致
+// reasonTexts maps cooldown reason codes to human-readable descriptions used in logs and unavailability messages.
 var reasonTexts = map[string]string{
-	"rate_limited":   "频率限制",
-	"ip_restricted":  "出口 IP 受限",
-	"captcha":        "人机验证",
-	"model_mismatch": "模型降级",
-	"upstream_error": "上游错误",
+	"rate_limited":   "rate limited",
+	"ip_restricted":  "exit IP restricted",
+	"captcha":        "captcha challenge",
+	"model_mismatch": "model downgraded",
+	"upstream_error": "upstream error",
 }
 
-// CaptchaCooldown 是出口被人机验证页拦截后停用该出口的时长
+// CaptchaCooldown is how long an exit is suspended after being blocked by a captcha challenge page.
 const CaptchaCooldown = 2 * time.Hour
 
-// OnCaptcha 设置账号被人机验证页拦截时调用的函数，参数为账号 ID、出口代理（直连为空）与出口是否来自代理池
+// OnCaptcha sets the callback invoked when an account is blocked by a captcha challenge page; arguments are account ID, exit proxy (empty for direct), and whether the exit came from the proxy pool.
 func (p *AccountPool) OnCaptcha(fn func(accountID string, proxy string, pooled bool)) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.captcha = fn
 }
 
-// reportCaptcha 在后台调用 OnCaptcha 设置的函数，调用方持有 p.mu
+// reportCaptcha invokes the OnCaptcha callback in the background; caller holds p.mu.
 func (p *AccountPool) reportCaptcha(entry *accountEntry) {
 	if p.captcha != nil {
 		go p.captcha(entry.AccountID, entry.Info.Proxy, entry.Info.ProxySource == "pool")
 	}
 }
 
-// CoolExit 让经同一出口的账号与访客会话冷却到 until，原因为人机验证拦截，proxy 为出口代理 URL，直连为空
+// CoolExit cools down all accounts and the guest session using the same exit until until due to a captcha block; proxy is the exit URL or empty for direct.
 func (p *AccountPool) CoolExit(proxy string, until time.Time) {
 	p.mu.Lock()
 	cooled := p.coolExitLocked(proxy, until)
@@ -810,7 +810,7 @@ func (p *AccountPool) CoolExit(proxy string, until time.Time) {
 	}
 }
 
-// coolExitLocked 让经 proxy 出口的账号与访客会话冷却到 until，已处于同一人机验证冷却窗口时不重复写入，调用方持有 p.mu
+// coolExitLocked cools down accounts and the guest session using proxy until until, skipping entries already in the same captcha cooldown window; caller holds p.mu.
 func (p *AccountPool) coolExitLocked(proxy string, until time.Time) bool {
 	cooled := false
 	until = until.Round(0)
@@ -823,12 +823,12 @@ func (p *AccountPool) coolExitLocked(proxy string, until time.Time) bool {
 		}
 		entry.Cooldown = cooldown{until: until, reason: "captcha"}
 		cooled = true
-		logging.Warn(entry.AccountID, "账号冷却", "至", until, "原因", reasonTexts["captcha"])
+		logging.Warn(entry.AccountID, "account cooldown", "until", until, "reason", reasonTexts["captcha"])
 	}
 	return cooled
 }
 
-// CaptchaCooldownUntil 返回账号因人机验证拦截冷却的截止时间，未处于人机验证冷却时为零值
+// CaptchaCooldownUntil returns the expiration time of an account's captcha cooldown, or zero if not in a captcha cooldown.
 func (p *AccountPool) CaptchaCooldownUntil(accountID string) time.Time {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -839,21 +839,21 @@ func (p *AccountPool) CaptchaCooldownUntil(accountID string) time.Time {
 	return entry.Cooldown.until
 }
 
-// rateLimitCooldown 是上游频率限制的首次冷却时长
+// rateLimitCooldown is the initial cooldown duration for upstream rate limits.
 const rateLimitCooldown = time.Minute
 
-// rateLimitMaxCooldown 是连续频率限制的冷却时长上限
+// rateLimitMaxCooldown is the maximum cooldown duration for consecutive rate limits.
 const rateLimitMaxCooldown = 10 * time.Minute
 
-// rateLimitBackoff 返回账号连续第 fails 次失败时的冷却时长，从 base 起逐次翻倍
+// rateLimitBackoff returns the cooldown duration for the fails-th consecutive failure, doubling from base.
 func rateLimitBackoff(base time.Duration, fails int) time.Duration {
 	return min(base<<min(fails-1, 4), rateLimitMaxCooldown)
 }
 
-// ipRestrictedSteps 是出口 IP 连续暂时受限时第二次起的冷却时长
+// ipRestrictedSteps lists cooldown durations from the second consecutive temporary exit IP restriction onward.
 var ipRestrictedSteps = []time.Duration{5 * time.Minute, 15 * time.Minute, 30 * time.Minute, time.Hour}
 
-// ipRestrictedBackoff 返回出口 IP 连续第 fails 次暂时受限时的冷却时长：首次为 base，之后依次为 5、15、30、60 分钟，每次不短于 base
+// ipRestrictedBackoff returns the cooldown duration for the fails-th consecutive temporary exit IP restriction: base on first failure, then 5, 15, 30, and 60 minutes, never shorter than base.
 func ipRestrictedBackoff(base time.Duration, fails int) time.Duration {
 	if fails <= 1 {
 		return base
@@ -861,7 +861,7 @@ func ipRestrictedBackoff(base time.Duration, fails int) time.Duration {
 	return max(base, ipRestrictedSteps[min(fails-2, len(ipRestrictedSteps)-1)])
 }
 
-// failureScope 返回错误是否只影响当前模型与冷却原因 code
+// failureScope returns whether an error only affects the current model and the cooldown reason code.
 func failureScope(err error) (bool, string) {
 	var protocolErr *gemini.ProtocolError
 	if errors.As(err, &protocolErr) {
@@ -887,7 +887,7 @@ func failureScope(err error) (bool, string) {
 	return false, "upstream_error"
 }
 
-// usageReset 返回用量上限与模型降级对应的冷却截止时刻：视频额度错误优先使用回答给出的重置时刻，其余用量上限与模型降级取官网已用满窗口的重置时刻
+// usageReset returns the cooldown expiration for usage limits and model downgrades: video quota errors prefer the reset timestamp from the response, while other usage limits and model downgrades use the reset timestamp of an exhausted official usage window.
 func usageReset(client *gemini.Client, err error) time.Time {
 	if reset := gemini.VideoQuotaReset(err); reset.After(time.Now()) {
 		return reset
@@ -900,7 +900,7 @@ func usageReset(client *gemini.Client, err error) time.Time {
 	return usageExhausted(client, time.Now())
 }
 
-// BindSession 将成功响应标识绑定到产生它的账号
+// BindSession binds a successful response identifier to the account that produced it.
 func (p *AccountPool) BindSession(sessionKey string, accountID string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -915,14 +915,14 @@ func (p *AccountPool) BindSession(sessionKey string, accountID string) {
 	p.sessions[sessionKey] = sessionBinding{AccountID: accountID, ExpiresAt: now.Add(p.sessionTTL)}
 }
 
-// ClearSession 结束显式会话的账号粘性
+// ClearSession ends explicit session affinity.
 func (p *AccountPool) ClearSession(sessionKey string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	delete(p.sessions, sessionKey)
 }
 
-// Size 返回当前可接收请求的账号与访客会话数量
+// Size returns the number of accounts and guest session currently available to serve requests.
 func (p *AccountPool) Size() int {
 	status := p.Status()
 	if status.Guest != nil && status.Guest.State == StateReady {
@@ -931,16 +931,16 @@ func (p *AccountPool) Size() int {
 	return status.Available
 }
 
-// CatalogAccount 是一个已就绪或已读取模型目录的账号，Ready 表示已就绪
+// CatalogAccount is a ready account or one whose model catalog has been loaded; Ready indicates readiness.
 type CatalogAccount struct {
 	ID     string
 	Client *gemini.Client
 	Ready  bool
-	// Guest 表示访客会话，只在没有可用账号时处理请求
+	// Guest indicates the guest session, used only when no logged-in account is available.
 	Guest bool
 }
 
-// CatalogAccounts 返回已就绪或已读取模型目录的账号，用于汇总模型目录
+// CatalogAccounts returns accounts that are ready or have loaded their model catalog, used to aggregate the catalog.
 func (p *AccountPool) CatalogAccounts() []CatalogAccount {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -955,7 +955,7 @@ func (p *AccountPool) CatalogAccounts() []CatalogAccount {
 	return accounts
 }
 
-// ModelAccounts 返回每个模型当前可调度的账号数，模型绑定了账号时只计绑定的账号
+// ModelAccounts returns the count of currently schedulable accounts per model, counting only bound accounts when a model has bindings.
 func (p *AccountPool) ModelAccounts() map[string]int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -977,21 +977,21 @@ func (p *AccountPool) ModelAccounts() map[string]int {
 	return counts
 }
 
-// ModelAvailability 是目标模型在账号池中的调度情况
+// ModelAvailability describes a target model's scheduling status in the pool.
 type ModelAvailability struct {
-	// Catalog 表示至少一个账号已就绪或已读取模型目录
+	// Catalog indicates at least one account is ready or has loaded its model catalog.
 	Catalog bool
-	// Known 表示至少一个账号的模型目录含该模型
+	// Known indicates at least one account's catalog includes the model.
 	Known bool
-	// Ready 表示有可调度该模型的账号
+	// Ready indicates an account is available to schedule the model.
 	Ready bool
-	// Reasons 为不可调度时支持该模型的各账号的原因
+	// Reasons lists unavailability reasons for accounts supporting the model when none are ready.
 	Reasons []string
-	// Pending 为尚未读取模型目录的未停用账号的状态
+	// Pending lists states of non-disabled accounts that have not yet loaded their model catalog.
 	Pending []string
 }
 
-// ModelAvailability 按请求 API key 与目标模型可用账号的模型目录返回该模型的调度情况
+// ModelAvailability returns the scheduling status of modelID across accounts allowed for the request's API key and target model.
 func (p *AccountPool) ModelAvailability(ctx context.Context, modelID string) ModelAvailability {
 	excluded := p.scopeExcluded(ctx, modelID, nil)
 	p.mu.Lock()
@@ -1026,24 +1026,24 @@ func (p *AccountPool) ModelAvailability(ctx context.Context, modelID string) Mod
 	return availability
 }
 
-// AccountReason 返回账号不能调度该模型的原因：不在请求 API key 或该模型的绑定账号中、冷却截止时间或账号状态
+// AccountReason returns why an account cannot schedule the model: outside the API key or model binding, cooldown expiration, or account state.
 func (p *AccountPool) AccountReason(ctx context.Context, accountID string, modelID string) string {
 	key, _ := ctx.Value(apiKeyContextKey{}).(string)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if scope, bound := p.apiKeyAccounts[key]; key != "" && bound && !slices.Contains(scope, accountID) {
-		return accountID + " 不在当前 API key 的绑定账号中"
+		return accountID + " is not bound to the current API key"
 	}
 	if scope, bound := p.modelBinding(modelID); bound && !slices.Contains(scope, accountID) {
-		return accountID + " 不在模型 " + modelID + " 的绑定账号中"
+		return accountID + " is not bound to model " + modelID
 	}
 	if entry := p.entry(accountID); entry != nil {
 		return p.unavailableReason(entry, time.Now(), modelID)
 	}
-	return accountID + " 已移除"
+	return accountID + " removed"
 }
 
-// unavailableReason 返回账号不能调度该模型的原因，调用方持有 p.mu
+// unavailableReason returns why an account cannot schedule the model; caller holds p.mu.
 func (p *AccountPool) unavailableReason(e *accountEntry, now time.Time, modelID string) string {
 	if until := p.blockedUntil(e, now, modelID); e.State == StateReady && !until.IsZero() {
 		value := e.Cooldown
@@ -1053,23 +1053,23 @@ func (p *AccountPool) unavailableReason(e *accountEntry, now time.Time, modelID 
 		if until.After(value.until) {
 			value = cooldown{until: until, reason: "usage_limit"}
 		}
-		reason := fmt.Sprintf("%s 冷却至 %s（%s", e.AccountID, until.Local().Format(time.TimeOnly), reasonTexts[value.reason])
+		reason := fmt.Sprintf("%s cooling down until %s (%s", e.AccountID, until.Local().Format(time.TimeOnly), reasonTexts[value.reason])
 		if value.cause != "" {
-			reason += "：" + value.cause
+			reason += ": " + value.cause
 		}
-		return reason + "）"
+		return reason + ")"
 	}
 	return e.AccountID + " " + string(e.State)
 }
 
-// Changed 返回账号状态下一次变化或请求槽释放时关闭的通道
+// Changed returns a channel closed on the next account state change or request slot release.
 func (p *AccountPool) Changed() <-chan struct{} {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.changed
 }
 
-// Status 返回账号池状态快照
+// Status returns a snapshot of the account pool status.
 func (p *AccountPool) Status() PoolStatus {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -1102,7 +1102,7 @@ func (p *AccountPool) Status() PoolStatus {
 	return status
 }
 
-// Usage 返回各账号最近读取的官网用量，refresh 为 true 时并发重新读取
+// Usage returns the most recently fetched official web usage for each account, refreshing concurrently when refresh is true.
 func (p *AccountPool) Usage(ctx context.Context, refresh bool) PoolUsageStatus {
 	p.mu.Lock()
 	now := time.Now()
@@ -1187,12 +1187,12 @@ func (e *accountEntry) status(now time.Time) AccountStatus {
 	return status
 }
 
-// schedulable 报告账号此刻能否接收目标模型的请求
+// schedulable reports whether the account can currently accept requests for the target model.
 func (p *AccountPool) schedulable(e *accountEntry, now time.Time, modelID string) bool {
 	return e.Client != nil && e.State == StateReady && p.blockedUntil(e, now, modelID).IsZero() && e.supportsModel(modelID)
 }
 
-// blockedUntil 返回账号或目标模型冷却的结束时间，账号已读取的用量有用满的窗口且该模型不是访客会话也提供的模型时不早于窗口重置时间，没有冷却时为零值；调用方持有 p.mu
+// blockedUntil returns when the account or model cooldown ends, not earlier than the reset time of an exhausted usage window unless the model is also offered by the guest session, or zero when not blocked; caller holds p.mu.
 func (p *AccountPool) blockedUntil(e *accountEntry, now time.Time, modelID string) time.Time {
 	var until time.Time
 	if now.Before(e.Cooldown.until) {
@@ -1207,7 +1207,7 @@ func (p *AccountPool) blockedUntil(e *accountEntry, now time.Time, modelID strin
 	return until
 }
 
-// quotaFree 报告账号解析出的该模型与访客会话解析出的模型相同，用量用满后官网改由这类模型回答；调用方持有 p.mu
+// quotaFree reports whether the model resolved by the account matches the model resolved by the guest session, which official web falls back to once quota is exhausted; caller holds p.mu.
 func (p *AccountPool) quotaFree(e *accountEntry, modelID string) bool {
 	model, err := e.Client.ResolveModel(modelID)
 	if err != nil {
@@ -1222,7 +1222,7 @@ func (p *AccountPool) quotaFree(e *accountEntry, modelID string) bool {
 	return false
 }
 
-// usageExhausted 返回账号已读取的用量中已用满的五小时或周窗口的最晚重置时间，没有用满的窗口时为零值
+// usageExhausted returns the latest reset time among exhausted 5-hour or weekly usage windows for the account, or zero if none are exhausted.
 func usageExhausted(client *gemini.Client, now time.Time) time.Time {
 	if client == nil {
 		return time.Time{}
@@ -1255,7 +1255,7 @@ func errorText(err error) string {
 	return logging.SanitizeError(err.Error())
 }
 
-// nextAvailable 优先在账号中选择，没有可调度的账号时使用访客会话
+// nextAvailable prefers logged-in accounts and falls back to the guest session when none are schedulable.
 func (p *AccountPool) nextAvailable(now time.Time, modelID string, excludedAccountIDs map[string]struct{}) *accountEntry {
 	if entry := p.nextFrom(now, modelID, excludedAccountIDs, false); entry != nil {
 		return entry
@@ -1263,7 +1263,7 @@ func (p *AccountPool) nextAvailable(now time.Time, modelID string, excludedAccou
 	return p.nextFrom(now, modelID, excludedAccountIDs, true)
 }
 
-// nextFrom 在账号或访客会话中选择：先取请求槽空闲的账号，都不空闲时取全部账号，其中上下文窗口最大的按调度策略选择
+// nextFrom selects among accounts or the guest session: preferring accounts with free request slots first, then all accounts, choosing among those with the largest context window according to the scheduling strategy.
 func (p *AccountPool) nextFrom(now time.Time, modelID string, excludedAccountIDs map[string]struct{}, guest bool) *accountEntry {
 	if len(p.entries) == 0 {
 		return nil
@@ -1299,7 +1299,7 @@ func (p *AccountPool) nextFrom(now time.Time, modelID string, excludedAccountIDs
 	return nil
 }
 
-// guest 报告条目是否为访客会话
+// guest reports whether the entry is the guest session.
 func (e *accountEntry) guest() bool {
 	return e.Info.Source == SourceGuest
 }
@@ -1324,7 +1324,7 @@ func (p *AccountPool) entry(accountID string) *accountEntry {
 	return nil
 }
 
-// LookupAccount 零分配查找池中账号的规范 ID、状态与启用标记
+// LookupAccount looks up an account's canonical ID, state, and enabled flag without allocation.
 func (p *AccountPool) LookupAccount(accountID string) (id string, state string, enabled bool, ok bool) {
 	accountID = strings.TrimSpace(accountID)
 	if accountID == "" {

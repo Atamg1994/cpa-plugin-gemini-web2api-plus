@@ -3,32 +3,32 @@ package adapter
 import (
 	"context"
 	"fmt"
-	"sync"
-	"sync/atomic"
-	"time"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/balancer"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/logging"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/requestdb"
 	"golang.org/x/sync/semaphore"
+	"sync"
+	"sync/atomic"
+	"time"
 )
 
-// conversationRegistry 保存不可变响应快照和线性会话锁，配置账本库后会话写入 sessions 表并在重启后恢复
+// conversationRegistry stores immutable response snapshots and linear session locks; when the request store is configured, sessions are persisted to the sessions table and restored on restart
 type conversationRegistry struct {
 	states map[string]conversationEntry
 	locks  map[string]*conversationLock
 	ttl    time.Duration
 	lastGC time.Time
 	store  *requestdb.Store
-	// temporary 为不写入网页历史的账号以普通会话发送的会话，键为 CID，不再被续接后从网页历史删除
+	// temporary tracks regular-chat CIDs sent for accounts without history persistence; deleted from web history once no longer continued
 	temporary map[string]temporaryChat
-	// active 记录正在处理中的 CID 引用计数，定时清理跳过进行中的会话
+	// active tracks reference counts of in-flight CIDs so periodic cleanup skips active conversations
 	active  map[string]int
 	pruning atomic.Bool
 	mu      sync.Mutex
 }
 
-// temporaryChat 是待删除的网页会话所属账号、模型信息与最近一次生成结束的时间
+// temporaryChat records the owning account, model info, and last completion time of a web conversation pending deletion
 type temporaryChat struct {
 	accountID string
 	mode      int
@@ -57,15 +57,15 @@ var conversations = conversationRegistry{
 	active:    make(map[string]int),
 }
 
-// continueSession 是设置页的续接官网会话开关，关闭时每个请求新建网页会话
+// continueSession is the web conversation continuation toggle from settings; when disabled, each request starts a new web conversation
 var continueSession atomic.Bool
 
-// SetContinueSession 设置续接官网会话开关
+// SetContinueSession sets the web conversation continuation toggle
 func SetContinueSession(enabled bool) {
 	continueSession.Store(enabled)
 }
 
-// ConfigureSessionTTL 设置显式会话状态的有效期
+// ConfigureSessionTTL sets the TTL for explicit conversation states
 func ConfigureSessionTTL(ttl time.Duration) {
 	conversations.mu.Lock()
 	defer conversations.mu.Unlock()
@@ -89,7 +89,7 @@ func (r *conversationRegistry) get(key string) (*gemini.ConversationState, strin
 	return gemini.NewConversationStateFrom(entry.snapshot), entry.accountID, entry.contextTokens, true
 }
 
-// isLatest 判断快照是否为其网页会话中最新一轮的回答
+// isLatest reports whether snapshot is the latest turn reply in its web conversation
 func (r *conversationRegistry) isLatest(snapshot gemini.ConversationSnapshot) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -132,12 +132,12 @@ func (r *conversationRegistry) put(state *gemini.ConversationState, accountID st
 	store.SaveSessions(sessions)
 }
 
-// markTemporary 登记一个结束生成后需要从网页历史删除的会话
+// markTemporary registers a conversation to be deleted from web history after generation completes
 func (r *conversationRegistry) markTemporary(snapshot gemini.ConversationSnapshot, accountID string) {
 	r.markTemporaryChat(snapshot, accountID, "", 0)
 }
 
-// markTemporaryChat 登记一个结束生成后需要从网页历史删除的会话，同一 CID 再次登记时保留已有的非零模型信息
+// markTemporaryChat registers a conversation for web-history deletion, preserving existing non-zero model info when re-registered for the same CID
 func (r *conversationRegistry) markTemporaryChat(snapshot gemini.ConversationSnapshot, accountID string, variant string, level gemini.ThinkingLevel) {
 	if snapshot.CID == "" {
 		return
@@ -164,7 +164,7 @@ func (r *conversationRegistry) markTemporaryChat(snapshot gemini.ConversationSna
 	}
 }
 
-// isTemporary 报告会话是否已登记为待删除的临时普通会话
+// isTemporary reports whether a conversation is registered as a temporary regular chat pending deletion
 func (r *conversationRegistry) isTemporary(cid string) bool {
 	if cid == "" {
 		return false
@@ -175,7 +175,7 @@ func (r *conversationRegistry) isTemporary(cid string) bool {
 	return ok
 }
 
-// hold 标记 CID 正有生成请求使用，返回的释放函数在请求退出时递减引用计数
+// hold marks CID as currently in use by a generation request and returns a release function that decrements the reference count on exit
 func (r *conversationRegistry) hold(cid string) func() {
 	if cid == "" {
 		return func() {}
@@ -197,7 +197,7 @@ func (r *conversationRegistry) hold(cid string) func() {
 	}
 }
 
-// takeTemporary 取出不再被续接的待删除会话：生成结束超过一分钟、没有进行中的请求且没有未过期的续接条目指向它，all 为真时取出全部
+// takeTemporary extracts conversations pending deletion that are no longer continued (finished >1m ago, no active requests, and no unexpired continuation entries), or all if all is true
 func (r *conversationRegistry) takeTemporary(now time.Time, all bool) map[string]temporaryChat {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -217,7 +217,7 @@ func (r *conversationRegistry) takeTemporary(now time.Time, all bool) map[string
 	return taken
 }
 
-// deleteChats 按官网侧栏删除流程从各会话所属账号的网页历史中删除会话（GzXR5e、qWymEb 及关联异步任务的 Q4Gw3c）
+// deleteChats deletes conversations from each owning account's web history via the sidebar deletion flow (GzXR5e, qWymEb, and Q4Gw3c for associated async tasks)
 func deleteChats(ctx context.Context, pool *balancer.AccountPool, chats map[string]temporaryChat) {
 	for cid, chat := range chats {
 		client := pool.Client(chat.accountID)
@@ -225,14 +225,14 @@ func deleteChats(ctx context.Context, pool *balancer.AccountPool, chats map[stri
 			continue
 		}
 		if err := client.DeleteConversation(ctx, cid, chat.mode, chat.variant, chat.level); err != nil {
-			logging.Warn(chat.accountID, "删除网页会话失败", "会话", cid, "错误", err)
+			logging.Warn(chat.accountID, "Failed to delete web conversation", "conversation", cid, "error", err)
 			continue
 		}
-		logging.Info(chat.accountID, "已删除网页会话", "会话", cid)
+		logging.Info(chat.accountID, "Deleted web conversation", "conversation", cid)
 	}
 }
 
-// CleanupTemporaryChats 每分钟从网页历史删除不再被续接的临时会话，直到 ctx 结束
+// CleanupTemporaryChats deletes uncontinued temporary conversations from web history every minute until ctx is done
 func CleanupTemporaryChats(ctx context.Context, pool *balancer.AccountPool) {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
@@ -246,19 +246,19 @@ func CleanupTemporaryChats(ctx context.Context, pool *balancer.AccountPool) {
 	}
 }
 
-// DeleteTemporaryChats 从网页历史删除全部临时会话，服务停止时调用
+// DeleteTemporaryChats deletes all temporary conversations from web history; called on service shutdown
 func DeleteTemporaryChats(ctx context.Context, pool *balancer.AccountPool) {
 	deleteChats(ctx, pool, conversations.takeTemporary(time.Now(), true))
 }
 
-// configureCooldownStore 让账号与模型冷却写入账本库，并恢复上次运行保存的未结束冷却
+// configureCooldownStore persists account and model cooldowns to the store and restores any active cooldowns from the previous run
 func configureCooldownStore(pool *balancer.AccountPool, store *requestdb.Store) {
 	if store == nil {
 		return
 	}
 	stored, err := store.Cooldowns(context.Background(), time.Now())
 	if err != nil {
-		logging.Warn(logging.SourceService, "读取冷却失败", "错误", err)
+		logging.Warn(logging.SourceService, "Failed to load cooldowns", "error", err)
 	}
 	cooldowns := make([]balancer.Cooldown, 0, len(stored))
 	for _, value := range stored {
@@ -271,15 +271,15 @@ func configureCooldownStore(pool *balancer.AccountPool, store *requestdb.Store) 
 			values = append(values, requestdb.StoredCooldown{Account: value.Account, Model: value.Model, Until: value.Until, Reason: value.Reason})
 		}
 		if err := store.SaveCooldowns(context.Background(), values); err != nil {
-			logging.Warn(logging.SourceService, "保存冷却失败", "错误", err)
+			logging.Warn(logging.SourceService, "Failed to save cooldowns", "error", err)
 		}
 	})
 	if len(cooldowns) > 0 {
-		logging.Info(logging.SourceService, "恢复冷却", "数量", len(cooldowns))
+		logging.Info(logging.SourceService, "Restored cooldowns", "count", len(cooldowns))
 	}
 }
 
-// configureSessionStore 让会话登记写入账本库，并恢复上次运行保存的未过期会话
+// configureSessionStore persists session registrations to the store and restores unexpired sessions from the previous run
 func configureSessionStore(pool *balancer.AccountPool, store *requestdb.Store) {
 	if store == nil {
 		return
@@ -292,7 +292,7 @@ func configureSessionStore(pool *balancer.AccountPool, store *requestdb.Store) {
 	}
 	sessions, err := store.Sessions(context.Background(), time.Now())
 	if err != nil {
-		logging.Warn(logging.SourceService, "读取会话失败", "错误", err)
+		logging.Warn(logging.SourceService, "Failed to load sessions", "error", err)
 		return
 	}
 	conversations.mu.Lock()
@@ -306,12 +306,12 @@ func configureSessionStore(pool *balancer.AccountPool, store *requestdb.Store) {
 	}
 	conversations.mu.Unlock()
 	if len(sessions) > 0 {
-		logging.Info(logging.SourceService, "恢复会话", "数量", len(sessions))
+		logging.Info(logging.SourceService, "Restored sessions", "count", len(sessions))
 		go bindRestoredSessions(pool, sessions)
 	}
 }
 
-// DetachStorage 在 store 关闭前解除会话登记与全局存储对它的引用，避免进程内重建运行时继续写入已关闭的存储
+// DetachStorage detaches session registry and shared store references before closing store, preventing in-process runtime rebuilds from writing to a closed store
 func DetachStorage(store *requestdb.Store) {
 	if store == nil {
 		return
@@ -324,7 +324,7 @@ func DetachStorage(store *requestdb.Store) {
 	conversations.mu.Unlock()
 }
 
-// bindRestoredSessions 在所属账号的客户端创建后把恢复的会话绑定回该账号，会话到期后不再等待
+// bindRestoredSessions binds restored sessions back to their owning account once its client is created, stopping once the session expires
 func bindRestoredSessions(pool *balancer.AccountPool, sessions []requestdb.StoredSession) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -347,7 +347,7 @@ func bindRestoredSessions(pool *balancer.AccountPool, sessions []requestdb.Store
 	}
 }
 
-// acquire 在请求生命周期内取得线性会话的独占权
+// acquire acquires exclusive access to a linear conversation for the lifetime of a request
 func (r *conversationRegistry) acquire(ctx context.Context, key string) (func(), error) {
 	if key == "" {
 		return func() {}, nil
@@ -400,26 +400,26 @@ func (r *conversationRegistry) cleanupLocked(now time.Time) {
 		go func() {
 			defer r.pruning.Store(false)
 			if err := store.PruneSessions(context.Background(), now); err != nil {
-				logging.Warn(logging.SourceService, "清理会话失败", "错误", err)
+				logging.Warn(logging.SourceService, "Failed to prune sessions", "error", err)
 			}
 		}()
 	}
 }
 
-// continuationInputError 返回续接官网会话开关关闭时请求所带扩展续接输入的错误，fields 依次为输入名称与值，开关打开或输入都为空时为 nil
+// continuationInputError returns an error if the request carries extended continuation inputs while web conversation continuation is disabled; fields are name/value pairs, returning nil if enabled or all values are empty
 func continuationInputError(fields ...string) error {
 	if continueSession.Load() {
 		return nil
 	}
 	for index := 0; index+1 < len(fields); index += 2 {
 		if fields[index+1] != "" {
-			return fmt.Errorf("%s 需要续接官网会话：在设置中打开“续接官网会话”（GEMINI_CONTINUE_SESSION=true），或每轮发送完整对话", fields[index])
+			return fmt.Errorf("%s requires web conversation continuation: enable \"Continue web conversation\" (GEMINI_CONTINUE_SESSION=true) in settings, or send the full conversation on each turn", fields[index])
 		}
 	}
 	return nil
 }
 
-// conversationKey 返回请求续接的网页会话键，续接官网会话开关关闭时为空
+// conversationKey returns the web conversation key requested for continuation, or empty when web conversation continuation is disabled
 func conversationKey(previousResponseID string, conversationID string, headerValue string) string {
 	if !continueSession.Load() {
 		return ""

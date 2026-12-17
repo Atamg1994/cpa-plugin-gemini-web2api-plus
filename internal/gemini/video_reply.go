@@ -9,25 +9,25 @@ import (
 	"time"
 )
 
-// ErrVideoQuota 表示账号的视频生成额度已用尽或视频生成暂时受限
-var ErrVideoQuota = errors.New("账号的视频生成额度已用尽或暂时受限")
+// ErrVideoQuota indicates the account's video generation quota is exhausted or temporarily rate-limited.
+var ErrVideoQuota = errors.New("account video generation quota is exhausted or temporarily limited")
 
-// VideoQuotaError 携带上游在视频额度拒答中给出的重置时刻，ResetAt 为零时使用默认模型冷却时长
+// VideoQuotaError carries the reset timestamp reported in an upstream video quota refusal; zero ResetAt falls back to the default model cooldown.
 type VideoQuotaError struct {
 	ResetAt time.Time
 }
 
-// Error 返回视频额度受限的说明
+// Error returns the video quota limit error message.
 func (e *VideoQuotaError) Error() string {
 	return ErrVideoQuota.Error()
 }
 
-// Is 把 VideoQuotaError 匹配到 ErrVideoQuota
+// Is matches VideoQuotaError against ErrVideoQuota.
 func (e *VideoQuotaError) Is(target error) bool {
 	return target == ErrVideoQuota
 }
 
-// VideoQuotaReset 返回错误携带的视频额度重置时刻，未携带时为零值
+// VideoQuotaReset returns the video quota reset timestamp carried by err, or zero if absent.
 func VideoQuotaReset(err error) time.Time {
 	var quotaErr *VideoQuotaError
 	if errors.As(err, &quotaErr) {
@@ -36,7 +36,7 @@ func VideoQuotaReset(err error) time.Time {
 	return time.Time{}
 }
 
-// videoQuotaPhrases 是官网在视频额度用尽或视频限流时以文字回复给出的特征短语（小写匹配）
+// videoQuotaPhrases are characteristic phrases (matched lowercase) in text replies when video quota is exhausted or rate-limited.
 var videoQuotaPhrases = []string{
 	"out of video generation quota",
 	"limit resets",
@@ -49,7 +49,7 @@ var videoQuotaPhrases = []string{
 	"try again in",
 }
 
-// videoRefusalPhrases 是官网拒绝生成视频但未给出固定失败文字时的拒答短语（小写匹配）
+// videoRefusalPhrases are refusal phrases (matched lowercase) when Gemini Web refuses to generate a video without returning a fixed failure text.
 var videoRefusalPhrases = []string{
 	"can't generate",
 	"cannot generate",
@@ -58,7 +58,7 @@ var videoRefusalPhrases = []string{
 	"can't help with",
 }
 
-// maxVideoResetHorizon 是接受上游重置时刻的最大跨度
+// maxVideoResetHorizon is the maximum future horizon accepted for an upstream reset timestamp.
 const maxVideoResetHorizon = 7*24*time.Hour + time.Hour
 
 var (
@@ -67,7 +67,7 @@ var (
 	videoResetClockPattern    = regexp.MustCompile(`(?i)\b(?:at|until)\s+(\d{1,2}:\d{2}\s*(?:AM|PM))\b`)
 )
 
-// isVideoQuotaText 判断视频请求的文字回复是否属于额度用尽或限流拒答
+// isVideoQuotaText reports whether a video request's text reply indicates quota exhaustion or rate limiting.
 func isVideoQuotaText(text string) bool {
 	lower := strings.ToLower(text)
 	for _, phrase := range videoQuotaPhrases {
@@ -78,7 +78,7 @@ func isVideoQuotaText(text string) bool {
 	return false
 }
 
-// isVideoRefusalText 判断视频请求的文字回复是否属于视频拒答
+// isVideoRefusalText reports whether a video request's text reply is a video generation refusal.
 func isVideoRefusalText(text string) bool {
 	lower := strings.ToLower(text)
 	for _, phrase := range videoRefusalPhrases {
@@ -89,7 +89,7 @@ func isVideoRefusalText(text string) bool {
 	return false
 }
 
-// parseVideoResetTime 从上游额度提示或拒答正文中解析未来重置时刻，未找到或超出合理范围时返回零值
+// parseVideoResetTime parses a future reset timestamp from upstream quota notices or refusal text, returning zero if not found or out of range.
 func parseVideoResetTime(now time.Time, texts ...string) time.Time {
 	for _, text := range texts {
 		if text == "" {
@@ -139,7 +139,7 @@ func parseVideoResetTime(now time.Time, texts ...string) time.Time {
 	return time.Time{}
 }
 
-// normalizeMeridiemClock 把 12 小时制时间字符串规范为 "3:04 PM" 形式
+// normalizeMeridiemClock normalizes a 12-hour clock string into "3:04 PM" form.
 func normalizeMeridiemClock(raw string) string {
 	cleaned := strings.ToUpper(strings.TrimSpace(raw))
 	suffix := cleaned[len(cleaned)-2:]
@@ -147,12 +147,12 @@ func normalizeMeridiemClock(raw string) string {
 	return clock + " " + suffix
 }
 
-// validVideoReset 判断候选重置时刻是否位于未来合理窗口内
+// validVideoReset reports whether a candidate reset timestamp lies within a reasonable future window.
 func validVideoReset(now, reset time.Time) bool {
 	return reset.After(now) && !reset.After(now.Add(maxVideoResetHorizon))
 }
 
-// videoQuotaErrorFromRichContent 从视频富内容字段中提取额度用尽状态与重置时间戳，未命中或包含成品视频地址时返回 nil
+// videoQuotaErrorFromRichContent extracts quota-exhausted status and reset timestamp from video rich content, returning nil if absent or if a finished video URL is present.
 func videoQuotaErrorFromRichContent(raw any) *ProtocolError {
 	file, _ := valueAt(raw, 0, 0, 0, 0)
 	if mediaURL, _ := stringAt(file, 7, 1); mediaURL != "" {
@@ -172,7 +172,7 @@ func videoQuotaErrorFromRichContent(raw any) *ProtocolError {
 	return videoQuotaError("", detail, resetAt)
 }
 
-// scanVideoQuotaRichContent 递归扫描视频富内容中的额度耗尽说明与 [unix秒, 纳秒] 重置时间戳
+// scanVideoQuotaRichContent recursively scans video rich content for quota exhaustion text and [unixSeconds, nanos] reset timestamps.
 func scanVideoQuotaRichContent(value any) (string, int64) {
 	var detail string
 	var resetUnix int64
@@ -204,7 +204,7 @@ func scanVideoQuotaRichContent(value any) (string, int64) {
 	return detail, resetUnix
 }
 
-// int64Value 把 JSON 数字解码出的数值转为 int64
+// int64Value converts a JSON-decoded number to int64.
 func int64Value(value any) (int64, bool) {
 	switch typed := value.(type) {
 	case float64:
@@ -217,18 +217,18 @@ func int64Value(value any) (int64, bool) {
 	return 0, false
 }
 
-// videoQuotaError 返回视频额度用尽或视频限流的可重试 429 协议错误
+// videoQuotaError returns a retryable 429 ProtocolError for video quota exhaustion or rate limiting.
 func videoQuotaError(text, limitNotice string, resetAt time.Time) *ProtocolError {
 	detail := strings.TrimSpace(limitNotice)
 	if detail == "" {
 		detail = strings.TrimSpace(text)
 	}
-	message := "账号的视频生成额度已用尽或暂时受限，稍后重试或切换其他账号"
+	message := "account video generation quota is exhausted or temporarily limited; retry later or switch accounts"
 	if !resetAt.IsZero() {
-		message = fmt.Sprintf("账号的视频生成额度已用尽或暂时受限，预计 %s 后恢复", resetAt.Local().Format(time.TimeOnly))
+		message = fmt.Sprintf("account video generation quota is exhausted or temporarily limited; expected to reset at %s", resetAt.Local().Format(time.TimeOnly))
 	}
 	if detail != "" {
-		message += "：" + detail
+		message += ": " + detail
 	}
 	return &ProtocolError{
 		HTTPStatus: 429,
@@ -239,22 +239,22 @@ func videoQuotaError(text, limitNotice string, resetAt time.Time) *ProtocolError
 	}
 }
 
-// videoRefusalError 返回官网拒绝生成视频的可重试 502 协议错误
+// videoRefusalError returns a retryable 502 ProtocolError when Gemini Web refuses to generate a video.
 func videoRefusalError(text string) *ProtocolError {
 	return &ProtocolError{
 		HTTPStatus: 502,
 		Code:       502,
-		Message:    fmt.Sprintf("官网拒绝生成视频，未返回视频文件：%s", strings.TrimSpace(text)),
+		Message:    fmt.Sprintf("Gemini Web refused to generate video and returned no video file: %s", strings.TrimSpace(text)),
 		Retryable:  true,
 		Cause:      ErrUpstreamFailureText,
 	}
 }
 
-// noVideoError 返回视频生成只有文字回答或没有内容、未产出视频时的可重试 502 协议错误
+// noVideoError returns a retryable 502 ProtocolError when video generation returns only text or empty content without producing a video.
 func noVideoError(text string) *ProtocolError {
-	message := "官网未返回生成的视频，请稍后重试"
+	message := "Gemini Web did not return a generated video; please retry later"
 	if text = strings.TrimSpace(text); text != "" {
-		message = "官网未生成视频，返回了文字回复：" + text
+		message = "Gemini Web did not generate a video and returned text instead: " + text
 	}
 	return &ProtocolError{HTTPStatus: 502, Code: 502, Message: message, Retryable: true, Cause: ErrUpstreamFailureText}
 }

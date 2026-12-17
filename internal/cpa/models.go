@@ -2,12 +2,12 @@ package cpa
 
 import (
 	"encoding/json"
-	"sort"
-	"strings"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/adapter"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/config"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/pluginapi"
+	"sort"
+	"strings"
 )
 
 type rpcAuthModelRequest struct {

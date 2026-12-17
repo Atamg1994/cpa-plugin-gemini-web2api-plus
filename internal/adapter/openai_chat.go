@@ -19,7 +19,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// ChatMessage 表示 OpenAI Chat 消息
+// ChatMessage represents an OpenAI Chat message
 type ChatMessage struct {
 	Role            string            `json:"role"`
 	Content         json.RawMessage   `json:"content"`
@@ -31,7 +31,7 @@ type ChatMessage struct {
 	TranscriptItems []json.RawMessage `json:"-"`
 }
 
-// OpenAIToolCall 表示 OpenAI 函数调用
+// OpenAIToolCall represents an OpenAI function tool call
 type OpenAIToolCall struct {
 	ID       string            `json:"id"`
 	Type     string            `json:"type"`
@@ -39,19 +39,19 @@ type OpenAIToolCall struct {
 	Custom   *OpenAICustomCall `json:"custom,omitempty"`
 }
 
-// OpenAICustomCall 表示 custom 工具调用的名称与原始输入
+// OpenAICustomCall holds the name and raw input of a custom tool call
 type OpenAICustomCall struct {
 	Name  string `json:"name"`
 	Input string `json:"input"`
 }
 
-// OpenAIFunction 表示函数调用的名称与参数，也是旧式 function_call 的结构
+// OpenAIFunction holds the name and arguments of a function call, also used for legacy function_call
 type OpenAIFunction struct {
 	Name      string `json:"name"`
 	Arguments string `json:"arguments"`
 }
 
-// OpenAITool 表示 OpenAI 函数定义
+// OpenAITool represents an OpenAI tool definition
 type OpenAITool struct {
 	Type     string `json:"type"`
 	Function struct {
@@ -66,7 +66,7 @@ type OpenAITool struct {
 	} `json:"custom"`
 }
 
-// ChatRequest 表示 OpenAI Chat 请求
+// ChatRequest represents an OpenAI Chat Completions request
 type ChatRequest struct {
 	Messages            []ChatMessage      `json:"messages"`
 	Stream              bool               `json:"stream"`
@@ -96,36 +96,36 @@ type ChatRequest struct {
 	Audio               *ChatAudioOptions  `json:"audio,omitempty"`
 	ExtraBody           ChatExtraBody      `json:"extra_body,omitempty"`
 	legacyFunctions     bool
-	// TruncateTo 大于 0 时提示词超过这个 token 数就从最早的轮次删起
+	// TruncateTo, when > 0, drops oldest turns whenever prompt tokens exceed this limit
 	TruncateTo int `json:"-"`
 }
 
-// ChatExtraBody 表示 Gemini OpenAI 兼容层的 extra_body 扩展
+// ChatExtraBody holds extra_body extensions for the Gemini OpenAI compatibility layer
 type ChatExtraBody struct {
 	Google struct {
 		ThinkingConfig *ChatThinkingConfig `json:"thinking_config"`
 	} `json:"google"`
 }
 
-// ChatThinkingConfig 表示 extra_body.google.thinking_config
+// ChatThinkingConfig represents extra_body.google.thinking_config
 type ChatThinkingConfig struct {
 	ThinkingLevel   string `json:"thinking_level"`
 	ThinkingBudget  *int   `json:"thinking_budget"`
 	IncludeThoughts *bool  `json:"include_thoughts"`
 }
 
-// ChatAudioOptions 表示 OpenAI Chat 的音频输出参数
+// ChatAudioOptions holds audio output options for OpenAI Chat
 type ChatAudioOptions struct {
 	Format string `json:"format"`
 	Voice  string `json:"voice"`
 }
 
-// ChatStreamOptions 表示 OpenAI Chat 流选项
+// ChatStreamOptions holds stream options for OpenAI Chat
 type ChatStreamOptions struct {
 	IncludeUsage bool `json:"include_usage"`
 }
 
-// ChatCompletionHandler 处理 OpenAI Chat Completions
+// ChatCompletionHandler handles OpenAI Chat Completions
 func ChatCompletionHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var request ChatRequest
@@ -317,7 +317,7 @@ func ChatCompletionHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	}
 }
 
-// choiceCount 返回请求的 n，缺省为 1；小于 1 时与 OpenAI 一样返回 400 并报告 false
+// choiceCount returns the requested n (defaulting to 1), or writes a 400 error matching OpenAI and returns false if < 1
 func choiceCount(c *gin.Context, n *int) (int, bool) {
 	if n == nil {
 		return 1, true
@@ -329,7 +329,7 @@ func choiceCount(c *gin.Context, n *int) (int, bool) {
 	return *n, true
 }
 
-// addUsage 返回两次生成用量之和，其中一个为空时返回另一个
+// addUsage sums two usage structs, returning the non-nil one when the other is nil
 func addUsage(total *gemini.Usage, usage *gemini.Usage) *gemini.Usage {
 	if total == nil {
 		return usage
@@ -343,14 +343,14 @@ func addUsage(total *gemini.Usage, usage *gemini.Usage) *gemini.Usage {
 	}
 }
 
-// recordChoiceUsage 在逐个生成多个 choice 后把各次用量之和记入请求跟踪
+// recordChoiceUsage records total token usage in the request trace after generating multiple choices sequentially
 func recordChoiceUsage(c *gin.Context, n int, usage *gemini.Usage) {
 	if n > 1 && usage != nil {
 		logging.FromContext(c.Request.Context()).SetUsage(usage.PromptTokens, usage.ThoughtTokens, usage.CompletionTokens)
 	}
 }
 
-// chatToolNames 返回调用 ID 到结果标签的映射，连续的调用消息算作同一轮
+// chatToolNames returns a map from call ID to result label, treating consecutive tool-call messages as a single turn
 func chatToolNames(messages []ChatMessage) map[string]string {
 	names := map[string]string{}
 	var turn []toolCallRef
@@ -410,7 +410,7 @@ func buildOpenAIChatPrompt(c *gin.Context, client *gemini.Client, request ChatRe
 	return prompt, files, nil
 }
 
-// truncateTurns 在提示词超过 limit 个 token 时从最早的一轮起整轮删除，每删一轮减去其角色块的 token 数：一轮从系统消息之后第一条消息开始，到下一条 user 消息之前，最后一条 user 消息所在的轮次保留
+// truncateTurns drops whole turns from oldest to newest when prompt tokens exceed limit, subtracting each dropped role block's tokens; a turn spans from the first post-system message to before the next user message, preserving the final user turn
 func truncateTurns(turns []transcriptTurn, turnFiles [][]gemini.FileData, suffix string, limit int) ([]transcriptTurn, [][]gemini.FileData) {
 	tokens := tokencount.Content(renderTranscript(turns, suffix)) + mediaTokens(slices.Concat(turnFiles...))
 	start := 0
@@ -434,7 +434,7 @@ func truncateTurns(turns []transcriptTurn, turnFiles [][]gemini.FileData, suffix
 	return turns, turnFiles
 }
 
-// speakerText 在带 name 的消息正文前写上说话人名称
+// speakerText prepends the speaker name to message text when name is set
 func speakerText(name string, text string) string {
 	if name == "" || text == "" {
 		return text
@@ -616,7 +616,7 @@ func writeOpenAIUsageChunk(w io.Writer, id string, created int64, model string, 
 	}))
 }
 
-// writeOpenAIStreamError 在已开始的流中写入 OpenAI 错误对象
+// writeOpenAIStreamError writes an OpenAI error object into an already-started stream
 func writeOpenAIStreamError(w io.Writer, status int, code string, err error) error {
 	return writeSSEJSON(w, gin.H{"error": openAIErrorObject(status, code, err.Error())})
 }
@@ -632,7 +632,7 @@ func writeSSEJSON(w io.Writer, payload interface{}) error {
 	return streamio.Flush(w)
 }
 
-// writeSSEDone 写入结束标记并传播发送错误
+// writeSSEDone writes the [DONE] sentinel and propagates any write error
 func writeSSEDone(w io.Writer) error {
 	if _, err := fmt.Fprint(w, "data: [DONE]\n\n"); err != nil {
 		return err
@@ -646,7 +646,7 @@ func setSSEHeaders(c *gin.Context) {
 	c.Header("Connection", "keep-alive")
 }
 
-// mergeLegacyFunctions 把历史中的旧式 function_call 与 function 角色消息改写为工具调用与工具消息，再把本轮的 functions 与 function_call 并入 tools 与 tool_choice
+// mergeLegacyFunctions rewrites historical legacy function_call and function-role messages into tool calls/messages and merges current functions and function_call into tools and tool_choice
 func (request *ChatRequest) mergeLegacyFunctions() error {
 	for index, message := range request.Messages {
 		if message.FunctionCall != nil {
@@ -665,7 +665,7 @@ func (request *ChatRequest) mergeLegacyFunctions() error {
 		Parameters  json.RawMessage `json:"parameters"`
 	}
 	if err := json.Unmarshal(request.Functions, &functions); err != nil {
-		return fmt.Errorf("functions 无效: %w", err)
+		return fmt.Errorf("invalid functions: %w", err)
 	}
 	for _, function := range functions {
 		tool := OpenAITool{Type: "function"}
@@ -709,7 +709,7 @@ func openAIToolBridge(request ChatRequest) (ToolBridge, error) {
 			continue
 		}
 		if tool.Type != "function" || tool.Function.Name == "" {
-			return ToolBridge{}, fmt.Errorf("仅支持 function 与 custom 工具")
+			return ToolBridge{}, fmt.Errorf("only function and custom tools are supported")
 		}
 		parameters := tool.Function.Parameters
 		if len(parameters) == 0 {
@@ -731,7 +731,7 @@ func openAIToolBridge(request ChatRequest) (ToolBridge, error) {
 			} `json:"json_schema"`
 		}
 		if err := json.Unmarshal(request.ResponseFormat, &responseFormat); err != nil {
-			return ToolBridge{}, fmt.Errorf("response_format 无效: %w", err)
+			return ToolBridge{}, fmt.Errorf("invalid response_format: %w", err)
 		}
 		switch responseFormat.Type {
 		case "json_object":
@@ -739,12 +739,12 @@ func openAIToolBridge(request ChatRequest) (ToolBridge, error) {
 		case "json_schema":
 			bridge.JSONSchema = responseFormat.JSONSchema.Schema
 			if len(bridge.JSONSchema) == 0 || string(bridge.JSONSchema) == "null" {
-				return ToolBridge{}, fmt.Errorf("response_format.json_schema.schema 不能为空")
+				return ToolBridge{}, fmt.Errorf("response_format.json_schema.schema cannot be empty")
 			}
 			bridge.SchemaUnchecked = responseFormat.JSONSchema.Strict == nil || !*responseFormat.JSONSchema.Strict
 		case "text", "":
 		default:
-			return ToolBridge{}, fmt.Errorf("不支持的 response_format.type %q", responseFormat.Type)
+			return ToolBridge{}, fmt.Errorf("unsupported response_format.type %q", responseFormat.Type)
 		}
 	}
 	return bridge, bridge.checkExplicitTool()
@@ -822,7 +822,7 @@ func openAIToolCallResponses(calls []ToolCall, bridge ToolBridge) []gin.H {
 	return result
 }
 
-// openAIToolCallItem 按声明的工具类型把工具调用投影为 Chat 的 tool_calls 项
+// openAIToolCallItem projects a tool call into a Chat tool_calls item according to the declared tool type
 func openAIToolCallItem(call ToolCall, bridge ToolBridge) gin.H {
 	if bridge.tool(call.Name).Kind == "custom" {
 		return gin.H{"id": call.ID, "type": "custom", "custom": gin.H{"name": call.Name, "input": customToolInput(call.Arguments)}}
@@ -830,7 +830,7 @@ func openAIToolCallItem(call ToolCall, bridge ToolBridge) gin.H {
 	return gin.H{"id": call.ID, "type": "function", "function": gin.H{"name": call.Name, "arguments": string(call.Arguments)}}
 }
 
-// customCallsAsFunctions 把历史中的 custom 工具调用写成参数为 {"input"} 的函数调用，与 custom 工具的函数声明一致
+// customCallsAsFunctions rewrites historical custom tool calls as function calls with {"input"} arguments, matching their function declarations
 func (request *ChatRequest) customCallsAsFunctions() {
 	for _, message := range request.Messages {
 		for index, call := range message.ToolCalls {
@@ -842,7 +842,7 @@ func (request *ChatRequest) customCallsAsFunctions() {
 	}
 }
 
-// chatCustomFormat 把 Chat custom 工具 format 中嵌套的 grammar 展开为 Responses 的写法
+// chatCustomFormat flattens nested grammar in Chat custom tool format into Responses format
 func chatCustomFormat(raw json.RawMessage) json.RawMessage {
 	var format struct {
 		Type    string `json:"type"`

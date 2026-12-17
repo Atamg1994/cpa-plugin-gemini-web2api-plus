@@ -15,10 +15,10 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// fillInMiddleInstruction 是带 suffix 的补全请求写入系统消息的要求
+// fillInMiddleInstruction is the system instruction written for completion requests with a suffix
 const fillInMiddleInstruction = "Write the text that belongs between the prompt and the suffix in the next message. Output only that text as plain text, without a code block and without repeating the prompt or the suffix."
 
-// CompletionRequest 表示 OpenAI 旧版 Completions 请求
+// CompletionRequest represents a legacy OpenAI Completions request
 type CompletionRequest struct {
 	Model            string             `json:"model"`
 	Prompt           json.RawMessage    `json:"prompt"`
@@ -39,7 +39,7 @@ type CompletionRequest struct {
 	Seed             *int               `json:"seed"`
 }
 
-// completionPrompts 读取字符串、字符串数组、token 数组或 token 数组的数组形式的 prompt，token 按 Gemini 分词器还原为文本，缺省为文档起始的空串
+// completionPrompts parses prompt as a string, string array, token array, or array of token arrays, decoding tokens with the Gemini tokenizer and defaulting to empty string for document start
 func completionPrompts(raw json.RawMessage) ([]string, error) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return []string{""}, nil
@@ -72,7 +72,7 @@ func completionPrompts(raw json.RawMessage) ([]string, error) {
 	return nil, fmt.Errorf("prompt must be a string, an array of strings, an array of tokens or an array of token arrays")
 }
 
-// repeatEach 把每个 prompt 依次重复 n 次，choice 序号为 prompt 序号乘 n 加本次生成的序号
+// repeatEach repeats each prompt n times in sequence; the choice index equals prompt index * n + generation offset
 func repeatEach(prompts []string, n int) []string {
 	repeated := make([]string, 0, len(prompts)*n)
 	for _, prompt := range prompts {
@@ -83,7 +83,7 @@ func repeatEach(prompts []string, n int) []string {
 	return repeated
 }
 
-// completionTranscript 把 prompt 与 suffix 写成发送给网页的会话
+// completionTranscript formats prompt and suffix into a conversation sent to Gemini Web
 func completionTranscript(prompt string, suffix string) string {
 	if suffix == "" {
 		return prompt
@@ -97,7 +97,7 @@ func completionTranscript(prompt string, suffix string) string {
 	return renderTranscript([]transcriptTurn{{Role: "system", Text: fillInMiddleInstruction}, {Role: "user", Text: builder.String()}}, "")
 }
 
-// unsupportedCompletionParameters 返回网页不支持的补全采样参数
+// unsupportedCompletionParameters returns completion sampling parameters not supported by Gemini Web
 func unsupportedCompletionParameters(request CompletionRequest) []string {
 	fields := unsupportedChatParameters(ChatRequest{
 		MaxTokens: request.MaxTokens, Temperature: request.Temperature, TopP: request.TopP, Stop: request.Stop,
@@ -115,7 +115,7 @@ func unsupportedCompletionParameters(request CompletionRequest) []string {
 	return fields
 }
 
-// completionFinish 返回补全的结束原因：达到输出上限为 length，其余为 stop
+// completionFinish returns the completion finish_reason: "length" when the output limit was reached, otherwise "stop"
 func completionFinish(result generationResult) string {
 	if result.Truncated {
 		return "length"
@@ -123,17 +123,17 @@ func completionFinish(result generationResult) string {
 	return "stop"
 }
 
-// completionChoice 返回 text_completion 的一个 choice
+// completionChoice returns a single choice object for text_completion
 func completionChoice(index int, text string, finishReason any) gin.H {
 	return gin.H{"text": text, "index": index, "logprobs": nil, "finish_reason": finishReason}
 }
 
-// completionUsage 返回 Completions 用量
+// completionUsage returns token usage for Completions
 func completionUsage(usage gemini.Usage) gin.H {
 	return gin.H{"prompt_tokens": usage.PromptTokens, "completion_tokens": usage.OutputTokens(), "total_tokens": usage.PromptTokens + usage.OutputTokens()}
 }
 
-// CompletionHandler 处理 OpenAI /v1/completions：prompt 与 suffix 作为会话发送，每个 prompt 逐个生成 n 个 choice
+// CompletionHandler handles OpenAI /v1/completions: sends prompt and suffix as a conversation and generates n choices per prompt sequentially
 func CompletionHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var request CompletionRequest

@@ -11,13 +11,13 @@ import (
 	http "github.com/bogdanfinn/fhttp"
 )
 
-// upstreamIdleTimeout 是上游请求连续没有收发数据的最长时长，等待响应头同样计入，收到响应头重新计时，持续收发数据的请求不限总时长
+// upstreamIdleTimeout is the maximum time an upstream request may go without sending or receiving data; waiting for response headers counts, headers reset the timer, and active streaming has no total time cap.
 var upstreamIdleTimeout = 600 * time.Second
 
-// errUpstreamIdle 表示上游请求长时间没有收发数据
-var errUpstreamIdle = errors.New("官网连接长时间没有收发数据")
+// errUpstreamIdle indicates an upstream request had no I/O activity for too long.
+var errUpstreamIdle = errors.New("upstream connection idle timeout")
 
-// doIdle 以 do 发出请求，请求连续 idle 没有收发数据时取消
+// doIdle executes do and cancels the request if no data is sent or received for idle duration.
 func doIdle(do func(*http.Request) (*http.Response, error), req *http.Request, idle time.Duration) (*http.Response, error) {
 	ctx, cancel := context.WithCancelCause(req.Context())
 	timer := time.AfterFunc(idle, func() { cancel(errUpstreamIdle) })
@@ -39,7 +39,7 @@ func doIdle(do func(*http.Request) (*http.Response, error), req *http.Request, i
 	return resp, nil
 }
 
-// idleReader 是每读到数据就重新计时的请求或响应正文，done 在响应正文关闭时结束计时
+// idleReader wraps a request or response body to reset the timer on each read; done stops the timer when the response body closes.
 type idleReader struct {
 	io.ReadCloser
 	ctx   context.Context
@@ -66,27 +66,27 @@ func (r *idleReader) Close() error {
 	return r.ReadCloser.Close()
 }
 
-// idleError 在请求因长时间没有收发数据被取消时返回写明时长的错误，其余错误原样返回
+// idleError returns an error with the idle timeout duration if the request was canceled due to inactivity; other errors are returned unchanged.
 func idleError(ctx context.Context, idle time.Duration, err error) error {
 	if !errors.Is(context.Cause(ctx), errUpstreamIdle) {
 		return err
 	}
-	return fmt.Errorf("%w（%s）", errUpstreamIdle, idle)
+	return fmt.Errorf("%w (%s)", errUpstreamIdle, idle)
 }
 
-// rpcTimeout 是单个 batchexecute RPC 的时限
+// rpcTimeout is the timeout for a single batchexecute RPC.
 const rpcTimeout = 600 * time.Second
 
-// streamIdleTimeout 是生成流距上一个语义事件的最长等待，心跳不算进展
+// streamIdleTimeout is the maximum wait since the last semantic event in a generation stream; heartbeats do not count as progress.
 var streamIdleTimeout = 600 * time.Second
 
-// errStreamIdle 表示生成流长时间没有语义事件
-var errStreamIdle = errors.New("官网的回答长时间没有新内容")
+// errStreamIdle indicates the generation stream emitted no semantic events for too long.
+var errStreamIdle = errors.New("Gemini Web response produced no new content for too long")
 
-// idleKey 是生成流上下文中最近进展时间的键
+// idleKey is the context key for the timestamp of the last stream progress.
 type idleKey struct{}
 
-// watchStreamIdle 返回在 streamIdleTimeout 内没有进展时取消的上下文
+// watchStreamIdle returns a context that cancels if no progress is recorded within streamIdleTimeout.
 func watchStreamIdle(parent context.Context) (context.Context, func()) {
 	last := &atomic.Int64{}
 	last.Store(time.Now().UnixNano())
@@ -115,20 +115,20 @@ func watchStreamIdle(parent context.Context) (context.Context, func()) {
 	}
 }
 
-// progress 记录生成流的一次进展
+// progress records a progress timestamp for the generation stream.
 func progress(ctx context.Context) {
 	if last, ok := ctx.Value(idleKey{}).(*atomic.Int64); ok {
 		last.Store(time.Now().UnixNano())
 	}
 }
 
-// streamIdleError 在生成流因长时间没有进展被取消时返回可换号重试的上游错误
+// streamIdleError returns a retryable upstream error if the stream was canceled due to lack of progress.
 func streamIdleError(ctx context.Context) error {
 	if !errors.Is(context.Cause(ctx), errStreamIdle) {
 		return nil
 	}
 	return &ProtocolError{
 		HTTPStatus: 504, Code: 504, Retryable: true, Cause: errStreamIdle,
-		Message: fmt.Sprintf("官网的回答 %s 没有新内容", streamIdleTimeout),
+		Message: fmt.Sprintf("Gemini Web response produced no new content for %s", streamIdleTimeout),
 	}
 }

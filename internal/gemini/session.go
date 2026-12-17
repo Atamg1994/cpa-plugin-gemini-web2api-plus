@@ -2,20 +2,20 @@ package gemini
 
 import "sync"
 
-// ConversationSnapshot 表示可序列化的网页会话三元组、续接令牌、上一轮使用的模型 mode 与截至该回答的轮数
+// ConversationSnapshot holds the serializable web conversation tuple, continuation token, last turn's model mode, and turn count so far.
 type ConversationSnapshot struct {
 	CID  string
 	RID  string
 	RCID string
-	// Token 为回答 payload[2]["26"] 给出的续接令牌
+	// Token is the continuation token from reply payload[2]["26"].
 	Token     string
 	ModelMode int
 	Turns     int
-	// Saved 表示会话不是 Temporary Chat，续接时同样不使用 Temporary Chat
+	// Saved indicates the conversation is not a Temporary Chat, so continuations also avoid Temporary Chat.
 	Saved bool
 }
 
-// ConversationState 保存线程安全的网页会话状态
+// ConversationState stores thread-safe web conversation state.
 type ConversationState struct {
 	mu        sync.RWMutex
 	cid       string
@@ -27,19 +27,19 @@ type ConversationState struct {
 	saved     bool
 }
 
-// NewConversationState 创建空网页会话状态
+// NewConversationState creates an empty web conversation state.
 func NewConversationState() *ConversationState {
 	return &ConversationState{}
 }
 
-// NewConversationStateFrom 从已有三元组创建网页会话状态
+// NewConversationStateFrom creates a web conversation state initialized from an existing snapshot.
 func NewConversationStateFrom(snapshot ConversationSnapshot) *ConversationState {
 	state := &ConversationState{}
 	state.Update(snapshot)
 	return state
 }
 
-// Snapshot 返回当前会话状态副本
+// Snapshot returns a copy of the current conversation state.
 func (s *ConversationState) Snapshot() ConversationSnapshot {
 	if s == nil {
 		return ConversationSnapshot{}
@@ -49,7 +49,7 @@ func (s *ConversationState) Snapshot() ConversationSnapshot {
 	return ConversationSnapshot{CID: s.cid, RID: s.rid, RCID: s.rcid, Token: s.token, ModelMode: s.modelMode, Turns: s.turns, Saved: s.saved}
 }
 
-// Update 原子替换非空会话字段
+// Update atomically replaces non-empty conversation fields.
 func (s *ConversationState) Update(snapshot ConversationSnapshot) {
 	if s == nil {
 		return

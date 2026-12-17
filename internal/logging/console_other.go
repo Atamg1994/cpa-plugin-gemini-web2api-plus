@@ -4,10 +4,10 @@ package logging
 
 import "os"
 
-// enableVirtualTerminal 在非 Windows 终端直接可用 ANSI 转义序列
+// enableVirtualTerminal enables ANSI escape sequences directly on non-Windows terminals.
 func enableVirtualTerminal(*os.File) bool {
 	return true
 }
 
-// disableQuickEdit 在非 Windows 终端为空操作
+// disableQuickEdit is a no-op on non-Windows terminals.
 func disableQuickEdit() {}

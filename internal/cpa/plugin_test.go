@@ -3,6 +3,10 @@ package cpa_test
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/cpa"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/pluginabi"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/pluginapi"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -11,10 +15,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-	"github.com/Mag1cFall/Gemini-Web2API/internal/cpa"
-	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
-	"github.com/Mag1cFall/Gemini-Web2API/internal/pluginabi"
-	"github.com/Mag1cFall/Gemini-Web2API/internal/pluginapi"
 )
 
 func TestPluginLifecycleAndCapabilities(t *testing.T) {
@@ -186,7 +186,7 @@ func TestPluginLifecycleAndCapabilities(t *testing.T) {
 		t.Fatalf("management.handle UI failed: %v", err)
 	}
 	uiResp := uiRes.(pluginapi.ManagementResponse)
-	if uiResp.StatusCode != http.StatusOK || !strings.Contains(string(uiResp.Body), "启动本机 Chrome 无痕登录") {
+	if uiResp.StatusCode != http.StatusOK || !strings.Contains(string(uiResp.Body), "Launch Local Chrome Incognito Login") {
 		t.Fatalf("unexpected UI response: status=%d len=%d", uiResp.StatusCode, len(uiResp.Body))
 	}
 

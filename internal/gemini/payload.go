@@ -1,6 +1,6 @@
 package gemini
 
-// buildGeneratePayload 按当前官网 99 槽协议清单构造会话配置消息中的生成请求，正文槽为空，提示词由输入消息发送；modelSwitched 表示本轮模型与上一轮或账号默认模型不同
+// buildGeneratePayload builds the generate request inside the session config message per the 99-slot web protocol schema; the text slot is empty because the prompt is sent in the input message, and modelSwitched indicates whether this turn's model differs from the previous turn or the account default.
 func buildGeneratePayload(request GenerateRequest, language string, preferences Preferences, requestID, contextID string, temporaryChat, modelSwitched bool) []any {
 	inner := make([]any, 99)
 

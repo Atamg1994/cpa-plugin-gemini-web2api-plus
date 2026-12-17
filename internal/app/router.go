@@ -11,13 +11,13 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// Deps 是路由使用的运行期组件
+// Deps holds runtime components used by the router.
 type Deps struct {
 	Pool  *balancer.AccountPool
 	Store *requestdb.Store
 }
 
-// NewRouter 登记账本库并注册就绪检查与全部兼容 API（进程内插件 RPC 专用）
+// NewRouter configures the request store and registers readiness checks and all compatible API routes (for in-process plugin RPC only).
 func NewRouter(deps Deps) *gin.Engine {
 	pool := deps.Pool
 	adapter.ConfigureStore(pool, deps.Store)

@@ -8,25 +8,25 @@ import (
 	"time"
 )
 
-// ErrNotFound 表示保存的响应、文件或视频不存在
-var ErrNotFound = errors.New("记录不存在")
+// ErrNotFound indicates the stored response, file, or video does not exist.
+var ErrNotFound = errors.New("record not found")
 
-// StoredResponse 是 Responses 接口保存的响应对象与生成它的输入项
+// StoredResponse holds a stored response object and its input items for the Responses API.
 type StoredResponse struct {
 	ID         string
 	CreatedAt  time.Time
 	PreviousID string
 	Background bool
 	Status     string
-	// Response 为完整的响应对象 JSON
+	// Response is the full response object JSON.
 	Response json.RawMessage
-	// Input 为带 ID 的输入项 JSON 数组
+	// Input is the JSON array of input items with IDs.
 	Input json.RawMessage
-	// Conversation 为生成该响应的请求的 conversation
+	// Conversation is the conversation ID of the request that generated this response.
 	Conversation string
 }
 
-// SaveResponse 写入或替换一个保存的响应
+// SaveResponse inserts or replaces a stored response.
 func (store *Store) SaveResponse(ctx context.Context, response StoredResponse) error {
 	if len(response.Input) == 0 {
 		response.Input = json.RawMessage("[]")
@@ -37,7 +37,7 @@ ON CONFLICT(id) DO UPDATE SET status=excluded.status, response=excluded.response
 	return err
 }
 
-// Response 返回保存的响应，不存在时返回 ErrNotFound
+// Response returns a stored response, or ErrNotFound if missing.
 func (store *Store) Response(ctx context.Context, id string) (StoredResponse, error) {
 	response := StoredResponse{ID: id}
 	var created int64
@@ -54,7 +54,7 @@ func (store *Store) Response(ctx context.Context, id string) (StoredResponse, er
 	return response, response.decompress(body, input)
 }
 
-// ConversationResponses 按创建时间返回 conversation 中保存的全部响应
+// ConversationResponses returns all stored responses in a conversation ordered by creation time.
 func (store *Store) ConversationResponses(ctx context.Context, conversation string) ([]StoredResponse, error) {
 	rows, err := store.reads.QueryContext(ctx, `SELECT id,created_at,previous_id,background,status,response,input FROM stored_responses WHERE conversation=? ORDER BY created_at, rowid`, conversation)
 	if err != nil {
@@ -78,7 +78,7 @@ func (store *Store) ConversationResponses(ctx context.Context, conversation stri
 	return responses, rows.Err()
 }
 
-// DeleteResponse 删除保存的响应，返回是否存在
+// DeleteResponse deletes a stored response and returns whether it existed.
 func (store *Store) DeleteResponse(ctx context.Context, id string) (bool, error) {
 	result, err := store.db.ExecContext(ctx, `DELETE FROM stored_responses WHERE id=?`, id)
 	if err != nil {
@@ -88,7 +88,7 @@ func (store *Store) DeleteResponse(ctx context.Context, id string) (bool, error)
 	return affected > 0, err
 }
 
-// UnfinishedResponses 返回状态为 queued 或 in_progress 的后台响应
+// UnfinishedResponses returns background responses with status queued or in_progress.
 func (store *Store) UnfinishedResponses(ctx context.Context) ([]StoredResponse, error) {
 	rows, err := store.reads.QueryContext(ctx, `SELECT id,created_at,previous_id,background,status,response,input FROM stored_responses WHERE background=1 AND status IN ('queued','in_progress')`)
 	if err != nil {
@@ -112,7 +112,7 @@ func (store *Store) UnfinishedResponses(ctx context.Context) ([]StoredResponse, 
 	return responses, rows.Err()
 }
 
-// decompress 还原压缩保存的响应对象与输入项
+// decompress decompresses the stored response object and input items.
 func (response *StoredResponse) decompress(body, input []byte) error {
 	var err error
 	if body, err = decompress(body); err != nil {

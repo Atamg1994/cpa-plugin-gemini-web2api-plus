@@ -12,7 +12,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// mcpRouter 注册 /mcp，api 为工具调用的公开 API
+// mcpRouter registers /mcp with api serving tool calls.
 func mcpRouter(api http.Handler) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
@@ -23,7 +23,7 @@ func mcpRouter(api http.Handler) *gin.Engine {
 	return router
 }
 
-// mcpPost 发出一条 /mcp 请求并返回响应与解码后的正文
+// mcpPost sends a /mcp request and returns the response and decoded JSON body.
 func mcpPost(t *testing.T, router http.Handler, method string, body string) (*httptest.ResponseRecorder, any) {
 	t.Helper()
 	request := httptest.NewRequest(method, "/mcp", strings.NewReader(body))
@@ -41,7 +41,7 @@ func mcpPost(t *testing.T, router http.Handler, method string, body string) (*ht
 	return response, decoded
 }
 
-// rpcErrorCode 返回 JSON-RPC 响应的错误码，没有错误时返回 0
+// rpcErrorCode returns the JSON-RPC error code, or 0 if no error is present.
 func rpcErrorCode(reply any) float64 {
 	object, _ := reply.(map[string]any)
 	failure, _ := object["error"].(map[string]any)
@@ -49,7 +49,7 @@ func rpcErrorCode(reply any) float64 {
 	return code
 }
 
-// TestMCPInitialize 验证 initialize 按 MCP 生命周期规范协商版本：支持的版本原样回显，不支持的版本回服务端最新版本，结果声明 tools 能力与 serverInfo，响应带同一 id 与 application/json
+// TestMCPInitialize verifies initialize negotiates protocol versions per the MCP lifecycle spec: supported versions are echoed, unsupported versions fall back to the server's latest version, tools capability and serverInfo are declared, and the response uses the same id and application/json.
 func TestMCPInitialize(t *testing.T) {
 	router := mcpRouter(http.NotFoundHandler())
 	for requested, want := range map[string]string{"2025-06-18": "2025-06-18", "2025-03-26": "2025-03-26", "2024-11-05": "2024-11-05", "2099-01-01": "2025-06-18"} {
@@ -65,7 +65,7 @@ func TestMCPInitialize(t *testing.T) {
 	}
 }
 
-// TestMCPStreamableHTTP 验证 Streamable HTTP 传输：只有通知或客户端响应时返回无正文的 202，不提供 SSE 流与会话时 GET 与 DELETE 返回带 Allow 的 405，2025-03-26 的批量消息逐条应答请求、不应答通知
+// TestMCPStreamableHTTP verifies Streamable HTTP transport: notifications/client responses return empty 202, GET and DELETE return 405 with Allow when SSE/sessions are unsupported, and 2025-03-26 batches reply to requests only.
 func TestMCPStreamableHTTP(t *testing.T) {
 	router := mcpRouter(http.NotFoundHandler())
 	for _, body := range []string{
@@ -85,16 +85,16 @@ func TestMCPStreamableHTTP(t *testing.T) {
 	response, reply := mcpPost(t, router, http.MethodPost, `[{"jsonrpc":"2.0","id":"a","method":"ping"},{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"x"}},{"jsonrpc":"2.0","id":"b","method":"ping"}]`)
 	batch, _ := reply.([]any)
 	if response.Code != http.StatusOK || len(batch) != 2 {
-		t.Fatalf("批量 = %d %v", response.Code, reply)
+		t.Fatalf("batch = %d %v", response.Code, reply)
 	}
 	for index, id := range []string{"a", "b"} {
 		if item := batch[index].(map[string]any); item["id"] != id || item["result"] == nil {
-			t.Fatalf("批量第 %d 项 = %v", index, item)
+			t.Fatalf("batch item %d = %v", index, item)
 		}
 	}
 }
 
-// TestMCPErrors 验证 JSON-RPC 与 MCP 规范的错误码：无法解析为 -32700，未知方法为 -32601，未知工具与无效的 tools/call 参数为 -32602
+// TestMCPErrors verifies JSON-RPC and MCP spec error codes: -32700 for parse error, -32601 for unknown method, -32602 for unknown tool or invalid tools/call params.
 func TestMCPErrors(t *testing.T) {
 	router := mcpRouter(http.NotFoundHandler())
 	for body, want := range map[string]float64{
@@ -109,7 +109,7 @@ func TestMCPErrors(t *testing.T) {
 	}
 }
 
-// TestMCPToolsList 验证 tools/list 按 MCP 工具规范列出每个工具的名称、说明与类型为 object 的 inputSchema，必填参数都在 properties 中，工具为 README 所列的七个
+// TestMCPToolsList verifies tools/list exposes each tool's name, description, and object inputSchema with all required params in properties, matching the seven tools listed in README.
 func TestMCPToolsList(t *testing.T) {
 	_, reply := mcpPost(t, mcpRouter(http.NotFoundHandler()), http.MethodPost, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
 	tools := reply.(map[string]any)["result"].(map[string]any)["tools"].([]any)
@@ -119,17 +119,17 @@ func TestMCPToolsList(t *testing.T) {
 		schema, _ := tool["inputSchema"].(map[string]any)
 		properties, _ := schema["properties"].(map[string]any)
 		if schema["type"] != "object" || tool["description"] == "" {
-			t.Fatalf("工具定义 = %v", tool)
+			t.Fatalf("tool definition = %v", tool)
 		}
 		required, _ := schema["required"].([]any)
 		for _, name := range required {
 			if properties[name.(string)] == nil {
-				t.Fatalf("%s 的必填参数 %v 不在 properties 中", tool["name"], name)
+				t.Fatalf("required param %v of %s missing from properties", name, tool["name"])
 			}
 		}
 		names = append(names, tool["name"].(string))
 	}
 	if strings.Join(names, ",") != "web_search,generate_image,generate_music,create_video_task,get_video_status,start_deep_research,get_deep_research" {
-		t.Fatalf("工具 = %v", names)
+		t.Fatalf("tools = %v", names)
 	}
 }

@@ -123,7 +123,7 @@ func (p *Plugin) handleManagementRegister() (any, error) {
 			{
 				Path:        "/accounts",
 				Menu:        "Gemini Web (Web2API)",
-				Description: "Gemini Web 账户、Chrome/Cookie 导入、访客会话与冷却管理",
+				Description: "Gemini Web accounts, Chrome/Cookie import, guest session, and cooldown management",
 			},
 		},
 	}, nil
@@ -224,7 +224,6 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		}
 		return p.buildStatusManagementResponse(rt), nil
 
-
 	case method == http.MethodPost && path == "/v0/management/gemini-web2api/guest/relaunch":
 		rt.Accounts.RelaunchGuest()
 		return p.buildStatusManagementResponse(rt), nil
@@ -238,7 +237,7 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 
 	case method == http.MethodPost && path == "/v0/management/gemini-web2api/accounts/login-browser":
 		if !p.chromeLogin.TryLock() {
-			return jsonManagementResponse(http.StatusConflict, map[string]any{"error": "已有一个本机 Chrome 无痕登录窗口正在进行中，请在该窗口完成登录或关闭它后重试"}), nil
+			return jsonManagementResponse(http.StatusConflict, map[string]any{"error": "A local Chrome incognito login window is already in progress; finish logging in or close it and try again"}), nil
 		}
 		defer p.chromeLogin.Unlock()
 		var body struct {
@@ -279,7 +278,7 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 
 	case method == http.MethodPost && path == "/v0/management/gemini-web2api/accounts/relogin":
 		if !p.chromeLogin.TryLock() {
-			return jsonManagementResponse(http.StatusConflict, map[string]any{"error": "已有一个本机 Chrome 无痕登录窗口正在进行中，请在该窗口完成登录或关闭它后重试"}), nil
+			return jsonManagementResponse(http.StatusConflict, map[string]any{"error": "A local Chrome incognito login window is already in progress; finish logging in or close it and try again"}), nil
 		}
 		defer p.chromeLogin.Unlock()
 		var body struct {
@@ -446,7 +445,7 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		accountID := strings.TrimSpace(body.AccountID)
 		scope := strings.TrimSpace(body.Scope)
 		if accountID == "" {
-			return jsonManagementResponse(http.StatusBadRequest, map[string]any{"error": "请指定要清除冷却的账户 ID (account_id)"}), nil
+			return jsonManagementResponse(http.StatusBadRequest, map[string]any{"error": "Please specify the account ID (account_id) whose cooldown should be cleared"}), nil
 		}
 		if scope == "*" {
 			scope = ""

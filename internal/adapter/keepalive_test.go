@@ -12,7 +12,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// TestGeminiStreamHeartbeatFrames 验证 Gemini SSE 静默期间的保活不破坏 google-genai 的分帧：Go SDK 以空行切分事件，跳过空事件，其余事件必须以 data 字段开头
+// TestGeminiStreamHeartbeatFrames verifies that Gemini SSE keepalive frames during silence do not break google-genai framing: the Go SDK splits events on blank lines, skips empty events, and requires remaining events to start with a data field
 func TestGeminiStreamHeartbeatFrames(t *testing.T) {
 	for beats := range 4 {
 		t.Run(fmt.Sprint(beats), func(t *testing.T) {
@@ -34,7 +34,7 @@ func TestGeminiStreamHeartbeatFrames(t *testing.T) {
 						continue
 					}
 					if field, _, _ := bytes.Cut(event, []byte(":")); string(field) != "data" {
-						t.Fatalf("事件不以 data 字段开头: %q\nbody=%q", event, body)
+						t.Fatalf("event does not start with data field: %q\nbody=%q", event, body)
 					}
 					frames++
 				}
@@ -46,7 +46,7 @@ func TestGeminiStreamHeartbeatFrames(t *testing.T) {
 	}
 }
 
-// TestResponsesKeepaliveSequence 验证 Responses 流静默期间的保活是带下一个序号的 response.in_progress 事件：OpenAI Responses 流的事件 sequence_number 从 0 起逐个加一
+// TestResponsesKeepaliveSequence verifies that Responses stream keepalives during silence are response.in_progress events carrying the next sequence_number starting from 0
 func TestResponsesKeepaliveSequence(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		recorder := httptest.NewRecorder()
@@ -76,7 +76,7 @@ func TestResponsesKeepaliveSequence(t *testing.T) {
 				Sequence *int   `json:"sequence_number"`
 			}
 			if !ok || json.Unmarshal(payload, &decoded) != nil || decoded.Sequence == nil || *decoded.Sequence != sequence {
-				t.Fatalf("第 %d 个事件: %q\nbody=%q", sequence, event, body)
+				t.Fatalf("event %d: %q\nbody=%q", sequence, event, body)
 			}
 			if decoded.Type == "response.in_progress" {
 				progress++
@@ -84,7 +84,7 @@ func TestResponsesKeepaliveSequence(t *testing.T) {
 			sequence++
 		}
 		if progress != 4 {
-			t.Fatalf("response.in_progress 共 %d 个，应为开头 1 个加静默期间 3 个\nbody=%q", progress, body)
+			t.Fatalf("got %d response.in_progress events, want 1 initial plus 3 during silence\nbody=%q", progress, body)
 		}
 	})
 }

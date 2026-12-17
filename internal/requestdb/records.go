@@ -12,18 +12,18 @@ import (
 	"time"
 )
 
-// recordColumns 是请求记录查询读取的列，最后一列表示是否保存了正文
+// recordColumns lists columns selected for request record queries; the last column indicates whether a body was saved.
 const recordColumns = `r.id, r.response_id, r.time, r.protocol, r.path, r.model, r.provider_model, r.account, r.status, r.state,
  r.duration_ms, r.first_event_ms, r.queue_ms, r.input_tokens, r.reasoning_tokens, r.reply_tokens, r.total_tokens,
  r.tool_calls, r.error, r.attempts, r.thinking, EXISTS(SELECT 1 FROM request_bodies b WHERE b.id = r.id)`
 
-// searchColumns 是关键字匹配的请求记录列
+// searchColumns lists request record columns matched by keyword search.
 var searchColumns = []string{"id", "response_id", "model", "provider_model", "account", "error"}
 
-// likeEscaper 转义关键字中的 LIKE 通配符，配合 ESCAPE '\' 使用
+// likeEscaper escapes SQL LIKE wildcards for use with ESCAPE '\'.
 var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 
-// recordFilter 返回请求记录的范围、维度筛选、状态码与关键字条件
+// recordFilter builds SQL WHERE conditions and parameters for time range, dimension filters, status code, and keyword search.
 func recordFilter(query UsageRecordQuery) (string, []any) {
 	clause, args := filterSQL(query.Filters)
 	clause = ` WHERE r.time >= ? AND r.time < ?` + strings.ReplaceAll(clause, " AND ", " AND r.")
@@ -44,7 +44,7 @@ func recordFilter(query UsageRecordQuery) (string, []any) {
 	return clause, args
 }
 
-// scanRecord 读取一条请求记录
+// scanRecord scans a single request record row.
 func scanRecord(rows *sql.Rows) (UsageRecord, error) {
 	var record UsageRecord
 	var at int64
@@ -62,16 +62,16 @@ func scanRecord(rows *sql.Rows) (UsageRecord, error) {
 	return record, nil
 }
 
-// exportPageSize 是导出时一次读取的记录数，每页读完释放连接后再写出
+// exportPageSize is the batch size per query during CSV export, releasing the read connection between batches.
 const exportPageSize = 1000
 
-// Records 按完成时间倒序返回一页请求记录
+// Records returns a page of request records in reverse completion order.
 func (store *Store) Records(ctx context.Context, query UsageRecordQuery) (UsageRecordPage, error) {
 	store.flush()
 	return store.recordPage(ctx, query)
 }
 
-// pageEnd 返回一页记录的时间上界，游标早于查询终点时收紧到游标所在毫秒，索引从游标位置开始扫描
+// pageEnd returns the upper time bound for a record page, tightening to the cursor millisecond when earlier than query.To so the index scan starts at the cursor.
 func pageEnd(query UsageRecordQuery) time.Time {
 	if query.Before != nil {
 		if bound := query.Before.Time.Add(time.Millisecond); bound.Before(query.To) {
@@ -81,7 +81,7 @@ func pageEnd(query UsageRecordQuery) time.Time {
 	return query.To
 }
 
-// recordPage 读取一页请求记录
+// recordPage queries a single page of request records.
 func (store *Store) recordPage(ctx context.Context, query UsageRecordQuery) (UsageRecordPage, error) {
 	before := query.Before
 	query.To = pageEnd(query)
@@ -114,13 +114,13 @@ func (store *Store) recordPage(ctx context.Context, query UsageRecordQuery) (Usa
 	return page, nil
 }
 
-// csvHeader 是导出文件的列名
+// csvHeader lists column names for CSV exports.
 var csvHeader = []string{
 	"time", "id", "response_id", "protocol", "path", "model", "provider_model", "thinking", "account", "status", "state", "duration_ms",
 	"first_event_ms", "queue_ms", "input_tokens", "reasoning_tokens", "reply_tokens", "total_tokens", "tool_calls", "error", "attempts",
 }
 
-// csvText 为可能被电子表格当作公式的文本加单引号前缀
+// csvText prefixes a single quote to strings that spreadsheets might interpret as formulas.
 func csvText(value string) string {
 	if value != "" && strings.ContainsRune("=+-@\t\r", rune(value[0])) {
 		return "'" + value
@@ -128,7 +128,7 @@ func csvText(value string) string {
 	return value
 }
 
-// ExportRecords 以带 BOM 的 UTF-8 CSV 按完成时间倒序写出范围内全部符合条件的请求记录
+// ExportRecords writes all matching request records in range as UTF-8 CSV with BOM in reverse completion order.
 func (store *Store) ExportRecords(ctx context.Context, query UsageRecordQuery, output io.Writer) error {
 	store.flush()
 	if _, err := io.WriteString(output, "\xef\xbb\xbf"); err != nil {

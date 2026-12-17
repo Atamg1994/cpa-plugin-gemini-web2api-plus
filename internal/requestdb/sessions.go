@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// StoredSession 是一个会话标识对应的网页会话状态、所属账号与到期时间
+// StoredSession holds the web session state, owning account, and expiration time for a session key.
 type StoredSession struct {
 	Key           string
 	CID           string
@@ -20,12 +20,12 @@ type StoredSession struct {
 	ExpiresAt     time.Time
 }
 
-// SaveSessions 排队写入或替换会话，与同一提交窗口内的账本记录合并为一个事务，不等待落盘
+// SaveSessions enqueues session upserts to be coalesced with ledger writes in the same commit window without blocking for disk flush.
 func (store *Store) SaveSessions(sessions []StoredSession) {
 	store.enqueue(write{sessions: sessions})
 }
 
-// saveSession 在事务中写入或替换一个会话
+// saveSession inserts or replaces a session within a transaction.
 func saveSession(tx *sql.Tx, session StoredSession) error {
 	_, err := tx.Exec(`INSERT INTO sessions(key,cid,rid,rcid,token,model_mode,turns,account,context_tokens,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(key) DO UPDATE SET cid=excluded.cid, rid=excluded.rid, rcid=excluded.rcid, token=excluded.token, model_mode=excluded.model_mode,
@@ -35,7 +35,7 @@ turns=excluded.turns, account=excluded.account, context_tokens=excluded.context_
 	return err
 }
 
-// Sessions 删除已过期的会话并返回其余会话
+// Sessions prunes expired sessions and returns the remaining ones.
 func (store *Store) Sessions(ctx context.Context, now time.Time) ([]StoredSession, error) {
 	store.flush()
 	if err := store.PruneSessions(ctx, now); err != nil {
@@ -60,7 +60,7 @@ func (store *Store) Sessions(ctx context.Context, now time.Time) ([]StoredSessio
 	return sessions, rows.Err()
 }
 
-// PruneSessions 删除到期时间早于 now 的会话
+// PruneSessions deletes sessions whose expiration time is before now.
 func (store *Store) PruneSessions(ctx context.Context, now time.Time) error {
 	_, err := store.db.ExecContext(ctx, `DELETE FROM sessions WHERE expires_at < ?`, now.UnixMilli())
 	return err

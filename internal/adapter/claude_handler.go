@@ -18,7 +18,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// ClaudeMessagesHandler 处理 Anthropic Messages
+// ClaudeMessagesHandler handles Anthropic Messages requests
 func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var request claude.ClaudeRequest
@@ -39,7 +39,7 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 			return
 		}
 		if len(request.Messages) == 0 && claudeSystemEmpty(request.System) {
-			writeClaudeError(c, http.StatusBadRequest, "invalid_request_error", "messages 与 system 不能同时为空")
+			writeClaudeError(c, http.StatusBadRequest, "invalid_request_error", "messages and system cannot both be empty")
 			return
 		}
 		if err := continuationInputError("previous_response_id", request.PreviousResponseID, "conversation_id", request.ConversationID, "X-Conversation-ID", c.GetHeader("X-Conversation-ID")); err != nil {
@@ -99,7 +99,7 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 			thinkingBlock := 0
 			fetchesSent := false
 			compactionSent := false
-			// emitFetches 在正文之前输出服务读取网页的内容块
+			// emitFetches emits content blocks for server-fetched web pages before the response text
 			emitFetches := func() error {
 				if fetchesSent {
 					return nil
@@ -346,7 +346,7 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	}
 }
 
-// ClaudeCountTokensHandler 处理 Anthropic 输入 token 计数
+// ClaudeCountTokensHandler handles Anthropic input token counting
 func ClaudeCountTokensHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var request claude.ClaudeRequest
@@ -439,7 +439,7 @@ func buildClaudePrompt(c *gin.Context, client *gemini.Client, request claude.Cla
 	return prompt, files, nil
 }
 
-// claudeMessageText 返回消息内容中的文字
+// claudeMessageText returns the text contained in message content
 func claudeMessageText(raw json.RawMessage) string {
 	blocks, text, err := claude.ParseMessageContent(raw)
 	if err != nil {
@@ -453,7 +453,7 @@ func claudeMessageText(raw json.RawMessage) string {
 	return text
 }
 
-// claudeFetchTool 返回请求中的 web_fetch 工具
+// claudeFetchTool returns the web_fetch tool from the request tools
 func claudeFetchTool(tools []claude.Tool) claude.Tool {
 	for _, tool := range tools {
 		if tool.Type != nil && strings.HasPrefix(strings.ToLower(*tool.Type), "web_fetch_") {
@@ -463,7 +463,7 @@ func claudeFetchTool(tools []claude.Tool) claude.Tool {
 	return claude.Tool{}
 }
 
-// claudeToolNames 返回消息中 tool_use 的调用 ID 到结果标签的映射
+// claudeToolNames returns a map from tool_use call ID to result label across messages
 func claudeToolNames(messages []claude.Message) map[string]string {
 	names := map[string]string{}
 	for _, message := range messages {
@@ -484,7 +484,7 @@ func claudeToolNames(messages []claude.Message) map[string]string {
 	return names
 }
 
-// claudeToolInput 解码工具调用参数，数字保持原文
+// claudeToolInput decodes tool call arguments while preserving exact number representation
 func claudeToolInput(arguments json.RawMessage) map[string]interface{} {
 	decoder := json.NewDecoder(bytes.NewReader(arguments))
 	decoder.UseNumber()
@@ -518,7 +518,7 @@ func claudeToolBridge(request claude.ClaudeRequest) (ToolBridge, error) {
 			continue
 		}
 		if tool.Name == nil || *tool.Name == "" {
-			return ToolBridge{}, fmt.Errorf("工具 name 不能为空")
+			return ToolBridge{}, fmt.Errorf("tool name cannot be empty")
 		}
 		parameters := tool.InputSchema
 		if len(parameters) == 0 {
@@ -539,7 +539,7 @@ func claudeToolBridge(request claude.ClaudeRequest) (ToolBridge, error) {
 	}
 	if format != nil {
 		if format.Type != "json_schema" {
-			return ToolBridge{}, fmt.Errorf("不支持的输出格式类型 %q", format.Type)
+			return ToolBridge{}, fmt.Errorf("unsupported output format type %q", format.Type)
 		}
 		bridge.JSONSchema = format.Schema
 	}
@@ -550,7 +550,7 @@ func claudeToolBridge(request claude.ClaudeRequest) (ToolBridge, error) {
 	switch choice {
 	case "web_search", "web_search_20250305", "google_search":
 		if !webTool {
-			return ToolBridge{}, fmt.Errorf("tool_choice 选择了未声明的 web_search")
+			return ToolBridge{}, fmt.Errorf("tool_choice selected undeclared web_search")
 		}
 		bridge.RequireWebSearch = true
 		bridge.Choice = "auto"
@@ -579,7 +579,7 @@ func claudeToolChoice(raw json.RawMessage) string {
 	return "auto"
 }
 
-// claudeSystemEmpty 判断 system 是否为空
+// claudeSystemEmpty reports whether system is empty
 func claudeSystemEmpty(raw json.RawMessage) bool {
 	system, err := claude.ParseSystemPrompt(raw)
 	return err == nil && strings.TrimSpace(system) == ""

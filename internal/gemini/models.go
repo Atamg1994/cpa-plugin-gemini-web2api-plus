@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-// Model 表示账号启动时发现的网页模型
+// Model represents a web model discovered during account initialization.
 type Model struct {
 	ID           string
 	DisplayName  string
@@ -21,34 +21,34 @@ type Model struct {
 	Capabilities []string
 	Mode         int
 	Default      bool
-	// ThinkingLevels 为官网模型菜单中该模型可选的思考强度
+	// ThinkingLevels lists the selectable thinking levels for this model in the web model menu.
 	ThinkingLevels []ThinkingLevel
-	// Feature 为该 ID 在生成请求中选中的官网工具，普通对话模型为零
+	// Feature is the web tool selected in generate requests for this ID; zero for standard chat models.
 	Feature Feature
-	// Gem 为 Gem 条目的 Gem ID，写入生成请求 19 槽
+	// Gem is the Gem ID for Gem entries, written to slot 19 of the generate request.
 	Gem string
-	// PredefinedGem 表示该条目是官网 CNgdBe 类型 3 的 Google 预置 Gem
+	// PredefinedGem indicates this entry is a Google-predefined Gem of CNgdBe type 3.
 	PredefinedGem bool
-	// Variant 为模型策略中与其他模型共用 mode 的模型的变体键，这类模型的 Hash 也是该键
+	// Variant is the variant key for models sharing a mode in the model policy; such models also use this key as their Hash.
 	Variant string
-	// Position 是条目在官网目录中的位置键（界面与 mode、变体键或工具编号），官网改名时不变
+	// Position is the stable position key in the catalog (surface + mode, variant key, or tool ID), unchanged across renames.
 	Position string
 }
 
-// ImageModelID 是官网 Create image 工具的公开模型 ID
+// ImageModelID is the public model ID for the Gemini Web Create image tool.
 const ImageModelID = "gemini-3.1-flash-image"
 
-// featureTool 是以独立公开 ID 提供、由账户默认模型协调的官网输入框工具
+// featureTool is a web input-box tool exposed as a standalone public ID and backed by the account's default model.
 type featureTool struct {
 	id          string
 	displayName string
 	description string
 	feature     Feature
-	// capabilities 为账户能力表 payload[17] 中启用该工具需要的全部能力号
+	// capabilities lists all capability IDs required in the account capability list payload[17] to enable this tool.
 	capabilities []int
 }
 
-// featureTools 是公开为独立模型 ID 的官网工具
+// featureTools lists web tools exposed as standalone public model IDs.
 var featureTools = []featureTool{
 	{ImageModelID, "Nano Banana 2", "Gemini Web image generation and editing", FeatureImage, []int{82}},
 	{"gemini-video", "Video", "Gemini Web video generation", FeatureVideo, []int{71, 140}},
@@ -58,20 +58,20 @@ var featureTools = []featureTool{
 	{"gemini-guided-learning", "Guided Learning", "Gemini Web Guided Learning", FeatureLearning, []int{117}},
 }
 
-// ModelCatalog 表示单个账号当前可用的模型目录
+// ModelCatalog holds the models currently available to a single account.
 type ModelCatalog struct {
 	models       []Model
 	lookup       map[string]int
 	defaultIndex int
-	// options 为 payload[19] 中各工具的选项组
+	// options holds option groups per tool from payload[19].
 	options map[Feature][]toolOption
-	// personalIntelligence 表示 payload[21] 给出了 Personal Intelligence 开关，访客与未开放该功能的账号没有
+	// personalIntelligence indicates payload[21] provides the Personal Intelligence toggle (absent for guests and accounts without it).
 	personalIntelligence bool
-	// locked 为模型策略中上锁、需要更高层级的模型公开 ID
+	// locked lists public model IDs that are locked in the model policy and require a higher tier.
 	locked []string
 }
 
-// toolOption 是官网工具选项组中的一项，id 写入生成请求 55 槽；source 表示属于 Sources 多选组（组槽 2 为 2）
+// toolOption is one item in a web tool option group; id is written to generate slot 55, and source indicates membership in the Sources multi-select group (group slot 2 == 2).
 type toolOption struct {
 	id       int
 	group    string
@@ -80,16 +80,16 @@ type toolOption struct {
 	source   bool
 }
 
-// aspectRatioPattern 匹配文本中第一个 16:9、1536x1024 形式的宽高比
+// aspectRatioPattern matches the first 16:9 or 1536x1024 style aspect ratio in text.
 var aspectRatioPattern = regexp.MustCompile(`(\d+)\s*[:xX×]\s*(\d+)`)
 
-// exactSizePattern 匹配完整的 1536x1024、16:9 形式尺寸或宽高比
+// exactSizePattern matches a complete 1536x1024 or 16:9 size or aspect ratio.
 var exactSizePattern = regexp.MustCompile(`^(\d+)\s*[:xX×]\s*(\d+)$`)
 
-// exactRatioPattern 匹配完整的 16:9 形式宽高比
+// exactRatioPattern matches a complete 16:9 aspect ratio.
 var exactRatioPattern = regexp.MustCompile(`^(\d+)\s*:\s*(\d+)$`)
 
-// parseToolOptions 读取 payload[19] 中各工具的选项组
+// parseToolOptions parses tool option groups from payload[19].
 func parseToolOptions(payload []any) map[Feature][]toolOption {
 	options := make(map[Feature][]toolOption)
 	groups, _ := arrayAt(payload, 19)
@@ -116,13 +116,13 @@ func parseToolOptions(payload []any) map[Feature][]toolOption {
 	return options
 }
 
-// nativeImageRatios 是官网菜单之外上游按原值生成的图片宽高比
+// nativeImageRatios lists image aspect ratios generated natively by upstream outside the web UI menu.
 var nativeImageRatios = []string{"2:3", "21:9", "1:8", "8:1"}
 
-// imageAspectRatios 是生图支持的全部宽高比（官网菜单与原生比例），用于比对 size 与 aspect_ratio 的目标比例
+// imageAspectRatios lists all supported image generation aspect ratios (menu and native) for matching size and aspect_ratio targets.
 var imageAspectRatios = []string{"1:1", "9:16", "3:4", "4:3", "16:9", "2:3", "21:9", "1:8", "8:1"}
 
-// toolChoice 是生成请求选中的工具选项：options 写入 55 槽，sources 为其中 Sources 组的选项，aspectRatio 为请求宽高比时选中的标签，aspectOrder 与 durationOrder 为选中的宽高比与视频时长在官网菜单中的序号（从 1 起）
+// toolChoice holds the selected tool options for a generate request: options go into slot 55, sources into Sources, aspectRatio is the chosen label when requested, and aspectOrder/durationOrder are 1-based menu indices for aspect ratio and video duration.
 type toolChoice struct {
 	options       []int
 	sources       []int
@@ -131,7 +131,7 @@ type toolChoice struct {
 	durationOrder int
 }
 
-// toolSelection 返回工具选中的选项：各组默认项，请求宽高比时 Aspect ratio 组换成比例最接近的一项；工具没有选项组时为 nil
+// toolSelection returns the selected options for feature (group defaults, replacing Aspect ratio with the closest match when aspectRatio is requested), or nil if the tool has no option groups.
 func (c ModelCatalog) toolSelection(feature Feature, aspectRatio string) *toolChoice {
 	options, ok := c.options[feature]
 	if !ok {
@@ -173,7 +173,7 @@ func (c ModelCatalog) toolSelection(feature Feature, aspectRatio string) *toolCh
 	return choice
 }
 
-// parseAspectRatio 解析文本中第一个宽高比
+// parseAspectRatio parses the first aspect ratio in value.
 func parseAspectRatio(value string) (float64, bool) {
 	match := aspectRatioPattern.FindStringSubmatch(value)
 	if match == nil {
@@ -187,7 +187,7 @@ func parseAspectRatio(value string) (float64, bool) {
 	return width / height, true
 }
 
-// ParseAspectRatio 解析完整字符串中的宽高比，requireColon 为真时只接受 W:H，否则接受 WxH 与 W:H；返回浮点比例、约分后的 W:H 写法与是否有效
+// ParseAspectRatio parses an entire string as an aspect ratio (accepting only W:H if requireColon is true, otherwise WxH and W:H), returning the float ratio, reduced W:H form, and validity.
 func ParseAspectRatio(value string, requireColon bool) (float64, string, bool) {
 	trimmed := strings.TrimSpace(value)
 	pattern := exactSizePattern
@@ -210,7 +210,7 @@ func ParseAspectRatio(value string, requireColon bool) (float64, string, bool) {
 	return float64(width) / float64(height), fmt.Sprintf("%d:%d", width/divisor, height/divisor), true
 }
 
-// NearestImageAspectRatio 返回生图支持比例中对数距离最接近 ratio 的一项
+// NearestImageAspectRatio returns the supported image aspect ratio with the smallest logarithmic distance to ratio.
 func NearestImageAspectRatio(ratio float64) string {
 	best, bestDistance := "", math.Inf(1)
 	for _, label := range imageAspectRatios {
@@ -222,7 +222,7 @@ func NearestImageAspectRatio(ratio float64) string {
 	return best
 }
 
-// List 返回稳定排序的模型副本
+// List returns a stably sorted copy of the catalog models.
 func (c ModelCatalog) List() []Model {
 	models := append([]Model(nil), c.models...)
 	for index := range models {
@@ -231,7 +231,7 @@ func (c ModelCatalog) List() []Model {
 	return models
 }
 
-// Resolve 依次按当前目录（公开 ID、官方名称或 hash）、改名记录与 gemini-default 查找模型，ID 可带 models/ 或 google/ 前缀
+// Resolve looks up a model by current catalog (public ID, official name, or hash), rename records, and gemini-default; IDs may carry models/ or google/ prefixes.
 func (c ModelCatalog) Resolve(value string) (Model, error) {
 	id := NormalizeModelID(value)
 	if index, ok := c.lookup[id]; ok {
@@ -245,23 +245,23 @@ func (c ModelCatalog) Resolve(value string) (Model, error) {
 	if id == DefaultModelID {
 		return c.Default()
 	}
-	return Model{}, fmt.Errorf("该账号的模型目录中没有 %q", value)
+	return Model{}, fmt.Errorf("model %q not found in account catalog", value)
 }
 
-// Locked 返回模型策略中上锁、需要更高层级的模型公开 ID
+// Locked returns the public IDs of models that are locked in the model policy and require a higher tier.
 func (c ModelCatalog) Locked() []string {
 	return slices.Clone(c.locked)
 }
 
-// Default 返回官方标记的默认模型
+// Default returns the officially marked default model.
 func (c ModelCatalog) Default() (Model, error) {
 	if c.defaultIndex < 0 || c.defaultIndex >= len(c.models) {
-		return Model{}, fmt.Errorf("官网模型目录没有默认模型")
+		return Model{}, fmt.Errorf("Gemini Web model catalog has no default model")
 	}
 	return c.models[c.defaultIndex], nil
 }
 
-// MatchesBaseOrDefaultHash 报告会话轮询返回的模型 hash 是否匹配该模型本身、同 mode 基础模型或官方默认模型
+// MatchesBaseOrDefaultHash reports whether a conversation poll's model hash matches this model, the base model of the same mode, or the official default model.
 func (c ModelCatalog) MatchesBaseOrDefaultHash(model Model, hash string) bool {
 	if hash == "" {
 		return false
@@ -282,10 +282,10 @@ func (c ModelCatalog) MatchesBaseOrDefaultHash(model Model, hash string) bool {
 
 var modelSlugPattern = regexp.MustCompile(`[^a-z0-9.]+`)
 
-// catalogLanguage 是模型目录请求的界面语言，使模型名与公开 ID 不随账户界面语言变化
+// catalogLanguage is the UI language used for model catalog requests so model names and public IDs stay independent of account UI language.
 const catalogLanguage = "en"
 
-// modelID 从官方显示名生成稳定公开 ID
+// modelID derives a stable public ID from an official display name.
 func modelID(displayName string) string {
 	slug := strings.Trim(modelSlugPattern.ReplaceAllString(strings.ToLower(displayName), "-"), "-")
 	if strings.HasPrefix(slug, "gemini-") {
@@ -294,7 +294,7 @@ func modelID(displayName string) string {
 	return "gemini-" + slug
 }
 
-// modelName 返回官网菜单项的型号名与说明：标题与副标题中含短名（如 Flash）的一项是型号名，另一项是说明，副标题不含短名时标题是型号名
+// modelName extracts the model name and description from a web menu item: whichever of title or subtitle contains short (e.g. Flash) is the name and the other is the description, defaulting to title as name.
 func modelName(short, title, subtitle string) (name, description string) {
 	if strings.Contains(subtitle, short) && !strings.Contains(title, short) {
 		return subtitle, title
@@ -302,11 +302,11 @@ func modelName(short, title, subtitle string) (name, description string) {
 	return title, subtitle
 }
 
-// parseModelCatalog 从 otAQ7b 响应生成唯一模型目录：payload[15] 的模型行加上 payload[24] 策略中带变体键的模型，默认模型为 payload[0] 指定 mode 的行，没有该行时为首行
+// parseModelCatalog builds a unique model catalog from an otAQ7b response: model rows from payload[15] plus variant-keyed models from payload[24] policy, with the default model from the payload[0] mode (or the first row if absent).
 func parseModelCatalog(payload []any) (ModelCatalog, error) {
 	rows, ok := arrayAt(payload, 15)
 	if !ok || len(rows) == 0 {
-		return ModelCatalog{}, fmt.Errorf("官网模型目录为空")
+		return ModelCatalog{}, fmt.Errorf("Gemini Web model catalog is empty")
 	}
 
 	defaultMode, _ := intAt(payload, 0)
@@ -343,7 +343,7 @@ func parseModelCatalog(payload []any) (ModelCatalog, error) {
 		})
 	}
 	if len(models) == 0 {
-		return ModelCatalog{}, fmt.Errorf("官网模型目录格式无法识别")
+		return ModelCatalog{}, fmt.Errorf("unrecognized Gemini Web model catalog format")
 	}
 	if !slices.ContainsFunc(models, func(model Model) bool { return model.Default }) {
 		models[0].Default = true
@@ -382,13 +382,13 @@ func parseModelCatalog(payload []any) (ModelCatalog, error) {
 		catalog.lookup[strings.ToLower(model.Hash)] = index
 		if model.Default {
 			if catalog.defaultIndex >= 0 {
-				return ModelCatalog{}, fmt.Errorf("官网模型目录有多个默认模型")
+				return ModelCatalog{}, fmt.Errorf("Gemini Web model catalog has multiple default models")
 			}
 			catalog.defaultIndex = index
 		}
 	}
 	if catalog.defaultIndex < 0 {
-		return ModelCatalog{}, fmt.Errorf("官网模型目录没有默认模型")
+		return ModelCatalog{}, fmt.Errorf("Gemini Web model catalog has no default model")
 	}
 	defaultModel := models[catalog.defaultIndex]
 	accountCapabilities, _ := arrayAt(payload, 17)
@@ -415,7 +415,7 @@ func parseModelCatalog(payload []any) (ModelCatalog, error) {
 	return catalog, nil
 }
 
-// removeTools 去掉目录末尾的官网工具与 Task 条目，用于官网工具菜单全部禁用的访客会话
+// removeTools strips trailing web tool and Task entries from the catalog, used for guest sessions where the tool menu is disabled.
 func (c *ModelCatalog) removeTools() {
 	for index := len(c.models) - 1; index >= 0 && c.models[index].Feature != 0; index-- {
 		delete(c.lookup, strings.ToLower(c.models[index].ID))
@@ -423,24 +423,24 @@ func (c *ModelCatalog) removeTools() {
 	}
 }
 
-// add 追加只按公开 ID 查找的官网工具条目
+// add appends a web tool entry looked up only by public ID.
 func (c *ModelCatalog) add(model Model) {
 	model.Capabilities = append([]string(nil), model.Capabilities...)
 	c.models = append(c.models, model)
 	c.lookup[strings.ToLower(model.ID)] = len(c.models) - 1
 }
 
-// policyEntry 是 payload[24] 模型策略在一个界面下的一项：mode、同一 mode 下区分模型的变体键、菜单名称与可选的思考强度
+// policyEntry is one entry under a surface in the payload[24] model policy: mode, variant key distinguishing models under the same mode, menu labels, and selectable thinking levels.
 type policyEntry struct {
 	mode    int
 	variant string
-	// upgrade 表示该项是升级入口，账号层级不含该模型，官网点击后弹出升级对话框
+	// upgrade indicates this entry is an upgrade prompt for a tier-locked model that opens an upgrade dialog on click.
 	upgrade                bool
 	short, title, subtitle string
 	levels                 []ThinkingLevel
 }
 
-// parsePolicy 读取 payload[24] 的模型策略在指定界面（1 为 Chat，2 为 Task）下的各项
+// parsePolicy reads payload[24] model policy entries for the given surface (1 for Chat, 2 for Task).
 func parsePolicy(payload []any, surface int) []policyEntry {
 	var entries []policyEntry
 	policy, _ := arrayAt(payload, 24)
@@ -471,7 +471,7 @@ func parsePolicy(payload []any, surface int) []policyEntry {
 	return entries
 }
 
-// policyLevels 返回策略中指定 mode 与变体键的一项的思考强度，没有该项时 ok 为 false
+// policyLevels returns the thinking levels for a given mode and variant key in the policy, or ok=false if absent.
 func policyLevels(entries []policyEntry, mode int, variant string) (levels []ThinkingLevel, ok bool) {
 	for _, entry := range entries {
 		if entry.mode == mode && entry.variant == variant {
@@ -481,7 +481,7 @@ func policyLevels(entries []policyEntry, mode int, variant string) (levels []Thi
 	return nil, false
 }
 
-// thinkingRank 按 Low、Medium、High 的强弱顺序返回思考强度序号
+// thinkingRank returns the relative strength rank of Low, Medium, High thinking levels.
 func thinkingRank(level ThinkingLevel) int {
 	switch level {
 	case ThinkingMedium:
@@ -493,7 +493,7 @@ func thinkingRank(level ThinkingLevel) int {
 	}
 }
 
-// thinkingLevel 返回模型可选思考强度中不高于请求强度的最强一档，都高于请求时取最弱一档
+// thinkingLevel selects the strongest available thinking level not exceeding requested, or the weakest level if all exceed requested.
 func (m Model) thinkingLevel(requested ThinkingLevel) ThinkingLevel {
 	if len(m.ThinkingLevels) == 0 || slices.Contains(m.ThinkingLevels, requested) {
 		return requested
@@ -510,24 +510,24 @@ func (m Model) thinkingLevel(requested ThinkingLevel) ThinkingLevel {
 	return selected
 }
 
-// clientFeatures 是登录页面在客户端扩展头第 8 槽声明的功能编号
+// clientFeatures lists feature IDs declared in slot 8 of the client extension header for signed-in pages.
 var clientFeatures = []int{4, 33, 22, 5, 6, 8, 16, 19, 20, 38}
 
-// guestClientFeatures 是访客页面在客户端扩展头第 8 槽声明的功能编号
+// guestClientFeatures lists feature IDs declared in slot 8 of the client extension header for guest pages.
 var guestClientFeatures = []int{4, 33, 22, 6, 16, 19, 20, 38}
 
-// fallbackTimezone 是读不到本机时区名时写入客户端扩展头的时区
+// fallbackTimezone is written to the client extension header when the host timezone cannot be determined.
 const fallbackTimezone = "UTC"
 
-// hostTimezone 是客户端扩展头计时槽末尾与第 27 槽写入的本机 IANA 时区名
+// hostTimezone is the host IANA timezone name written at the end of the timing slot and slot 27 of the client extension header.
 var hostTimezone = localTimezone()
 
-// buildModelHeader 构造生成会话的模型扩展头 protobuf：模型、界面语言、会话类型、功能编号、账号层级编码、思考强度、客户端标识、构建标签、请求计时与第 27 槽本机时区，chatMode 为 Temporary Chat 1、普通会话 0，确认 Deep Research 计划时为空
+// buildModelHeader builds the generate session model extension header protobuf: model, UI language, chat mode, features, account tier code, thinking level, client ID, build label, request timing, and slot 27 host timezone; chatMode is 1 for Temporary Chat, 0 for saved chats, and nil when confirming a Deep Research plan.
 func buildModelHeader(features []int, model Model, language string, chatMode any, tier int, thinkingLevel ThinkingLevel, clientID string, buildLabel string, timing []any) []byte {
 	return buildAccountModelHeader(features, model, language, chatMode, tier, 0, thinkingLevel, clientID, buildLabel, timing)
 }
 
-// withVariantAndTimezone 返回在第 24 槽写入变体键（非空时）并在第 27 槽写入本机 IANA 时区的客户端头
+// withVariantAndTimezone returns a client header with variant key at slot 24 (when non-empty) and host IANA timezone at slot 27.
 func withVariantAndTimezone(header []any, variant string) []any {
 	for len(header) < 27 {
 		header = append(header, nil)
@@ -538,7 +538,7 @@ func withVariantAndTimezone(header []any, variant string) []any {
 	return append(header, hostTimezone)
 }
 
-// buildGenericHeader 构造 batchexecute 请求使用的客户端头，不含第 19 槽计时，mode 与 level 为零时对应槽为空，variant 非空时写在第 24 槽，第 27 槽写入本机时区
+// buildGenericHeader builds the client header for batchexecute requests without slot 19 timing; mode and level slots are empty when zero, variant goes in slot 24 when non-empty, and host timezone goes in slot 27.
 func buildGenericHeader(features []int, language string, clientID string, buildLabel string, mode int, variant string, level ThinkingLevel) string {
 	var modeSlot, levelSlot any
 	if mode != 0 {
@@ -551,7 +551,7 @@ func buildGenericHeader(features []int, language string, clientID string, buildL
 	return string(header)
 }
 
-// buildConversationHeader 构造会话内 batchexecute 请求的客户端头，第 7 槽为 Temporary Chat 状态，不写模型 hash、层级与第 19 槽计时，第 27 槽写入本机时区
+// buildConversationHeader builds the client header for in-conversation batchexecute requests: slot 7 holds Temporary Chat state, model hash, tier, and slot 19 timing are omitted, and host timezone goes in slot 27.
 func buildConversationHeader(features []int, language string, clientID string, buildLabel string, temporaryChat bool, mode int, variant string, level ThinkingLevel) string {
 	chatMode := 0
 	if temporaryChat {
@@ -564,12 +564,12 @@ func buildConversationHeader(features []int, language string, clientID string, b
 	return string(header)
 }
 
-// requestTiming 返回网页客户端头末尾的耗时、发送时间与本机时区，elapsed 为毫秒，发送时间取 now 的整毫秒
+// requestTiming returns elapsed milliseconds, send timestamp (whole milliseconds of now), and host timezone for the trailing web client header slot.
 func requestTiming(elapsed float64, now time.Time) []any {
 	return []any{pageDuration(elapsed), pageDuration(float64(now.UnixMilli())), hostTimezone}
 }
 
-// pageDuration 按官网页面脚本把毫秒数拆为 [秒,纳秒]，值为 0 的项写 null，末尾的 null 省略
+// pageDuration splits milliseconds into [seconds, nanos] per page scripts, encoding 0 as null and omitting trailing nulls.
 func pageDuration(milliseconds float64) []any {
 	seconds := math.Trunc(milliseconds / 1000)
 	value := []any{int64(seconds), int64(math.Trunc((milliseconds - seconds*1000) * 1e6))}
@@ -584,7 +584,7 @@ func pageDuration(milliseconds float64) []any {
 	return value
 }
 
-// valueAt 沿下标路径取出 JSPB 嵌套数组中的元素，某一层不是数组或下标越界时 ok 为假
+// valueAt traverses a nested JSPB array along index path, returning ok=false if any level is not an array or out of bounds.
 func valueAt(value any, path ...int) (any, bool) {
 	for _, index := range path {
 		values, ok := value.([]any)
@@ -596,35 +596,35 @@ func valueAt(value any, path ...int) (any, bool) {
 	return value, true
 }
 
-// arrayAt 沿下标路径取出数组元素
+// arrayAt extracts an array element along index path.
 func arrayAt(value any, path ...int) ([]any, bool) {
 	value, _ = valueAt(value, path...)
 	result, ok := value.([]any)
 	return result, ok
 }
 
-// stringAt 沿下标路径取出字符串元素
+// stringAt extracts a string element along index path.
 func stringAt(value any, path ...int) (string, bool) {
 	value, _ = valueAt(value, path...)
 	result, ok := value.(string)
 	return result, ok
 }
 
-// intAt 沿下标路径取出数字元素并截断为整数
+// intAt extracts a numeric element along index path and truncates it to int.
 func intAt(value any, path ...int) (int, bool) {
 	value, _ = valueAt(value, path...)
 	result, ok := value.(float64)
 	return int(result), ok
 }
 
-// numberAt 沿下标路径取出数字元素
+// numberAt extracts a numeric element along index path.
 func numberAt(value any, path ...int) (float64, bool) {
 	value, _ = valueAt(value, path...)
 	result, ok := value.(float64)
 	return result, ok
 }
 
-// boolAt 沿下标路径取出布尔元素
+// boolAt extracts a boolean element along index path.
 func boolAt(value any, path ...int) (bool, bool) {
 	value, _ = valueAt(value, path...)
 	result, ok := value.(bool)

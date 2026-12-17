@@ -13,7 +13,7 @@ import (
 	tls_client "github.com/bogdanfinn/tls-client"
 )
 
-// TestDecodeUsageResponseEmptyPayload 验证 jSf9Qc 空载荷与缺记录返回 errUsageEmpty，明确帧错误与非字符串/非法 JSON 载荷返回对应错误
+// TestDecodeUsageResponseEmptyPayload verifies that empty or missing-record jSf9Qc payloads return errUsageEmpty, while explicit frame errors and non-string or invalid JSON payloads return corresponding errors.
 func TestDecodeUsageResponseEmptyPayload(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -51,7 +51,7 @@ func TestDecodeUsageResponseEmptyPayload(t *testing.T) {
 	}
 }
 
-// TestParseUsageInfoZeroWindows 验证 JSPB 空 repeated 字段（省略第 1 槽或为 null）按零个窗口解析，仍读取槽位 2，非法类型仍报错
+// TestParseUsageInfoZeroWindows verifies that empty JSPB repeated fields (omitted or null slot 1) parse as zero windows while still reading slot 2, and invalid types still error.
 func TestParseUsageInfoZeroWindows(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -88,9 +88,9 @@ func TestParseUsageInfoZeroWindows(t *testing.T) {
 		raw     string
 		wantErr string
 	}{
-		{"missing_tier", `[]`, "官网用量数据缺少套餐"},
-		{"non_array_windows", `[2,"bad"]`, "官网用量数据缺少用量窗口"},
-		{"malformed_window_row", `[2,["bad"]]`, "官网用量窗口格式无法识别"},
+		{"missing_tier", `[]`, "usage data missing tier"},
+		{"non_array_windows", `[2,"bad"]`, "usage data missing usage windows"},
+		{"malformed_window_row", `[2,["bad"]]`, "unrecognized usage window format"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var payload []any
@@ -104,7 +104,7 @@ func TestParseUsageInfoZeroWindows(t *testing.T) {
 	}
 }
 
-// TestParseUsageInfoWindows 验证 jSf9Qc 五小时窗口、周窗口、AI 额度与超额开关解析
+// TestParseUsageInfoWindows verifies parsing of jSf9Qc 5-hour window, weekly window, AI credits, and overage toggle.
 func TestParseUsageInfoWindows(t *testing.T) {
 	raw := `[2,[[null,0.25,1,[[1730000000,0]]],[null,0.75,2,[[1730500000,500]]],[120.5,null,3]],true]`
 	var payload []any
@@ -129,7 +129,7 @@ func TestParseUsageInfoWindows(t *testing.T) {
 	}
 }
 
-// TestParseAccountTier 验证从 otAQ7b payload[16] 与 payload[17] 推导套餐、层级码与企业层级
+// TestParseAccountTier verifies deriving plan tier, tier code, and enterprise tier from otAQ7b payload[16] and payload[17].
 func TestParseAccountTier(t *testing.T) {
 	makePayload := func(attrs, caps []int) []any {
 		p := make([]any, 18)
@@ -190,7 +190,7 @@ func (u *usageTestTransport) Do(req *http.Request) (*http.Response, error) {
 	}
 }
 
-// TestFetchUsageClearsStaleCacheOnUnavailable 验证确认官网不提供用量时清除旧用量缓存并回退到目录层级窗口
+// TestFetchUsageClearsStaleCacheOnUnavailable verifies that when Gemini Web confirms usage is unavailable, stale cached usage is cleared and falls back to the catalog tier window.
 func TestFetchUsageClearsStaleCacheOnUnavailable(t *testing.T) {
 	client, err := NewClient(AccountSource{ID: "stale-usage"}, "", false)
 	if err != nil {

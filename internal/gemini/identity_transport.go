@@ -17,19 +17,19 @@ import (
 	"golang.org/x/net/proxy"
 )
 
-// chromeTLSHandshakeTimeout 是 Chromium SSLConnectJob 的 kSSLHandshakeTimeout
+// chromeTLSHandshakeTimeout matches Chromium SSLConnectJob's kSSLHandshakeTimeout.
 const chromeTLSHandshakeTimeout = 30 * time.Second
 
-// chromeConnectTimeoutSeconds 是建立 TCP 连接与代理隧道的时限，单位秒
+// chromeConnectTimeoutSeconds is the timeout in seconds for establishing TCP connections and proxy tunnels.
 const chromeConnectTimeoutSeconds = 30
 
-// chromeIdleConnTimeout 是空闲 HTTP/2 连接保留的时长，与 Chromium kUsedIdleSocketTimeout（300 秒）一致
+// chromeIdleConnTimeout is how long idle HTTP/2 connections are kept, matching Chromium's kUsedIdleSocketTimeout (300s).
 const chromeIdleConnTimeout = 5 * time.Minute
 
-// chromeWeights 是 Chrome 按 priority 请求头的紧急度 u 写入 HEADERS 帧的权重减一，即 Chromium Spdy3PriorityToHttp2Weight(u) - 1
+// chromeWeights maps HTTP priority urgency u to HEADERS frame weight minus one: Chromium Spdy3PriorityToHttp2Weight(u) - 1.
 var chromeWeights = [8]uint8{255, 219, 182, 146, 109, 73, 36, 0}
 
-// chromeStreamPriority 返回 Chrome 为 priority 请求头写入 HEADERS 帧的独占优先级，紧急度缺省为 3，依赖由传输按连接上仍打开的流选择
+// chromeStreamPriority returns the exclusive HEADERS priority derived from the priority header (default urgency 3); stream dependencies are chosen by the transport from open streams on the connection.
 func chromeStreamPriority(priority string) http2.PriorityParam {
 	urgency := 3
 	for _, item := range strings.Split(priority, ",") {
@@ -40,7 +40,7 @@ func chromeStreamPriority(priority string) http2.PriorityParam {
 	return http2.PriorityParam{Exclusive: true, Weight: chromeWeights[urgency]}
 }
 
-// chromeClient 是按 Chrome 网络栈发出请求的客户端：https 请求经 client 的 Chrome HTTP/2 连接池，明文 http 请求与 Chrome 一样以 HTTP/1.1 经内嵌的 tls-client 客户端发出，两者共用 Cookie jar 与代理拨号器，请求连续 idle 没有收发数据时取消
+// chromeClient issues requests using Chrome's network stack: HTTPS goes through the Chrome HTTP/2 pool while plain HTTP goes over HTTP/1.1 via the embedded tls-client, sharing the cookie jar and proxy dialer and canceling after continuous idle with no I/O.
 type chromeClient struct {
 	tls_client.HttpClient
 	client http.Client
@@ -64,12 +64,12 @@ func (c *chromeClient) SetCookieJar(jar http.CookieJar) {
 	c.client.Jar = jar
 }
 
-// chromeTransport 把请求转为 Mag1cFall/fhttp 请求，以 Chrome 的 TLS 握手、HTTP/2 设置与按请求的 HEADERS 优先级发出
+// chromeTransport translates requests to Mag1cFall/fhttp with Chrome TLS handshakes, HTTP/2 settings, and per-request HEADERS priorities.
 type chromeTransport struct {
 	transport *http2.Transport
 }
 
-// newChromeTransport 创建经 dialer 建立 TCP 连接、以 profile 的 ClientHello 与 HTTP/2 设置建立连接的传输，HEADERS 帧按 Chrome 网络栈依赖于连接上仍打开的流
+// newChromeTransport creates a transport that dials TCP via dialer using the profile's ClientHello and HTTP/2 settings, chaining HEADERS dependencies over open streams like Chromium.
 func newChromeTransport(dialer proxy.ContextDialer, profile profiles.ClientProfile) *chromeTransport {
 	settings := make(map[http2.SettingID]uint32, len(profile.GetSettings()))
 	for id, value := range profile.GetSettings() {
@@ -94,7 +94,7 @@ func newChromeTransport(dialer proxy.ContextDialer, profile profiles.ClientProfi
 	}}
 }
 
-// dialChromeTLS 建立 TLS 连接并要求协商 HTTP/2，扩展顺序与 Chrome 一样每条连接随机排列
+// dialChromeTLS establishes a TLS connection requiring HTTP/2 negotiation, randomizing TLS extension order per connection like Chrome.
 func dialChromeTLS(dialer proxy.ContextDialer, sessions tls.ClientSessionCache, hello tls.ClientHelloID, network, address string) (net.Conn, error) {
 	raw, err := dialer.DialContext(context.Background(), network, address)
 	if err != nil {
@@ -110,7 +110,7 @@ func dialChromeTLS(dialer proxy.ContextDialer, sessions tls.ClientSessionCache, 
 	}
 	if protocol := conn.ConnectionState().NegotiatedProtocol; protocol != http2.NextProtoTLS {
 		_ = conn.Close()
-		return nil, fmt.Errorf("连接 %s 没有协商出 HTTP/2（实际为 %q），代理需要原样转发 HTTPS 连接", address, protocol)
+		return nil, fmt.Errorf("connection to %s did not negotiate HTTP/2 (got %q); proxy must tunnel HTTPS connections verbatim", address, protocol)
 	}
 	return conn, nil
 }

@@ -15,30 +15,30 @@ import (
 	"golang.org/x/net/html"
 )
 
-// urlContextLimit 是一次请求读取的网页数上限，与 Gemini API urlContext 每个请求最多 20 个地址一致
+// urlContextLimit is the maximum number of webpages fetched per request, matching the Gemini API urlContext limit of 20 URLs
 const urlContextLimit = 20
 
-// urlContextKey 是请求上下文中已读取网页的键，换号重试时沿用同一批结果
+// urlContextKey is the Gin context key storing fetched pages so account-switch retries reuse the same results
 const urlContextKey = "url_context_pages"
 
-// pageURLPattern 匹配用户文字中的 http 与 https 地址
+// pageURLPattern matches http and https URLs in user text
 var pageURLPattern = regexp.MustCompile(`https?://[A-Za-z0-9\-._~:/?#@!$&*+,;=%]+`)
 
-// fetchedPage 是服务为 Anthropic web_fetch 与 Gemini urlContext 读取的一个网页
+// fetchedPage represents a webpage fetched by the service for Anthropic web_fetch or Gemini urlContext
 type fetchedPage struct {
 	URL string
-	// Title 是 HTML 页面的标题
+	// Title is the HTML page title
 	Title string
-	// Text 是页面正文的文字，File 非空时为空
+	// Text is the extracted body text (empty when File is non-nil)
 	Text string
-	// File 是 PDF 等非文字内容，作为附件发给模型
+	// File holds non-text content such as PDFs, sent to the model as an attachment
 	File *gemini.FileData
-	// Err 是读取失败的原因
+	// Err is the fetch failure reason
 	Err         error
 	RetrievedAt time.Time
 }
 
-// pageURLs 按出现顺序返回文字中的不重复地址，去掉末尾的标点
+// pageURLs returns deduplicated URLs from text in appearance order with trailing punctuation stripped
 func pageURLs(text string) []string {
 	var urls []string
 	seen := map[string]bool{}
@@ -52,10 +52,10 @@ func pageURLs(text string) []string {
 	return urls
 }
 
-// errURLNotAllowed 表示地址的域名不在 web_fetch 工具的允许名单中或在屏蔽名单中
-var errURLNotAllowed = errors.New("web_fetch 工具的域名设置不允许读取这个地址")
+// errURLNotAllowed indicates the URL domain is not in web_fetch's allowed list or is in its blocked list
+var errURLNotAllowed = errors.New("web_fetch domain settings do not allow fetching this URL")
 
-// urlContextPages 读取最后一条用户消息中的地址，同一请求只读取一次，最多读取 limit 个；allowed 与 blocked 不允许的地址不读取
+// urlContextPages fetches URLs from the last user message once per request (up to limit), skipping URLs disallowed by allowed/blocked lists
 func urlContextPages(c *gin.Context, client *gemini.Client, text string, limit int, allowed, blocked []string) []fetchedPage {
 	if cached, ok := c.Get(urlContextKey); ok {
 		return cached.([]fetchedPage)
@@ -76,14 +76,14 @@ func urlContextPages(c *gin.Context, client *gemini.Client, text string, limit i
 	return pages
 }
 
-// requestPages 返回本次请求已读取的网页
+// requestPages returns the webpages fetched for the current request
 func requestPages(c *gin.Context) []fetchedPage {
 	pages, _ := c.Get(urlContextKey)
 	result, _ := pages.([]fetchedPage)
 	return result
 }
 
-// fetchPage 以账号的浏览器身份与出口读取网页：HTML 取标题与正文文字，其他文字原样保留，PDF、图片等作为附件
+// fetchPage fetches a webpage using the account's browser identity and egress: extracts title and body text for HTML, keeps plain text verbatim, and attaches PDFs/images/binary files
 func fetchPage(ctx context.Context, client *gemini.Client, address string) fetchedPage {
 	page := fetchedPage{URL: address, RetrievedAt: time.Now().UTC()}
 	data, err := fetchRemoteMedia(ctx, client, address)
@@ -104,7 +104,7 @@ func fetchPage(ctx context.Context, client *gemini.Client, address string) fetch
 	return page
 }
 
-// htmlText 返回 HTML 的标题与正文文字，去掉脚本、样式与不显示的元素，块级元素之间换行
+// htmlText extracts title and body text from HTML, stripping scripts, styles, and hidden elements while inserting newlines between block elements
 func htmlText(source string) (string, string) {
 	document, err := html.Parse(strings.NewReader(source))
 	if err != nil {
@@ -147,26 +147,26 @@ func htmlText(source string) (string, string) {
 	return title, strings.Join(kept, "\n")
 }
 
-// pagePrompt 把读取的网页写成提示词段，返回提示词段与作为附件发送的内容
+// pagePrompt formats fetched pages into a prompt section and returns the section along with attachments to send
 func pagePrompt(pages []fetchedPage) (string, []gemini.FileData) {
 	if len(pages) == 0 {
 		return "", nil
 	}
 	var builder strings.Builder
 	var files []gemini.FileData
-	builder.WriteString("服务已读取用户给出的网页地址，读取结果如下：")
+	builder.WriteString("The service fetched the webpage URLs provided by the user with the following results:")
 	for _, page := range pages {
 		switch {
 		case page.Err != nil:
-			fmt.Fprintf(&builder, "\n[Page:%s]\n读取失败：%s\n[/Page]", page.URL, page.Err)
+			fmt.Fprintf(&builder, "\n[Page:%s]\nFetch failed: %s\n[/Page]", page.URL, page.Err)
 		case page.File != nil:
-			fmt.Fprintf(&builder, "\n[Page:%s]\n内容为附件 %s\n[/Page]", page.URL, page.File.FileName)
+			fmt.Fprintf(&builder, "\n[Page:%s]\nContent attached as %s\n[/Page]", page.URL, page.File.FileName)
 			files = append(files, *page.File)
 		default:
 			fence := strings.Repeat("`", max(3, longestBacktickRun(page.Text)+1))
 			fmt.Fprintf(&builder, "\n[Page:%s]\n", page.URL)
 			if page.Title != "" {
-				fmt.Fprintf(&builder, "标题：%s\n", page.Title)
+				fmt.Fprintf(&builder, "Title: %s\n", page.Title)
 			}
 			fmt.Fprintf(&builder, "%s\n%s\n%s\n[/Page]", fence, page.Text, fence)
 		}
@@ -174,7 +174,7 @@ func pagePrompt(pages []fetchedPage) (string, []gemini.FileData) {
 	return builder.String(), files
 }
 
-// longestBacktickRun 返回文字中最长的连续反引号数
+// longestBacktickRun returns the longest contiguous run of backticks in text
 func longestBacktickRun(text string) int {
 	longest, current := 0, 0
 	for _, char := range text {
@@ -188,7 +188,7 @@ func longestBacktickRun(text string) int {
 	return longest
 }
 
-// anthropicFetchBlocks 返回读取网页对应的 server_tool_use 与 web_fetch_tool_result 内容块
+// anthropicFetchBlocks returns server_tool_use and web_fetch_tool_result blocks corresponding to fetched pages
 func anthropicFetchBlocks(responseID string, pages []fetchedPage) []gin.H {
 	blocks := make([]gin.H, 0, 2*len(pages))
 	for index, page := range pages {
@@ -214,7 +214,7 @@ func anthropicFetchBlocks(responseID string, pages []fetchedPage) []gin.H {
 	return blocks
 }
 
-// geminiURLContextMetadata 返回读取网页对应的 urlContextMetadata
+// geminiURLContextMetadata returns urlContextMetadata corresponding to fetched pages
 func geminiURLContextMetadata(pages []fetchedPage) gin.H {
 	metadata := make([]gin.H, 0, len(pages))
 	for _, page := range pages {

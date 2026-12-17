@@ -13,10 +13,10 @@ import (
 	"time"
 )
 
-// StatusClientClosed 是客户端在请求完成前断开或请求被取消时记录的状态
+// StatusClientClosed is the status recorded when the client disconnects or cancels before completion.
 const StatusClientClosed = 499
 
-// 请求状态
+// Request states.
 const (
 	StateRunning   = "running"
 	StateCompleted = "completed"
@@ -25,13 +25,13 @@ const (
 	StateCancelled = "cancelled"
 )
 
-// 等待诊断阈值
+// Stall diagnostic thresholds.
 const (
 	stallThreshold = 15 * time.Second
 	stallRepeat    = 30 * time.Second
 )
 
-// requestPhase 是请求当前所处的等待位置
+// requestPhase represents the current waiting stage of a request.
 type requestPhase int
 
 const (
@@ -43,7 +43,7 @@ const (
 	phaseDone
 )
 
-// Usage 是一次请求的 token 用量
+// Usage holds token usage for a single request.
 type Usage struct {
 	InputTokens     int `json:"input_tokens"`
 	ReasoningTokens int `json:"reasoning_tokens"`
@@ -52,18 +52,18 @@ type Usage struct {
 	TotalTokens     int `json:"total_tokens"`
 }
 
-// Attempt 是一次未成功的上游尝试
+// Attempt records a single failed or superseded upstream attempt.
 type Attempt struct {
 	Account    string `json:"account"`
 	Status     int    `json:"status"`
 	Error      string `json:"error"`
 	DurationMS int64  `json:"duration_ms"`
-	// Hedge 表示首事件超时后发起的备用请求，Superseded 表示另一方先返回首事件后被取消
+	// Hedge indicates a backup attempt started after first-event timeout; Superseded indicates cancellation after the other attempt produced the first event.
 	Hedge      bool `json:"hedge,omitempty"`
 	Superseded bool `json:"superseded,omitempty"`
 }
 
-// RequestInfo 是请求的阶段、账号、用量与结果
+// RequestInfo holds a request's stage, account, usage, and outcome.
 type RequestInfo struct {
 	ID             string    `json:"id"`
 	ResponseID     string    `json:"response_id,omitempty"`
@@ -96,7 +96,7 @@ type RequestInfo struct {
 	Heartbeats     int       `json:"heartbeats,omitempty"`
 }
 
-// Request 跟踪一次公开 API 请求从进入服务到结束的全部阶段
+// Request tracks a public API request across all stages from ingress to completion.
 type Request struct {
 	mu             sync.Mutex
 	info           RequestInfo
@@ -118,10 +118,10 @@ type Request struct {
 	stallLogged    time.Time
 	stalled        bool
 	finished       bool
-	// failedUsage 是失败尝试的用量之和
+	// failedUsage sums token usage across failed attempts.
 	failedUsage Usage
 
-	// parent 是备用请求跟踪所属的原请求，owner 是备用请求胜出后接管其后续记录的原请求
+	// parent is the original request for a hedge trace; owner is the original request taking over subsequent records once the hedge wins.
 	parent *Request
 	owner  atomic.Pointer[Request]
 }
@@ -133,7 +133,7 @@ var active = struct {
 	requests map[string]*Request
 }{requests: make(map[string]*Request)}
 
-// NewRequest 登记一个进入服务的请求并返回带请求跟踪与取消函数的 context
+// NewRequest registers an incoming request and returns a context carrying the request tracker and cancellation function.
 func NewRequest(parent context.Context, method string, path string, clientIP string) (*Request, context.Context) {
 	ctx, cancel := context.WithCancelCause(parent)
 	now := time.Now()
@@ -150,7 +150,7 @@ func NewRequest(parent context.Context, method string, path string, clientIP str
 	return request, context.WithValue(ctx, requestContextKey{}, request)
 }
 
-// FromContext 返回 context 中的请求跟踪，没有时返回 nil，nil 上的方法不执行任何操作
+// FromContext returns the request tracker from ctx, or nil if absent; methods on nil are no-ops.
 func FromContext(ctx context.Context) *Request {
 	if ctx == nil {
 		return nil
@@ -159,12 +159,12 @@ func FromContext(ctx context.Context) *Request {
 	return request
 }
 
-// WithRequest 返回以 request 为请求跟踪的 context
+// WithRequest returns a context carrying request as its tracker.
 func WithRequest(ctx context.Context, request *Request) context.Context {
 	return context.WithValue(ctx, requestContextKey{}, request)
 }
 
-// Progress 以 source 输出一条带请求 ID 的进度日志
+// Progress emits a progress log entry attributed to source with the request ID.
 func (r *Request) Progress(level string, source string, message string, fields ...any) {
 	if r = r.self(); r == nil {
 		return
@@ -174,7 +174,7 @@ func (r *Request) Progress(level string, source string, message string, fields .
 	r.publishLocked(level, source, EventRequestProgress, message, Fields(fields...))
 }
 
-// self 返回实际记录的跟踪：备用请求胜出后为原请求
+// self returns the active tracker: the original request once a hedge wins.
 func (r *Request) self() *Request {
 	if r == nil {
 		return nil
@@ -185,7 +185,7 @@ func (r *Request) self() *Request {
 	return r
 }
 
-// Hedge 返回首事件备用请求的跟踪，日志沿用原请求 ID 并附带原请求的状态，账号、阶段与网络计数只记在备用请求自身
+// Hedge returns a tracker for a first-event hedge request, reusing the original request ID and info while tracking account, stage, and network counters separately.
 func (r *Request) Hedge() *Request {
 	if r == nil {
 		return nil
@@ -199,7 +199,7 @@ func (r *Request) Hedge() *Request {
 	}
 }
 
-// AdoptHedge 在备用请求取得输出时并入其跟踪：reason 非空时原请求的尝试以该原因记为被取代，账号、阶段、网络计数与首事件取备用请求的，此后备用请求跟踪的记录都写入原请求
+// AdoptHedge merges a winning hedge's trace into the original request: if reason is non-empty, records the original attempt as superseded; copies account, stage, network counters, and first-event timing from the hedge and routes subsequent hedge logs to the original request.
 func (r *Request) AdoptHedge(hedge *Request, reason string) {
 	if r == nil || hedge == nil {
 		return
@@ -222,7 +222,7 @@ func (r *Request) AdoptHedge(hedge *Request, reason string) {
 	hedge.owner.Store(r)
 }
 
-// HedgeSuperseded 记录原请求先返回首事件后被取消的备用请求
+// HedgeSuperseded records a hedge attempt canceled after the primary attempt produced the first event.
 func (r *Request) HedgeSuperseded(account string, duration time.Duration, reason string) {
 	if r = r.self(); r == nil {
 		return
@@ -234,7 +234,7 @@ func (r *Request) HedgeSuperseded(account string, duration time.Duration, reason
 	})
 }
 
-// ID 返回请求 ID
+// ID returns the request ID.
 func (r *Request) ID() string {
 	if r == nil {
 		return ""
@@ -242,7 +242,7 @@ func (r *Request) ID() string {
 	return r.info.ID
 }
 
-// Begin 记录生成请求的协议、模型与输入概况并输出请求开始日志
+// Begin records the protocol, model, and input summary for a generation request and emits a request-started log.
 func (r *Request) Begin(protocol string, model string, stream bool, messages int, tools int) {
 	if r == nil {
 		return
@@ -252,15 +252,15 @@ func (r *Request) Begin(protocol string, model string, stream bool, messages int
 	r.info.Protocol, r.info.Model, r.info.Stream = protocol, model, stream
 	r.info.Messages, r.info.Tools = messages, tools
 	r.phase, r.phaseStarted = phaseQueued, time.Now()
-	fields := []any{"", protocol, "", model, "流式", stream, "消息", messages}
+	fields := []any{"", protocol, "", model, "stream", stream, "messages", messages}
 	if tools > 0 {
-		fields = append(fields, "工具", tools)
+		fields = append(fields, "tools", tools)
 	}
-	r.publishLocked("INFO", SourceRequest, EventRequestStarted, "请求开始", Fields(fields...))
+	r.publishLocked("INFO", SourceRequest, EventRequestStarted, "request started", Fields(fields...))
 	r.mu.Unlock()
 }
 
-// SetMedia 记录本次请求上传的附件数
+// SetMedia records the number of media attachments uploaded for the request.
 func (r *Request) SetMedia(count int) {
 	if r = r.self(); r == nil {
 		return
@@ -270,7 +270,7 @@ func (r *Request) SetMedia(count int) {
 	r.mu.Unlock()
 }
 
-// SetResponseID 记录协议响应 ID
+// SetResponseID records the protocol response ID.
 func (r *Request) SetResponseID(responseID string) {
 	if r == nil {
 		return
@@ -280,7 +280,7 @@ func (r *Request) SetResponseID(responseID string) {
 	r.mu.Unlock()
 }
 
-// AccountReady 记录已取得账号请求槽，开始一次上游尝试
+// AccountReady records that an account request slot was acquired and an upstream attempt has started.
 func (r *Request) AccountReady(account string, model string) {
 	if r = r.self(); r == nil {
 		return
@@ -296,17 +296,17 @@ func (r *Request) AccountReady(account string, model string) {
 	r.lastEvent, r.lastEventKind = time.Time{}, ""
 	r.info.Heartbeats = 0
 	r.setPhaseLocked(phasePreparing, now)
-	fields := []any{"模型", model}
+	fields := []any{"model", model}
 	if waited := now.Sub(r.started); waited >= time.Second {
-		fields = append(fields, "排队", waited)
+		fields = append(fields, "queued", waited)
 	}
 	if len(r.info.Attempts) > 0 {
-		fields = append(fields, "尝试", len(r.info.Attempts)+1)
+		fields = append(fields, "attempt", len(r.info.Attempts)+1)
 	}
-	r.publishLocked("INFO", account, EventRequestProgress, "账号开始处理", Fields(fields...))
+	r.publishLocked("INFO", account, EventRequestProgress, "account started", Fields(fields...))
 }
 
-// Stage 记录上游准备阶段，例如上传附件与接受条款
+// Stage logs an upstream preparation stage such as media upload or terms acceptance.
 func (r *Request) Stage(stage string, fields ...any) {
 	if r = r.self(); r == nil {
 		return
@@ -317,7 +317,7 @@ func (r *Request) Stage(stage string, fields ...any) {
 	r.publishLocked("INFO", r.sourceLocked(), EventRequestProgress, stage, Fields(fields...))
 }
 
-// SetThinking 记录按账号模型目录选定的网页思考强度
+// SetThinking records the web thinking level selected from the account's model catalog.
 func (r *Request) SetThinking(level string) {
 	if r = r.self(); r == nil {
 		return
@@ -327,7 +327,7 @@ func (r *Request) SetThinking(level string) {
 	r.mu.Unlock()
 }
 
-// SetStage 记录当前阶段名，不输出日志，等待诊断与取消日志使用该名称
+// SetStage updates the current stage name without logging; used by stall diagnostics and cancellation logs.
 func (r *Request) SetStage(stage string) {
 	if r = r.self(); r == nil {
 		return
@@ -337,7 +337,7 @@ func (r *Request) SetStage(stage string) {
 	r.mu.Unlock()
 }
 
-// UpstreamResponse 记录生成请求取得响应头
+// UpstreamResponse records that response headers were received for a generation request.
 func (r *Request) UpstreamResponse(status int) {
 	if r = r.self(); r == nil {
 		return
@@ -346,14 +346,14 @@ func (r *Request) UpstreamResponse(status int) {
 	defer r.mu.Unlock()
 	now := time.Now()
 	if r.stalled {
-		r.publishLocked("INFO", r.sourceLocked(), EventRequestProgress, "请求准备结束", Fields("等待", now.Sub(r.phaseStarted), "响应头", status))
+		r.publishLocked("INFO", r.sourceLocked(), EventRequestProgress, "request preparation finished", Fields("wait", now.Sub(r.phaseStarted), "status", status))
 		r.stalled = false
 	}
-	r.info.Stage = "等待模型开始输出"
+	r.info.Stage = "awaiting model output"
 	r.setPhaseLocked(phaseAwaiting, now)
 }
 
-// UpstreamRead 记录读取到的上游响应字节
+// UpstreamRead records bytes read from the upstream response.
 func (r *Request) UpstreamRead(n int) {
 	if r = r.self(); r == nil || n <= 0 {
 		return
@@ -365,7 +365,7 @@ func (r *Request) UpstreamRead(n int) {
 	r.mu.Unlock()
 }
 
-// UpstreamHeartbeat 记录上游等待期间的心跳帧
+// UpstreamHeartbeat records a heartbeat frame received while waiting upstream.
 func (r *Request) UpstreamHeartbeat() {
 	if r = r.self(); r == nil {
 		return
@@ -375,7 +375,7 @@ func (r *Request) UpstreamHeartbeat() {
 	r.mu.Unlock()
 }
 
-// UpstreamEvent 记录解码出的语义事件，kind 为 thought、text、code、media 等
+// UpstreamEvent records a decoded semantic event (kind is thought, text, code, media, etc.).
 func (r *Request) UpstreamEvent(kind string) {
 	if r = r.self(); r == nil {
 		return
@@ -388,31 +388,31 @@ func (r *Request) UpstreamEvent(kind string) {
 	}
 	switch {
 	case r.phase == phaseAwaiting || r.phase == phasePreparing:
-		r.publishLocked("INFO", r.sourceLocked(), EventRequestProgress, "收到首个输出", Fields("", eventName(kind), "等待", now.Sub(r.attemptStarted)))
+		r.publishLocked("INFO", r.sourceLocked(), EventRequestProgress, "first output received", Fields("", eventName(kind), "wait", now.Sub(r.attemptStarted)))
 	case r.stalled:
-		r.publishLocked("INFO", r.sourceLocked(), EventRequestProgress, "模型继续输出", Fields("等待", now.Sub(r.lastEvent), "当前事件", eventName(kind)))
+		r.publishLocked("INFO", r.sourceLocked(), EventRequestProgress, "model output resumed", Fields("wait", now.Sub(r.lastEvent), "event", eventName(kind)))
 	}
 	r.stallLogged, r.stalled = time.Time{}, false
 	r.lastEvent, r.lastEventKind = now, kind
-	r.info.Stage = "接收输出"
+	r.info.Stage = "receiving output"
 	if r.phase != phaseStreaming {
 		r.setPhaseLocked(phaseStreaming, now)
 	}
 }
 
-// Background 记录生成转入后台，服务开始轮询成品
+// Background records that generation moved to the background and the service began polling for the result.
 func (r *Request) Background(kind string) {
 	if r = r.self(); r == nil {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.info.Stage = "后台生成"
+	r.info.Stage = "background generation"
 	r.setPhaseLocked(phaseBackground, time.Now())
-	r.publishLocked("INFO", r.sourceLocked(), EventRequestProgress, "转入后台生成", Fields("", kind))
+	r.publishLocked("INFO", r.sourceLocked(), EventRequestProgress, "moved to background generation", Fields("", kind))
 }
 
-// AttemptFailed 记录一次失败的上游尝试，retry 表示随后换账号重试
+// AttemptFailed records a failed upstream attempt; retry indicates switching to another account.
 func (r *Request) AttemptFailed(account string, status int, err error, retry bool) {
 	if r == nil || err == nil {
 		return
@@ -427,11 +427,11 @@ func (r *Request) AttemptFailed(account string, status int, err error, retry boo
 	r.info.Attempts = append(r.info.Attempts, Attempt{Account: account, Status: status, Error: message, DurationMS: duration.Milliseconds()})
 	if retry {
 		r.setPhaseLocked(phaseQueued, time.Now())
-		r.publishLocked("WARN", account, EventRequestProgress, "账号切换", Fields("模型", r.info.Model, "状态", status, "耗时", duration, "原因", message))
+		r.publishLocked("WARN", account, EventRequestProgress, "account failover", Fields("model", r.info.Model, "status", status, "elapsed", duration, "reason", message))
 	}
 }
 
-// SetUsage 记录 token 用量：最终回答的用量加上此前失败尝试的用量之和
+// SetUsage records token usage as the final reply usage plus the sum of prior failed attempts.
 func (r *Request) SetUsage(input int, reasoning int, reply int) {
 	if r = r.self(); r == nil {
 		return
@@ -442,7 +442,7 @@ func (r *Request) SetUsage(input int, reasoning int, reply int) {
 	r.mu.Unlock()
 }
 
-// AddAttemptUsage 累加一次失败尝试的 token 用量，请求的用量随之更新
+// AddAttemptUsage accumulates token usage from a failed attempt and updates the request usage.
 func (r *Request) AddAttemptUsage(input int, reasoning int, reply int) {
 	if r = r.self(); r == nil {
 		return
@@ -454,7 +454,7 @@ func (r *Request) AddAttemptUsage(input int, reasoning int, reply int) {
 	r.mu.Unlock()
 }
 
-// plus 返回加上一次尝试用量后的用量
+// plus returns usage with one attempt's token counts added.
 func (u Usage) plus(input int, reasoning int, reply int) Usage {
 	u.InputTokens += input
 	u.ReasoningTokens += reasoning
@@ -464,7 +464,7 @@ func (u Usage) plus(input int, reasoning int, reply int) Usage {
 	return u
 }
 
-// SetResult 记录上游实际模型、会话与结束原因
+// SetResult records the actual upstream model, conversation ID, and finish reason.
 func (r *Request) SetResult(providerModel string, conversationID string, finishReason string) {
 	if r == nil {
 		return
@@ -477,7 +477,7 @@ func (r *Request) SetResult(providerModel string, conversationID string, finishR
 	r.mu.Unlock()
 }
 
-// SetToolCalls 记录本次输出的函数调用数
+// SetToolCalls records the number of function calls in this output.
 func (r *Request) SetToolCalls(count int) {
 	if r == nil {
 		return
@@ -487,7 +487,7 @@ func (r *Request) SetToolCalls(count int) {
 	r.mu.Unlock()
 }
 
-// Fail 记录请求的最终失败状态与原因
+// Fail records the final failure status and error reason for the request.
 func (r *Request) Fail(status int, message string) {
 	if r == nil {
 		return
@@ -499,10 +499,10 @@ func (r *Request) Fail(status int, message string) {
 	r.mu.Unlock()
 }
 
-// ErrCancelled 是管理端取消请求时请求 context 的取消原因
+// ErrCancelled is the cancellation cause when a request is canceled by the service administrator.
 var ErrCancelled = errors.New("request cancelled by the service administrator")
 
-// Cancel 取消请求
+// Cancel cancels the request.
 func (r *Request) Cancel() {
 	if r == nil {
 		return
@@ -517,7 +517,7 @@ func (r *Request) Cancel() {
 	}
 }
 
-// Detach 标记请求与客户端连接分离，客户端断开后请求按实际结果结束，管理端取消时以 cancel 取消分离后的 context
+// Detach marks the request as detached from the client connection so it completes normally even if the client disconnects, while admin cancellation still cancels the detached context via cancel.
 func (r *Request) Detach(cancel context.CancelCauseFunc) {
 	if r == nil {
 		return
@@ -528,7 +528,7 @@ func (r *Request) Detach(cancel context.CancelCauseFunc) {
 	r.mu.Unlock()
 }
 
-// Begun 报告请求是否为生成请求
+// Begun reports whether the request is a generation request.
 func (r *Request) Begun() bool {
 	if r == nil {
 		return false
@@ -538,14 +538,14 @@ func (r *Request) Begun() bool {
 	return r.begun
 }
 
-// Snapshot 返回请求当前信息
+// Snapshot returns the current request info.
 func (r *Request) Snapshot() RequestInfo {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.snapshotLocked(time.Now())
 }
 
-// Finish 按 HTTP 状态与记录的结果结束请求并输出结束日志，clientGone 表示客户端已断开
+// Finish finalizes the request with the HTTP status and recorded outcome and emits the completion log; clientGone indicates the client disconnected.
 func (r *Request) Finish(httpStatus int, clientGone bool) RequestInfo {
 	r.mu.Lock()
 	if r.finished {
@@ -593,29 +593,29 @@ func (r *Request) Finish(httpStatus int, clientGone bool) RequestInfo {
 	return info
 }
 
-// finishMessage 返回请求结束日志的级别、名称与字段
+// finishMessage returns the log level, message name, and fields for the request-finished log.
 func finishMessage(info RequestInfo, stage string) (string, string, []Field) {
 	duration := time.Duration(info.DurationMS) * time.Millisecond
 	fields := []any{"", info.Status, "", info.Model, "", duration}
 	switch info.State {
 	case StateCancelled:
 		if stage != "" {
-			fields = append(fields, "阶段", stage)
+			fields = append(fields, "stage", stage)
 		}
-		return "WARN", "请求取消", Fields(fields...)
+		return "WARN", "request cancelled", Fields(fields...)
 	case StateFailed:
 		if info.Error != "" {
-			fields = append(fields, "原因", info.Error)
+			fields = append(fields, "reason", info.Error)
 		}
 		if info.Status < 500 {
-			return "WARN", "请求失败", Fields(fields...)
+			return "WARN", "request failed", Fields(fields...)
 		}
-		return "ERROR", "请求失败", Fields(fields...)
+		return "ERROR", "request failed", Fields(fields...)
 	}
 	if info.Usage != nil {
-		usage := fmt.Sprintf("输入 %d · 回复 %d", info.Usage.InputTokens, info.Usage.ReplyTokens)
+		usage := fmt.Sprintf("in %d · reply %d", info.Usage.InputTokens, info.Usage.ReplyTokens)
 		if info.Usage.ReasoningTokens > 0 {
-			usage = fmt.Sprintf("输入 %d · 思考 %d · 回复 %d", info.Usage.InputTokens, info.Usage.ReasoningTokens, info.Usage.ReplyTokens)
+			usage = fmt.Sprintf("in %d · thought %d · reply %d", info.Usage.InputTokens, info.Usage.ReasoningTokens, info.Usage.ReplyTokens)
 		}
 		fields = append(fields, "", usage)
 		if seconds := duration.Seconds(); seconds > 0 {
@@ -623,15 +623,15 @@ func finishMessage(info RequestInfo, stage string) (string, string, []Field) {
 		}
 	}
 	if info.Thinking != "" {
-		fields = append(fields, "思考强度", info.Thinking)
+		fields = append(fields, "thinking", info.Thinking)
 	}
 	if info.ToolCalls > 0 {
-		fields = append(fields, "工具调用", info.ToolCalls)
+		fields = append(fields, "toolCalls", info.ToolCalls)
 	}
 	if info.ProviderModel != "" && info.ProviderModel != info.Model {
-		fields = append(fields, "实际模型", info.ProviderModel)
+		fields = append(fields, "providerModel", info.ProviderModel)
 	}
-	return "INFO", "请求完成", Fields(fields...)
+	return "INFO", "request completed", Fields(fields...)
 }
 
 func (r *Request) snapshotLocked(now time.Time) RequestInfo {
@@ -672,7 +672,7 @@ func (r *Request) publishLocked(level string, source string, name string, messag
 	Publish(Event{Level: level, Source: source, Message: message, Fields: fields, Event: name, Request: &info})
 }
 
-// watch 在请求停留超过阈值时输出等待诊断
+// watch logs stall diagnostics when a request remains in a phase longer than the threshold.
 func (r *Request) watch(now time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -692,21 +692,21 @@ func (r *Request) watch(now time.Time) {
 	}
 	r.stallLogged, r.stalled = now, true
 	waited = waited.Truncate(time.Second)
-	network := []any{"心跳", r.info.Heartbeats, "网络字节", r.attemptBytes}
+	network := []any{"heartbeats", r.info.Heartbeats, "networkBytes", r.attemptBytes}
 	if !r.lastRead.IsZero() {
-		network = append(network, "最近网络", now.Sub(r.lastRead).Truncate(100*time.Millisecond))
+		network = append(network, "lastNetwork", now.Sub(r.lastRead).Truncate(100*time.Millisecond))
 	}
 	var message string
 	var fields []any
 	switch r.phase {
 	case phaseQueued:
-		message, fields = "等待可用账号", []any{"已等待", waited, "当前", r.stageOr("选择账号"), "模型", r.info.Model}
+		message, fields = "waiting for available account", []any{"waited", waited, "stage", r.stageOr("select account"), "model", r.info.Model}
 	case phasePreparing:
-		message, fields = "请求准备等待", []any{"已等待", waited, "当前", r.stageOr("发送生成请求"), "模型", r.info.Model}
+		message, fields = "waiting on request preparation", []any{"waited", waited, "stage", r.stageOr("send generation request"), "model", r.info.Model}
 	case phaseAwaiting:
-		message, fields = "等待模型开始输出", append([]any{"已等待", waited, "模型", r.info.Model}, network...)
+		message, fields = "awaiting model output", append([]any{"waited", waited, "model", r.info.Model}, network...)
 	case phaseStreaming:
-		message, fields = "等待模型继续输出", append([]any{"已等待", waited, "最近事件", eventName(r.lastEventKind)}, network...)
+		message, fields = "waiting for continued model output", append([]any{"waited", waited, "lastEvent", eventName(r.lastEventKind)}, network...)
 	default:
 		return
 	}
@@ -720,7 +720,7 @@ func (r *Request) stageOr(fallback string) string {
 	return fallback
 }
 
-// ActiveRequests 返回按开始时间排序的活动生成请求
+// ActiveRequests returns active generation requests sorted by start time.
 func ActiveRequests() []RequestInfo {
 	active.Lock()
 	requests := make([]*Request, 0, len(active.requests))
@@ -738,16 +738,16 @@ func ActiveRequests() []RequestInfo {
 	return result
 }
 
-// recentLimit 是保留的最近结束生成请求数
+// recentLimit is the number of recently finished generation requests retained.
 const recentLimit = 20
 
-// recent 按结束顺序保存最近结束的生成请求
+// recent stores recently finished generation requests in completion order.
 var recent struct {
 	sync.Mutex
 	requests []RequestInfo
 }
 
-// RecentRequests 返回最近结束的生成请求，最新结束的在前
+// RecentRequests returns recently finished generation requests, newest first.
 func RecentRequests() []RequestInfo {
 	recent.Lock()
 	defer recent.Unlock()
@@ -758,12 +758,12 @@ func RecentRequests() []RequestInfo {
 	return result
 }
 
-// ActiveCount 返回活动生成请求数
+// ActiveCount returns the number of active generation requests.
 func ActiveCount() int {
 	return len(ActiveRequests())
 }
 
-// CancelRequest 取消指定的活动请求
+// CancelRequest cancels the specified active request.
 func CancelRequest(id string) bool {
 	active.Lock()
 	request := active.requests[id]
@@ -775,7 +775,7 @@ func CancelRequest(id string) bool {
 	return true
 }
 
-// Watch 每秒检查一次活动请求的等待状态，直到 ctx 结束
+// Watch checks the stall status of active requests every second until ctx is canceled.
 func Watch(ctx context.Context) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -800,17 +800,17 @@ func Watch(ctx context.Context) {
 func eventName(kind string) string {
 	switch kind {
 	case "thought":
-		return "思考"
+		return "thought"
 	case "text":
-		return "正文"
+		return "text"
 	case "code":
-		return "代码"
+		return "code"
 	case "media":
-		return "媒体"
+		return "media"
 	case "image_progress":
-		return "生图进度"
+		return "image_progress"
 	case "":
-		return "无"
+		return "none"
 	}
 	return kind
 }
@@ -821,7 +821,7 @@ func newRequestID() string {
 	return "req_" + hex.EncodeToString(value[:])
 }
 
-// Truncate 把文本截断到 limit 个字符
+// Truncate truncates text to limit runes.
 func Truncate(text string, limit int) string {
 	text = strings.TrimSpace(text)
 	runes := []rune(text)

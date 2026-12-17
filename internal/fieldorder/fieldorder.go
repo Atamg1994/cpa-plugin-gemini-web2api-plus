@@ -1,4 +1,4 @@
-// Package fieldorder 按各公开协议官方输出的字段顺序编码动态对象
+// Package fieldorder encodes dynamic objects using the official field ordering of each public protocol.
 package fieldorder
 
 import (
@@ -12,12 +12,12 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// fieldOrderJSON 是各公开协议输出对象的官方字段顺序表
+// fieldOrderJSON holds the official field order tables for each public protocol output object.
 //
 //go:embed field_order.json
 var fieldOrderJSON []byte
 
-// fieldOrder 是一个公开协议输出对象的官方字段顺序：Global 为全协议统一的先后，Kinds 按对象种类给出先后，TypeFirst 为 type 在前、其余按字母序
+// fieldOrder defines the official field ordering for a public protocol output object: Global sets protocol-wide order, Kinds orders by object kind, and TypeFirst puts type first followed by alphabetical order.
 type fieldOrder struct {
 	Global    []string            `json:"global"`
 	Kinds     map[string][]string `json:"kinds"`
@@ -28,10 +28,10 @@ type fieldOrder struct {
 	protocol  string
 }
 
-// fieldOrders 是 gemini、chat、responses、anthropic、interactions 与 openai 输出的字段顺序
+// fieldOrders holds field orders for gemini, chat, responses, anthropic, interactions, and openai outputs.
 var fieldOrders = loadFieldOrders()
 
-// topLevel 是各协议顶层资源与 Gemini 候选的固定字段先后，优先于 Global 与 Kinds
+// topLevel defines fixed field ordering for top-level resources and Gemini candidates, taking precedence over Global and Kinds.
 var topLevel = map[string]map[string]int{
 	"chat.completion":       fieldRanks([]string{"id", "object", "created", "model", "choices", "usage", "service_tier", "provider_model", "system_fingerprint"}),
 	"chat.completion.chunk": fieldRanks([]string{"id", "object", "created", "model", "system_fingerprint", "choices", "provider_model", "usage"}),
@@ -43,7 +43,7 @@ var topLevel = map[string]map[string]int{
 	"model":                 fieldRanks([]string{"id", "object", "created", "owned_by", "shutdown_date", "access_modes", "capabilities", "capability_options", "channels", "context_length", "default_reasoning_level", "description", "input_modalities", "input_token_limit", "max_completion_tokens", "name", "output_token_limit", "paid", "supported_generation_methods", "supported_reasoning_levels"}),
 }
 
-// loadFieldOrders 解析内嵌的字段顺序表
+// loadFieldOrders parses the embedded field order table.
 func loadFieldOrders() map[string]*fieldOrder {
 	var orders map[string]*fieldOrder
 	if err := json.Unmarshal(fieldOrderJSON, &orders); err != nil {
@@ -60,7 +60,7 @@ func loadFieldOrders() map[string]*fieldOrder {
 	return orders
 }
 
-// fieldRanks 返回字段名到先后位置的映射
+// fieldRanks builds a map from field name to sort position.
 func fieldRanks(keys []string) map[string]int {
 	if len(keys) == 0 {
 		return nil
@@ -72,19 +72,19 @@ func fieldRanks(keys []string) map[string]int {
 	return ranks
 }
 
-// Official 返回按协议官方字段顺序编码的值：protocol 为 gemini、chat、responses、anthropic、interactions 或 openai，嵌套的动态对象逐层排列，结构体与原始 JSON 原样编码
+// Official returns a value encoded in the official field order for protocol (gemini, chat, responses, anthropic, interactions, or openai); nested dynamic objects are ordered recursively, while structs and raw JSON pass through unchanged.
 func Official(protocol string, value any) any {
 	return fieldOrders[protocol].value(value, "")
 }
 
-// orderedJSON 是按官方字段顺序编码的动态对象
+// orderedJSON is a dynamic object encoded in official field order.
 type orderedJSON struct {
 	fields map[string]any
 	ranks  map[string]int
 	order  *fieldOrder
 }
 
-// value 为动态字段准备嵌套对象，其余值交给 encoding/json
+// value prepares nested dynamic objects for ordering, delegating other values to encoding/json.
 func (order *fieldOrder) value(value any, parent string) any {
 	if slices.Contains(order.Opaque, parent) {
 		return value
@@ -110,7 +110,7 @@ func (order *fieldOrder) value(value any, parent string) any {
 	return value
 }
 
-// orderedMap 按字段顺序排列字符串键对象，nil 原样返回以输出 null
+// orderedMap orders a string-keyed map by field order, returning nil as-is to encode as null.
 func orderedMap[T any](order *fieldOrder, value map[string]T, parent string) any {
 	if value == nil {
 		return value
@@ -122,7 +122,7 @@ func orderedMap[T any](order *fieldOrder, value map[string]T, parent string) any
 	return order.object(fields, parent)
 }
 
-// orderedSlice 逐项排列数组中的嵌套值，nil 原样返回以输出 null
+// orderedSlice orders nested values within a slice, returning nil as-is to encode as null.
 func orderedSlice[T any](order *fieldOrder, value []T, parent string) any {
 	if value == nil {
 		return value
@@ -134,7 +134,7 @@ func orderedSlice[T any](order *fieldOrder, value []T, parent string) any {
 	return items
 }
 
-// mapValue 逐个排列动态对象的嵌套值
+// mapValue orders nested values within a dynamic object.
 func (order *fieldOrder) mapValue(value map[string]any, parent string) any {
 	if value == nil {
 		return value
@@ -146,7 +146,7 @@ func (order *fieldOrder) mapValue(value map[string]any, parent string) any {
 	return order.object(fields, parent)
 }
 
-// MarshalJSON 只排列当前动态对象的键，字段值由 encoding/json 编码
+// MarshalJSON sorts only the keys of the current dynamic object, letting encoding/json encode field values.
 func (o orderedJSON) MarshalJSON() ([]byte, error) {
 	keys := slices.Collect(maps.Keys(o.fields))
 	slices.SortFunc(keys, func(a, b string) int { return o.order.compare(o.ranks, a, b) })
@@ -169,7 +169,7 @@ func (o orderedJSON) MarshalJSON() ([]byte, error) {
 	return buffer.Bytes(), nil
 }
 
-// object 返回动态字段对象，顶层资源与 Gemini 候选用 topLevel 的固定先后
+// object returns a dynamic field object, using fixed topLevel ordering for top-level resources and Gemini candidates.
 func (order *fieldOrder) object(fields map[string]any, parent string) any {
 	ranks := order.ranksFor(fields, parent)
 	switch object := mapString(fields, "object"); {
@@ -187,7 +187,7 @@ func (order *fieldOrder) object(fields map[string]any, parent string) any {
 	return orderedJSON{fields: fields, ranks: ranks, order: order}
 }
 
-// ranksFor 返回对象所属种类的字段先后：Global 优先，否则按 type、object 或所在字段名查 Kinds
+// ranksFor returns the field order for an object's kind: Global takes precedence, otherwise looks up Kinds by type, object, or enclosing field name.
 func (order *fieldOrder) ranksFor(object map[string]any, parent string) map[string]int {
 	if order.global != nil {
 		return order.global
@@ -203,7 +203,7 @@ func (order *fieldOrder) ranksFor(object map[string]any, parent string) map[stri
 	return order.kinds["key:"+parent]
 }
 
-// compare 比较同一对象中的两个字段：表中的字段按表的先后在前，其余按字母序
+// compare compares two fields within the same object: fields in the rank table appear in table order first, and remaining fields are sorted alphabetically.
 func (order *fieldOrder) compare(ranks map[string]int, a, b string) int {
 	if order.TypeFirst && (a == "type") != (b == "type") {
 		if a == "type" {
@@ -224,7 +224,7 @@ func (order *fieldOrder) compare(ranks map[string]int, a, b string) int {
 	return strings.Compare(a, b)
 }
 
-// mapString 读取对象中字符串字段的值，原始 JSON 字段按 JSON 字符串解析
+// mapString reads a string field from an object, unmarshaling raw JSON fields as JSON strings.
 func mapString(object map[string]any, field string) string {
 	switch value := object[field].(type) {
 	case string:

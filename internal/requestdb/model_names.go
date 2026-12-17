@@ -6,7 +6,7 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
 )
 
-// LoadModelNames 读取带模型 hash 的公开模型 ID 改名记录与各账号最近一次读取的目录
+// LoadModelNames loads public model ID rename records with hashes and the most recently read catalog for each account.
 func (store *Store) LoadModelNames() (map[string]gemini.ModelRename, map[string]gemini.AccountCatalog, error) {
 	renames := make(map[string]gemini.ModelRename)
 	rows, err := store.reads.Query(`SELECT old,current,hash FROM model_renames WHERE hash != ''`)
@@ -45,7 +45,7 @@ func (store *Store) LoadModelNames() (map[string]gemini.ModelRename, map[string]
 	return renames, catalogs, catalogRows.Err()
 }
 
-// SaveModelNames 在一个事务中保存账号最近一次读取的目录并以 renames 替换全部改名记录
+// SaveModelNames saves an account's latest catalog and replaces all rename records with renames in a single transaction.
 func (store *Store) SaveModelNames(accountID string, catalog gemini.AccountCatalog, renames map[string]gemini.ModelRename) error {
 	encoded, err := json.Marshal(catalog)
 	if err != nil {

@@ -16,19 +16,19 @@ import (
 	aacpcm "github.com/tphakala/go-aac/pcm"
 )
 
-// audioPCM 是 16 位小端交错 PCM 及其采样率与声道数
+// audioPCM holds 16-bit little-endian interleaved PCM data along with its sample rate and channel count
 type audioPCM struct {
 	Data       []byte
 	SampleRate int
 	Channels   int
 }
 
-// audioContentTypes 是各输出格式的 Content-Type
+// audioContentTypes maps each output format to its Content-Type
 var audioContentTypes = map[string]string{
 	"mp3": "audio/mpeg", "opus": "audio/ogg", "wav": "audio/wav", "pcm": "audio/pcm", "pcm16": "audio/pcm", "flac": "audio/flac", "aac": "audio/aac",
 }
 
-// transcodeMP3 把 MP3 转为 OpenAI 音频格式，返回数据与 Content-Type；pcm 为 24 kHz 单声道
+// transcodeMP3 converts MP3 audio to the requested OpenAI format, returning the bytes and Content-Type; pcm is 24 kHz mono
 func transcodeMP3(data []byte, format string) ([]byte, string, error) {
 	if format == "" || format == "mp3" {
 		return data, audioContentTypes["mp3"], nil
@@ -58,7 +58,7 @@ func transcodeMP3(data []byte, format string) ([]byte, string, error) {
 	}
 }
 
-// decodeMP3 把 MP3 解码为 PCM，左右声道完全相同时合并为单声道
+// decodeMP3 decodes MP3 audio into PCM, collapsing to mono when left and right channels are identical
 func decodeMP3(data []byte) (audioPCM, error) {
 	decoder, err := mp3.NewDecoder(bytes.NewReader(data))
 	if err != nil {
@@ -77,7 +77,7 @@ func decodeMP3(data []byte) (audioPCM, error) {
 	return mixMono(audio), nil
 }
 
-// mixMono 把多声道 PCM 平均为单声道
+// mixMono averages multi-channel PCM into a single mono channel
 func mixMono(audio audioPCM) audioPCM {
 	if audio.Channels == 1 {
 		return audio
@@ -94,7 +94,7 @@ func mixMono(audio audioPCM) audioPCM {
 	return audioPCM{Data: data, SampleRate: audio.SampleRate, Channels: 1}
 }
 
-// resamplePCM 以线性插值把 PCM 转到目标采样率
+// resamplePCM resamples PCM to the target sample rate using linear interpolation
 func resamplePCM(audio audioPCM, rate int) audioPCM {
 	if audio.SampleRate == rate || audio.SampleRate <= 0 {
 		return audio
@@ -118,7 +118,7 @@ func resamplePCM(audio audioPCM, rate int) audioPCM {
 	return audioPCM{Data: data, SampleRate: rate, Channels: audio.Channels}
 }
 
-// pcmWAV 把 PCM 封装为 RIFF WAVE
+// pcmWAV wraps PCM data in a RIFF WAVE container
 func pcmWAV(audio audioPCM) []byte {
 	buffer := bytes.NewBuffer(make([]byte, 0, 44+len(audio.Data)))
 	buffer.WriteString("RIFF")
@@ -137,7 +137,7 @@ func pcmWAV(audio audioPCM) []byte {
 	return buffer.Bytes()
 }
 
-// encodeFLAC 以 4096 样本定长块编码 16 位 FLAC
+// encodeFLAC encodes 16-bit FLAC with a fixed 4096-sample block size
 func encodeFLAC(audio audioPCM) ([]byte, error) {
 	const blockSize = 4096
 	frames := len(audio.Data) / 2 / audio.Channels
@@ -172,7 +172,7 @@ func encodeFLAC(audio audioPCM) ([]byte, error) {
 	return output.Bytes(), nil
 }
 
-// encodeAAC 把 PCM 重采样到 44.1 kHz 后编码为 ADTS 封装的 AAC-LC
+// encodeAAC resamples PCM to 44.1 kHz and encodes it as ADTS-wrapped AAC-LC
 func encodeAAC(audio audioPCM) ([]byte, error) {
 	audio = resamplePCM(audio, 44100)
 	var output bytes.Buffer
@@ -180,7 +180,7 @@ func encodeAAC(audio audioPCM) ([]byte, error) {
 	return output.Bytes(), err
 }
 
-// encodeOggOpus 以 20 ms 帧把 48 kHz PCM 编码为 Ogg Opus
+// encodeOggOpus encodes 48 kHz PCM into Ogg Opus using 20 ms frames
 func encodeOggOpus(audio audioPCM) ([]byte, error) {
 	encoder, err := gopus.NewEncoder(gopus.EncoderConfig{SampleRate: audio.SampleRate, Channels: audio.Channels, Application: gopus.ApplicationAudio})
 	if err != nil {

@@ -7,10 +7,10 @@ import (
 	"golang.org/x/net/http/httpproxy"
 )
 
-// systemTarget 是判断系统代理是否作用于上游时使用的地址
+// systemTarget is the upstream URL used to check whether a system proxy applies.
 var systemTarget = &url.URL{Scheme: "https", Host: "gemini.google.com"}
 
-// System 返回环境变量或操作系统设置中作用于 Gemini 的代理 URL，没有设置时返回空
+// System returns the proxy URL from environment variables or OS settings applicable to Gemini, or empty if none is configured.
 func System() string {
 	if proxy, err := httpproxy.FromEnvironment().ProxyFunc()(systemTarget); err == nil && proxy != nil {
 		return proxy.String()
@@ -18,7 +18,7 @@ func System() string {
 	return windowsProxyURL(osProxyServer())
 }
 
-// windowsProxyURL 把 Windows ProxyServer 的 host:port 或按协议分列的写法转换为代理 URL，依次取 https、http 与 socks，socks 按 Chromium 规则为 SOCKS4
+// windowsProxyURL converts Windows ProxyServer host:port or per-protocol syntax into a proxy URL, preferring https, http, then socks (treated as SOCKS4 per Chromium convention).
 func windowsProxyURL(server string) string {
 	server = strings.TrimSpace(server)
 	if server == "" {

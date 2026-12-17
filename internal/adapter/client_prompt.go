@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-// systemRejected 匹配客户端系统提示中整句删去的第三方客户端特征文字与带归属声明的身份句
+// systemRejected matches third-party client boilerplate and attributed identity sentences removed as whole sentences from client system prompts
 var systemRejected = []*regexp.Regexp{phrases(
 	"RFC 2119 keywords",
 	"Read xd://<tool> for full docs + JSON schema before first use",
@@ -27,28 +27,28 @@ var systemRejected = []*regexp.Regexp{phrases(
 	"The browser provides no implicit DOM, route, or screenshot context",
 ), clientIdentity}
 
-// systemBlocks 匹配客户端系统提示中按原文范围删去的计费头与 omp 旧版的 system-conventions 块
+// systemBlocks matches billing headers and legacy omp system-conventions blocks removed verbatim from client system prompts
 var systemBlocks = []*regexp.Regexp{billingHeader, conventionsBlock}
 
-// userRejected 匹配出现在 user 轮中同样整句删去的文字
+// userRejected matches boilerplate text removed as whole sentences when it appears in user turns
 var userRejected = []*regexp.Regexp{phrases(
 	"You are Codex, a coding agent based on GPT-5",
 	"You are Codex, an agent based on GPT-5",
 )}
 
-// clientIdentity 匹配行首带归属声明的身份句：You are 加以 agent、assistant 或 AI 结尾的身份短语，8 个字符内接 created by、built on、based on 等归属声明，到后接空格、Tab、CR 或行尾的句号为止
+// clientIdentity matches attributed identity sentences at the start of a line: "You are" plus an identity phrase ending in agent, assistant, or AI, followed within 8 characters by an attribution phrase such as "created by", "built on", or "based on", up to a period followed by space, Tab, CR, or end of line
 var clientIdentity = regexp.MustCompile(`(?im)^[ \t]*(?:you are|you're)\s+(?:an?\s+)?(?:[\w'-]+[\s,]+){0,8}(?:agent|assistant|ai)\b[^.!?\n<>]{0,8}?\b(?:(?:created|built|made|developed|designed|trained|powered|maintained|published|released|provided)\s+(?:by|on|upon)|based\s+on)\s+[^\n<>]{1,80}?\.(?:[ \t\r]|$)`)
 
-// billingHeader 匹配计费头到行尾：行首以 x- 开头且名称含 billing、名称以 -billing-header、-billing-metadata、-billing-token 或 -billing-info 结尾、x- 开头且值带 cc_version、cc_entrypoint 或 cch= 的行，以及行中任意位置的 x-anthropic-billing-header:
+// billingHeader matches billing headers through end of line: lines starting with x-*billing*, names ending in -billing-header, -billing-metadata, -billing-token, or -billing-info, x-* headers containing cc_version, cc_entrypoint, or cch=, and x-anthropic-billing-header: anywhere in a line
 var billingHeader = regexp.MustCompile(`(?im)^[ \t]*(?:x-[a-z0-9_-]*billing[a-z0-9_-]*|[a-z0-9_-]+-billing-(?:header|metadata|token|info)):[^\n]*|^[ \t]*x-[a-z0-9_-]+:[^\n]*(?:cc_version|cc_entrypoint|cch=)[^\n]*|x-anthropic-billing-header:[^\n]*`)
 
-// conventionsBlock 匹配 omp 旧版系统提示中的 system-conventions 块
+// conventionsBlock matches legacy omp system-conventions blocks in system prompts
 var conventionsBlock = regexp.MustCompile(`(?i)<system[-_]conventions\b[^>]*>[\s\S]*?</system[-_]conventions\s*>`)
 
-// listMarker 匹配行首的缩进与列表符号
+// listMarker matches leading indentation and list bullet/numbering markers at the start of a line
 var listMarker = regexp.MustCompile(`^[ \t]*(?:[-*+]|\d+[.)])?[ \t]*`)
 
-// phrases 把短语编译为一个正则：不区分大小写，短语中的空格可对应任意空白序列
+// phrases compiles phrases into a single case-insensitive regex where spaces match arbitrary whitespace sequences
 func phrases(list ...string) *regexp.Regexp {
 	alternatives := make([]string, len(list))
 	for index, phrase := range list {
@@ -61,12 +61,12 @@ func phrases(list ...string) *regexp.Regexp {
 	return regexp.MustCompile(`(?i)` + strings.Join(alternatives, "|"))
 }
 
-// clientSystemText 删去一段客户端系统提示中含 systemRejected 所匹配文字的整句与 systemBlocks 所匹配的原文
+// clientSystemText removes whole sentences matching systemRejected and verbatim spans matching systemBlocks from a client system prompt
 func clientSystemText(text string) string {
 	return dropRejected(text, systemRejected, systemBlocks)
 }
 
-// clientUserText 删去 user 轮文字中含 userRejected 所匹配文字的整句
+// clientUserText removes whole sentences matching userRejected from user turn text
 func clientUserText(text string) string {
 	if !matches(userRejected, text) {
 		return text
@@ -74,7 +74,7 @@ func clientUserText(text string) string {
 	return dropRejected(text, userRejected, nil)
 }
 
-// clientTurns 返回删去客户端特征句后的转录：系统消息按 clientSystemText、user 消息按 clientUserText 改写，改写后为空的消息不再发送
+// clientTurns returns the transcript with client-specific boilerplate removed: system messages are filtered with clientSystemText, user messages with clientUserText, and empty messages after filtering are dropped
 func clientTurns(turns []transcriptTurn) []transcriptTurn {
 	rewritten := make([]transcriptTurn, 0, len(turns))
 	for _, turn := range turns {
@@ -94,12 +94,12 @@ func clientTurns(turns []transcriptTurn) []transcriptTurn {
 	return rewritten
 }
 
-// matches 判断 text 是否含 patterns 中任一正则的匹配
+// matches reports whether text matches any regex in patterns
 func matches(patterns []*regexp.Regexp, text string) bool {
 	return slices.ContainsFunc(patterns, func(pattern *regexp.Regexp) bool { return pattern.MatchString(text) })
 }
 
-// dropRejected 删去 text 中含 sentences 所匹配文字的整句与 blocks 所匹配的原文，其余原文不变；删去后只剩缩进与列表符号的行连同换行一起删去
+// dropRejected removes whole sentences matching sentences and verbatim spans matching blocks from text while preserving all other text; lines left with only indentation and a list marker are removed together with their newline
 func dropRejected(text string, sentences, blocks []*regexp.Regexp) string {
 	var spans [][2]int
 	for _, pattern := range sentences {
@@ -139,10 +139,10 @@ func dropRejected(text string, sentences, blocks []*regexp.Regexp) string {
 	return builder.String()
 }
 
-// fullStops 为全角句末标点，其后不需要空白即结束一句
+// fullStops are full-width sentence-ending punctuation marks that terminate a sentence without requiring trailing whitespace
 var fullStops = []string{"。", "！", "？"}
 
-// sentence 返回包含 text[start:end] 的整句范围：句子从同一行中上一个后接空白的句末标点或全角句末标点之后、或行首的缩进与列表符号之后开始，到 start 之后第一个全角句末标点或后接空白的句末标点为止并带上其后的空格，没有句末标点时到 end 之后的行尾
+// sentence returns the byte range of the whole sentence containing text[start:end]: starting after the previous whitespace-followed sentence punctuation, full-width sentence punctuation, or line-leading indentation/list marker on the same line, and ending at the first full-width sentence punctuation or whitespace-followed sentence punctuation (including trailing spaces) after start, or end of line if none exists
 func sentence(text string, start, end int) [2]int {
 	lineStart := strings.LastIndexByte(text[:start], '\n') + 1
 	from := lineStart + len(listMarker.FindString(text[lineStart:start]))

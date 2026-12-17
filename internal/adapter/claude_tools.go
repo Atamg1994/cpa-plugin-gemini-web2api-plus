@@ -8,7 +8,7 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/claude"
 )
 
-// anthropicServerTool 判断工具类型是否为 Anthropic 在服务端执行的工具或 MCP 工具集，这类工具不进入工具协议
+// anthropicServerTool reports whether a tool type is an Anthropic server-executed tool or MCP toolset excluded from the client tool bridge
 func anthropicServerTool(kind string) bool {
 	for _, prefix := range []string{"web_fetch_", "code_execution_", "tool_search_tool_", "advisor_"} {
 		if strings.HasPrefix(kind, prefix) {
@@ -18,7 +18,7 @@ func anthropicServerTool(kind string) bool {
 	return strings.Contains(kind, "toolset")
 }
 
-// anthropicDefinedTool 返回 Anthropic 定义的客户端工具的说明与固定参数结构，其他工具返回空
+// anthropicDefinedTool returns the description and fixed parameter schema for Anthropic-defined client tools, or empty for other tools
 func anthropicDefinedTool(tool claude.Tool, kind string) (string, json.RawMessage) {
 	switch {
 	case strings.HasPrefix(kind, "bash_"):
@@ -40,7 +40,7 @@ func anthropicDefinedTool(tool claude.Tool, kind string) (string, json.RawMessag
 	return "", nil
 }
 
-// anthropicComputerTool 返回 computer 工具的说明与参数结构：20241022 为十个基础动作，之后的版本加点击坐标与修饰键、滚动、按住与等待，enable_zoom 时加 zoom
+// anthropicComputerTool returns the description and parameter schema for the computer tool: 10 basic actions for 20241022, later versions add click coordinates/modifiers, scroll, hold, wait, and zoom when enable_zoom is set
 func anthropicComputerTool(kind string, width int, height int, zoom bool) (string, json.RawMessage) {
 	actions := []string{"key", "type", "mouse_move", "left_click", "left_click_drag", "right_click", "middle_click", "double_click", "screenshot", "cursor_position"}
 	point := map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "minItems": 2, "maxItems": 2}

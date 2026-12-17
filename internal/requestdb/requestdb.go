@@ -1,4 +1,4 @@
-// Package requestdb 在本地 SQLite 中保存请求用量、小时与本地日汇总、可选的 gzip 压缩截断正文与 WARN 以上日志，并提供用量与日志查询接口
+// Package requestdb persists request usage, hourly and local-day rollups, optional gzip-compressed truncated bodies, and WARN+ logs in local SQLite, and provides usage and log query APIs.
 package requestdb
 
 import (
@@ -22,40 +22,40 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// BodyLimit 是单个请求或响应正文保存的最大字节数
+// BodyLimit is the maximum number of bytes stored per request or response body.
 const BodyLimit = 64 << 10
 
-// usageRetention 是用量记录与汇总的保留时长
+// usageRetention is the retention period for usage records and rollups.
 const usageRetention = 90 * 24 * time.Hour
 
-// bodyRetention 是保留的最近正文条数
+// bodyRetention is the maximum number of recent request bodies retained.
 const bodyRetention = 1000
 
-// responseRetention 是保存的 Responses 的保留时长，与 OpenAI 保存 Response 对象的 30 天一致
+// responseRetention is the retention period for stored Responses, matching OpenAI's 30-day retention.
 const responseRetention = 30 * 24 * time.Hour
 
-// GeneratedRetention 是生成视频与缩略图自生成起的保留时长，与 Gemini API 生成视频在服务端保存的 2 天一致
+// GeneratedRetention is the retention period for generated videos and thumbnails from creation time, matching Gemini API's 2-day server retention.
 const GeneratedRetention = 48 * time.Hour
 
-// FilesLimit 是文件目录的总字节上限，超过时从最早的文件起删除
+// FilesLimit is the total byte cap for the files directory; oldest files are removed when exceeded.
 const FilesLimit = 4 << 30
 
-// pruneInterval 是清理过期数据并交还空闲页的间隔
+// pruneInterval is the interval for pruning expired data and reclaiming free pages.
 const pruneInterval = time.Hour
 
-// batchLimit 是单个写事务合并的最大记录数
+// batchLimit is the maximum number of records coalesced into a single write transaction.
 const batchLimit = 256
 
-// commitWindow 是写入协程收到一条记录后等待合并后续记录的时长
+// commitWindow is how long the writer goroutine waits after receiving a record to coalesce subsequent ones.
 const commitWindow = 200 * time.Millisecond
 
-// queueLimit 是等待写入的最大记录数，队列已满时丢弃新记录
+// queueLimit is the maximum number of queued writes; new records are dropped when full.
 const queueLimit = 4096
 
-// hourMS 是一小时的毫秒数
+// hourMS is the number of milliseconds in one hour.
 const hourMS = int64(time.Hour / time.Millisecond)
 
-// rollupColumns 是小时与本地日汇总表的列，start 是分段起点
+// rollupColumns defines columns shared by the hourly and local-day rollup tables; start is the bucket start timestamp.
 const rollupColumns = `
  start INTEGER NOT NULL, model TEXT NOT NULL, account TEXT NOT NULL, protocol TEXT NOT NULL,
  state TEXT NOT NULL, status INTEGER NOT NULL, requests INTEGER NOT NULL,
@@ -109,7 +109,7 @@ CREATE TABLE IF NOT EXISTS logs (
 CREATE INDEX IF NOT EXISTS logs_time ON logs(time);
 CREATE INDEX IF NOT EXISTS logs_request_id ON logs(request_id);`
 
-// Body 是一次请求捕获的请求与响应正文及其原始字节数
+// Body holds captured request/response body bytes and their original sizes.
 type Body struct {
 	Request      []byte
 	RequestSize  int64
@@ -117,7 +117,7 @@ type Body struct {
 	ResponseSize int64
 }
 
-// write 是写入协程处理的一条用量、正文、会话或日志，flushed 非空时表示提交此前排队的全部内容后关闭它
+// write is a usage record, body, session batch, or log queued for the writer goroutine; when flushed is non-nil, it signals completion after committing prior queued items.
 type write struct {
 	info     *logging.RequestInfo
 	body     *RequestBody
@@ -126,10 +126,10 @@ type write struct {
 	flushed  chan struct{}
 }
 
-// readConnections 是只读连接池的连接数
+// readConnections is the pool size for the read-only SQLite pool.
 const readConnections = 4
 
-// Store 串行批量写入请求账本与汇总，并提供聚合与明细查询；db 是单连接的写连接池，reads 是只读连接池
+// Store serially batches writes to the request ledger and rollups and serves aggregate and detail queries; db is a single-connection writer pool and reads is a read-only pool.
 type Store struct {
 	db      *sql.DB
 	reads   *sql.DB
@@ -139,11 +139,11 @@ type Store struct {
 	dropped atomic.Int64
 	mu      sync.RWMutex
 	closed  bool
-	// startLog 是打开账本时已保存日志的最大序号
+	// startLog is the highest log sequence number present when the store was opened.
 	startLog int64
 }
 
-// Open 打开或创建账本数据库并启动写入协程
+// Open opens or creates the request ledger database and starts the writer goroutine.
 func Open(path string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
@@ -156,10 +156,10 @@ func Open(path string) (*Store, error) {
 	}
 	db.SetMaxOpenConns(1)
 	if err := useIncrementalVacuum(db); err != nil {
-		return nil, errors.Join(fmt.Errorf("初始化请求账本: %w", err), db.Close())
+		return nil, errors.Join(fmt.Errorf("initialize request db: %w", err), db.Close())
 	}
 	if err := applySchema(db); err != nil {
-		return nil, errors.Join(fmt.Errorf("初始化请求账本: %w", err), db.Close())
+		return nil, errors.Join(fmt.Errorf("initialize request db: %w", err), db.Close())
 	}
 	reads, err := sql.Open("sqlite", dsn+"&_query_only=1")
 	if err != nil {
@@ -169,17 +169,17 @@ func Open(path string) (*Store, error) {
 	reads.SetMaxIdleConns(readConnections)
 	store := &Store{db: db, reads: reads, writes: make(chan write, queueLimit), done: make(chan struct{})}
 	if err := db.QueryRow(`SELECT COALESCE(MAX(seq), 0) FROM logs`).Scan(&store.startLog); err != nil {
-		return nil, errors.Join(fmt.Errorf("初始化请求账本: %w", err), reads.Close(), db.Close())
+		return nil, errors.Join(fmt.Errorf("initialize request db: %w", err), reads.Close(), db.Close())
 	}
 	if err := store.alignDays(); err != nil {
-		return nil, errors.Join(fmt.Errorf("重建本地日汇总: %w", err), reads.Close(), db.Close())
+		return nil, errors.Join(fmt.Errorf("rebuild local-day rollups: %w", err), reads.Close(), db.Close())
 	}
 	store.removeInterruptedUploads()
 	go store.run()
 	return store, nil
 }
 
-// Close 写完已排队的记录后关闭数据库
+// Close flushes queued writes and closes the database.
 func (store *Store) Close() error {
 	if store == nil {
 		return nil
@@ -196,19 +196,19 @@ func (store *Store) Close() error {
 	return errors.Join(store.reads.Close(), store.db.Close())
 }
 
-// SetBodyCapture 设置是否保存请求与响应正文
+// SetBodyCapture enables or disables storing request and response bodies.
 func (store *Store) SetBodyCapture(enabled bool) {
 	if store != nil {
 		store.capture.Store(enabled)
 	}
 }
 
-// BodyCapture 返回是否保存请求与响应正文
+// BodyCapture reports whether request and response bodies are stored.
 func (store *Store) BodyCapture() bool {
 	return store != nil && store.capture.Load()
 }
 
-// Record 排队写入一条已结束请求的用量记录，body 非 nil 时同时保存截断到 BodyLimit 的正文，不等待落盘
+// Record enqueues usage for a finished request and optionally truncated bodies up to BodyLimit without waiting for disk flush.
 func (store *Store) Record(info logging.RequestInfo, body *Body) {
 	item := write{info: &info}
 	if body != nil {
@@ -220,12 +220,12 @@ func (store *Store) Record(info logging.RequestInfo, body *Body) {
 	store.enqueue(item)
 }
 
-// finishedAt 返回请求的结束时间
+// finishedAt returns the request completion time.
 func finishedAt(info *logging.RequestInfo) time.Time {
 	return info.StartedAt.Add(time.Duration(info.DurationMS) * time.Millisecond)
 }
 
-// usageOf 返回请求的 token 用量，没有用量时为零
+// usageOf returns the request's token usage, or zero if absent.
 func usageOf(info *logging.RequestInfo) logging.Usage {
 	if info.Usage == nil {
 		return logging.Usage{}
@@ -233,12 +233,12 @@ func usageOf(info *logging.RequestInfo) logging.Usage {
 	return *info.Usage
 }
 
-// truncate 返回正文前 BodyLimit 字节
+// truncate returns up to the first BodyLimit bytes of data.
 func truncate(data []byte) string {
 	return string(data[:min(len(data), BodyLimit)])
 }
 
-// enqueue 把记录交给写入协程，队列已满时计入丢弃数而不阻塞请求
+// enqueue submits a write to the writer goroutine, counting drops when the queue is full instead of blocking the request.
 func (store *Store) enqueue(item write) {
 	if store == nil {
 		return
@@ -255,7 +255,7 @@ func (store *Store) enqueue(item write) {
 	}
 }
 
-// run 把 commitWindow 内到达的记录合并为单个事务，查询前按 flush 请求提前提交，并每隔 pruneInterval 清理过期数据
+// run coalesces records arriving within commitWindow into a single transaction, flushes early on flush requests before queries, and prunes expired data every pruneInterval.
 func (store *Store) run() {
 	defer close(store.done)
 	store.prune()
@@ -296,7 +296,7 @@ func (store *Store) run() {
 	}
 }
 
-// flush 等待此前排队的内容全部提交，查询据此读到已结束的请求
+// flush waits until previously queued writes are committed so queries see finished requests.
 func (store *Store) flush() {
 	store.mu.RLock()
 	if store.closed {
@@ -322,17 +322,17 @@ func (store *Store) flush() {
 	}
 }
 
-// commit 写入一批记录，记录写入失败与队列丢弃
+// commit writes a batch of records, logging write errors and dropped queue entries.
 func (store *Store) commit(batch []write) {
 	if err := store.write(batch); err != nil {
-		logging.Error(logging.SourceService, "请求账本写入失败", "记录", len(batch), "错误", err)
+		logging.Error(logging.SourceService, "request db write failed", "records", len(batch), "error", err)
 	}
 	if dropped := store.dropped.Swap(0); dropped > 0 {
-		logging.Warn(logging.SourceService, "请求账本写入队列已满", "丢弃", dropped)
+		logging.Warn(logging.SourceService, "request db write queue full", "dropped", dropped)
 	}
 }
 
-// rollupKey 是汇总表的主键
+// rollupKey is the primary key of a rollup table.
 type rollupKey struct {
 	start    int64
 	model    string
@@ -342,14 +342,14 @@ type rollupKey struct {
 	status   int
 }
 
-// keyOf 返回条目在指定分段起点下的汇总键
+// keyOf returns the rollup key for an entry at the given bucket start.
 func keyOf(start int64, value *entry) rollupKey {
 	return rollupKey{
 		start: start, model: value.model, account: value.account, protocol: value.protocol, state: value.state, status: value.status,
 	}
 }
 
-// collect 把条目累加到同键汇总，首次出现时保存副本
+// collect accumulates an entry into the matching rollup, copying on first sight.
 func collect(target map[rollupKey]*entry, key rollupKey, value *entry) {
 	if current := target[key]; current != nil {
 		current.combine(value)
@@ -360,7 +360,7 @@ func collect(target map[rollupKey]*entry, key rollupKey, value *entry) {
 	target[key] = copied
 }
 
-// write 在一个事务内写入记录与会话、累加小时与本地日汇总并裁剪正文条数
+// write persists records and sessions, updates hourly and local-day rollups, and trims stored bodies within a single transaction.
 func (store *Store) write(batch []write) (err error) {
 	tx, err := store.db.Begin()
 	if err != nil {
@@ -446,7 +446,7 @@ func (store *Store) write(batch []write) (err error) {
 	return tx.Commit()
 }
 
-// mergeRollup 把本批记录累加到汇总表中已有的同键汇总
+// mergeRollup merges a batch rollup entry into an existing row with the same key.
 func mergeRollup(tx *sql.Tx, table string, key rollupKey, value *entry) error {
 	existing := &entry{}
 	var durations, firstEvents []byte
@@ -477,7 +477,7 @@ func mergeRollup(tx *sql.Tx, table string, key rollupKey, value *entry) error {
 	return err
 }
 
-// prune 删除超过保留期的数据并交还空闲页：请求记录与汇总从截止时间所在本地日的起点开始保留，使各层数据覆盖同一范围；Responses、视频任务与文件按各自的保留期删除
+// prune deletes expired data and reclaims free pages: requests and rollups are kept from the local-day start of the cutoff so all tiers cover the same span; Responses, videos, and files follow their respective retention periods.
 func (store *Store) prune() {
 	now := time.Now()
 	day, _ := localDay(now.Add(-usageRetention).UnixMilli())
@@ -491,11 +491,11 @@ func (store *Store) prune() {
 	store.purgeFiles(context.Background())
 	reclaimErr := reclaim(context.Background(), store.db)
 	if err := errors.Join(requestsErr, hoursErr, daysErr, logsErr, responsesErr, videosErr, reclaimErr); err != nil {
-		logging.Error(logging.SourceService, "请求账本清理失败", "错误", err)
+		logging.Error(logging.SourceService, "request db prune failed", "error", err)
 	}
 }
 
-// alignDays 在本地日汇总的起点与当前服务器时区不一致时，从小时汇总与原始记录重建全部本地日汇总
+// alignDays rebuilds all local-day rollups from hourly rollups and raw records if existing day starts do not match the current server timezone.
 func (store *Store) alignDays() (err error) {
 	rows, err := store.db.Query(`SELECT start FROM days GROUP BY start`)
 	if err != nil {
@@ -548,11 +548,11 @@ func (store *Store) alignDays() (err error) {
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	logging.Info(logging.SourceService, "请求账本已按服务器时区重建本地日汇总", "天数", rebuilt)
+	logging.Info(logging.SourceService, "rebuilt local-day rollups for server timezone", "days", rebuilt)
 	return nil
 }
 
-// RequestBody 返回请求保存的截断正文
+// RequestBody returns the saved truncated request/response bodies for a request.
 func (store *Store) RequestBody(ctx context.Context, id string) (RequestBody, error) {
 	store.flush()
 	body := RequestBody{ID: id}
@@ -576,10 +576,10 @@ func (store *Store) RequestBody(ctx context.Context, id string) (RequestBody, er
 	return body, nil
 }
 
-// gzipWriters 复用正文的 gzip 压缩器
+// gzipWriters reuses gzip writers for body compression.
 var gzipWriters = sync.Pool{New: func() any { return gzip.NewWriter(nil) }}
 
-// compress 以 gzip 压缩一段正文
+// compress gzip-compresses a body payload.
 func compress(data []byte) []byte {
 	var buffer bytes.Buffer
 	writer := gzipWriters.Get().(*gzip.Writer)
@@ -590,7 +590,7 @@ func compress(data []byte) []byte {
 	return buffer.Bytes()
 }
 
-// decompress 还原 gzip 压缩的正文
+// decompress gunzips a compressed body payload.
 func decompress(data []byte) ([]byte, error) {
 	reader, err := gzip.NewReader(bytes.NewReader(data))
 	if err != nil {
@@ -599,7 +599,7 @@ func decompress(data []byte) ([]byte, error) {
 	return io.ReadAll(reader)
 }
 
-// floorDiv 返回向负无穷取整的整数除法结果
+// floorDiv returns integer division rounded toward negative infinity.
 func floorDiv(value, divisor int64) int64 {
 	quotient := value / divisor
 	if value%divisor != 0 && (value < 0) != (divisor < 0) {

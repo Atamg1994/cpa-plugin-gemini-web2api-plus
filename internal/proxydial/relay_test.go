@@ -13,7 +13,7 @@ import (
 	"golang.org/x/net/proxy"
 )
 
-// TestRelayAuthenticatedUpstream 验证中转经带账号密码的 CONNECT 上游转发域名目标，凭据错误时返回 SOCKS5 失败
+// TestRelayAuthenticatedUpstream verifies the relay forwards domain targets through an authenticated CONNECT upstream and returns a SOCKS5 failure when credentials are wrong.
 func TestRelayAuthenticatedUpstream(t *testing.T) {
 	echo, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -81,7 +81,7 @@ func TestRelayAuthenticatedUpstream(t *testing.T) {
 		if password == "wrong" {
 			if err == nil {
 				_ = conn.Close()
-				t.Fatal("错误凭据仍建立了连接")
+				t.Fatal("connection succeeded despite wrong credentials")
 			}
 			_ = relay.Close()
 			continue
@@ -90,7 +90,7 @@ func TestRelayAuthenticatedUpstream(t *testing.T) {
 			t.Fatal(err)
 		}
 		if target := <-targets; target != "aistudio.google.com:443" {
-			t.Fatalf("上游收到目标 %q", target)
+			t.Fatalf("upstream received target %q", target)
 		}
 		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 		if _, err := conn.Write([]byte("ping")); err != nil {
@@ -98,7 +98,7 @@ func TestRelayAuthenticatedUpstream(t *testing.T) {
 		}
 		reply := make([]byte, 4)
 		if _, err := io.ReadFull(conn, reply); err != nil || string(reply) != "ping" {
-			t.Fatalf("回显 %q, err = %v", reply, err)
+			t.Fatalf("echo = %q, err = %v", reply, err)
 		}
 		_ = conn.Close()
 		_ = relay.Close()

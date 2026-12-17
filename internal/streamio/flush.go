@@ -1,4 +1,4 @@
-// Package streamio 处理流式响应的网络刷新
+// Package streamio handles network flushing for streaming responses.
 package streamio
 
 import (
@@ -6,7 +6,7 @@ import (
 	"net/http"
 )
 
-// Flush 穿过响应包装器并返回底层网络刷新错误
+// Flush unwraps response wrappers and returns any underlying network flush error.
 func Flush(writer io.Writer) error {
 	for {
 		switch value := writer.(type) {

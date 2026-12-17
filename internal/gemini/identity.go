@@ -23,52 +23,52 @@ import (
 
 const defaultLanguage = "en-US,en;q=0.9"
 
-// chromeBuild 是版本池中一个 Windows x64 Chrome 稳定版构建的请求身份，取值来自该构建的官网现场
+// chromeBuild describes the request identity of a Windows x64 Chrome stable build in the version pool, captured from live Gemini Web traffic.
 type chromeBuild struct {
 	major int
-	// version 是完整版本号
+	// version is the full Chrome version string.
 	version string
-	// brands 是 sec-ch-ua
+	// brands is the sec-ch-ua header value.
 	brands string
-	// fullBrands 是 sec-ch-ua-full-version-list
+	// fullBrands is the sec-ch-ua-full-version-list header value.
 	fullBrands string
-	// accept 是页面与 iframe 导航的 accept
+	// accept is the Accept header for page and iframe navigation.
 	accept     string
 	validation string
-	// year 是 x-browser-year
+	// year is the x-browser-year header value.
 	year string
-	// copyright 是 x-browser-copyright
+	// copyright is the x-browser-copyright header value.
 	copyright string
-	// lowEntropy 表示新 profile 以 x-client-data 报告低熵源对应的变体 ID
+	// lowEntropy indicates whether new profiles report the low-entropy source variation ID via x-client-data.
 	lowEntropy bool
-	// seed 是 x-sec-ch-ua-not-a-border 的种子，为空时不发送
+	// seed is the seed for x-sec-ch-ua-not-a-border; omitted when empty.
 	seed string
-	// anchors 是 trust_anchors 扩展内容的十六进制，为空时不发送该扩展
+	// anchors is the hex-encoded trust_anchors TLS extension payload; omitted when empty.
 	anchors string
-	// grease 表示签名算法以一个 GREASE 值开头
+	// grease indicates whether signature algorithms start with a GREASE value.
 	grease bool
-	// mldsa 表示签名算法含 ML-DSA（0x0904–0x0906）
+	// mldsa indicates whether signature algorithms include ML-DSA (0x0904–0x0906).
 	mldsa bool
-	// share 是该版本在 Chrome 用户中的占比
+	// share is the market share weight of this version among Chrome users.
 	share float64
 }
 
-// chromeLowEntropyBase 是 Chromium 把低熵源（0–7999）报告为变体 ID 时的起点 kLowEntropySourceVariationIdRangeMin
+// chromeLowEntropyBase is Chromium's kLowEntropySourceVariationIdRangeMin base for reporting low-entropy sources (0–7999) as variation IDs.
 const chromeLowEntropyBase = 3320978
 
-// chromeAPIKey 是 Chrome 稳定版内置的 Google API key，参与 x-sec-ch-ua-not-a-border 的计算
+// chromeAPIKey is the built-in Google API key in Chrome stable used in computing x-sec-ch-ua-not-a-border.
 const chromeAPIKey = "AIzaSyA2KlwBX3mkFo30om9LUFYQhpqLoa_BNhE"
 
-// chromeLatest 是版本池中最新的构建，用于不属于任何账号的请求
+// chromeLatest is the newest build in the version pool, used for requests not bound to any account.
 var chromeLatest = &chromeBuilds[len(chromeBuilds)-1]
 
-// IsChromeVersion 判断 major 是否为版本池中的 Chrome 主版本
+// IsChromeVersion reports whether major is a Chrome major version present in the version pool.
 func IsChromeVersion(major int) bool {
 	_, err := chromeBuildFor(major)
 	return major != 0 && err == nil
 }
 
-// PickChromeVersion 按版本池各版本的用户占比加权随机返回一个 Chrome 主版本
+// PickChromeVersion randomly selects a Chrome major version weighted by user share in the version pool.
 func PickChromeVersion() int {
 	total := 0.0
 	for _, build := range chromeBuilds {
@@ -83,7 +83,7 @@ func PickChromeVersion() int {
 	return chromeLatest.major
 }
 
-// chromeBuildFor 返回主版本 major 的构建，major 为 0 时返回版本池中最新的构建
+// chromeBuildFor returns the build for major version major, or the latest build in the pool when major is 0.
 func chromeBuildFor(major int) (*chromeBuild, error) {
 	if major == 0 {
 		return chromeLatest, nil
@@ -93,10 +93,10 @@ func chromeBuildFor(major int) (*chromeBuild, error) {
 			return &chromeBuilds[index], nil
 		}
 	}
-	return nil, fmt.Errorf("Chrome %d 不在版本池中", major)
+	return nil, fmt.Errorf("Chrome %d is not in the version pool", major)
 }
 
-// ChromeUserAgent 返回主版本 major 的 Chrome User-Agent，major 为 0 时为版本池中最新的版本
+// ChromeUserAgent returns the Chrome User-Agent for major version major (or the latest pool version when major is 0).
 func ChromeUserAgent(major int) string {
 	if major == 0 {
 		major = chromeLatest.major
@@ -104,7 +104,7 @@ func ChromeUserAgent(major int) string {
 	return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + strconv.Itoa(major) + ".0.0.0 Safari/537.36"
 }
 
-// NewHTTPClient 创建经代理 proxyURL 访问、TLS 与 HTTP/2 和主版本 major 的 Chrome 稳定版一致的客户端，请求连续 idle 没有收发数据时取消，proxyURL 为空时直连，major 为 0 时为版本池中最新的版本
+// NewHTTPClient creates an HTTP client using proxyURL whose TLS and HTTP/2 match Chrome stable for major version major, canceling requests after continuous idle with no I/O; empty proxyURL connects directly, and major 0 selects the latest version in the pool.
 func NewHTTPClient(idle time.Duration, proxyURL string, major int) (tls_client.HttpClient, error) {
 	build, err := chromeBuildFor(major)
 	if err != nil {
@@ -113,7 +113,7 @@ func NewHTTPClient(idle time.Duration, proxyURL string, major int) (tls_client.H
 	return build.httpClient(idle, tls_client.WithProxyUrl(proxyURL))
 }
 
-// httpClient 创建该构建的客户端，请求连续 idle 没有收发数据时取消，connect 给出代理或建立 TCP 连接的方式：https 请求经 Chrome HTTP/2 传输，扩展顺序与 Chrome 一样每条连接随机排列，HEADERS 帧的权重按 priority 请求头、依赖按连接上仍打开的流与 Chrome 网络栈一致
+// httpClient creates an HTTP client for this build that cancels requests after continuous idle with no I/O, using connect to configure the proxy or TCP dialer: HTTPS requests use Chrome HTTP/2 with randomized TLS extension order per connection, HEADERS frame weights derived from the priority header, and stream dependencies matching Chromium's network stack over open streams.
 func (b *chromeBuild) httpClient(idle time.Duration, connect tls_client.HttpClientOption) (tls_client.HttpClient, error) {
 	profile := b.clientProfile()
 	jar := newCookieJar()
@@ -135,7 +135,7 @@ func (b *chromeBuild) httpClient(idle time.Duration, connect tls_client.HttpClie
 	}}, nil
 }
 
-// clientProfile 返回以 tls-client 的 Chrome 152 档案为底、签名算法与 trust_anchors 按该构建现场的档案；该档案的签名算法依次为 GREASE、ML-DSA 与其余算法
+// clientProfile returns a profile based on tls-client's Chrome 152 profile with signature algorithms and trust_anchors adjusted to match this build; the base profile orders signature algorithms as GREASE, ML-DSA, then the remaining algorithms.
 func (b *chromeBuild) clientProfile() profiles.ClientProfile {
 	base := profiles.Chrome_152
 	anchors, _ := hex.DecodeString(b.anchors)
@@ -173,7 +173,7 @@ func (b *chromeBuild) clientProfile() profiles.ClientProfile {
 
 var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
 
-// IsDisallowedRemoteIP 报告远端媒体目标地址是否属于本机、私网、CGNAT、链路本地、组播或未指定地址
+// IsDisallowedRemoteIP reports whether a remote media destination IP is loopback, private, CGNAT, link-local, multicast, or unspecified.
 func IsDisallowedRemoteIP(ip netip.Addr) bool {
 	ip = ip.Unmap()
 	return !ip.IsValid() ||
@@ -186,13 +186,13 @@ func IsDisallowedRemoteIP(ip netip.Addr) bool {
 		cgnatPrefix.Contains(ip)
 }
 
-// newCookieJar 创建按 RFC 6265 匹配域、host-only 与路径的 Cookie jar
+// newCookieJar creates an RFC 6265 cookie jar matching domains, host-only cookies, and paths.
 func newCookieJar() http.CookieJar {
 	jar, _ := cookiejar.New(&cookiejar.Options{PublicSuffixList: publicsuffix.List})
 	return jar
 }
 
-// chromeBuild 返回客户端账号绑定的构建，不属于任何账号的客户端为版本池中最新的构建
+// chromeBuild returns the build bound to the client's account, or the latest build in the pool if unbound.
 func (c *Client) chromeBuild() *chromeBuild {
 	if c.chrome == nil {
 		return chromeLatest
@@ -200,7 +200,7 @@ func (c *Client) chromeBuild() *chromeBuild {
 	return c.chrome
 }
 
-// applyChromeHeaders 写入账号所绑 Chrome 版本的 User-Agent、低熵客户端提示与账号语言，google 为真时同时写入 Google 域名专用请求头
+// applyChromeHeaders sets the User-Agent, low-entropy client hints, and language for the account's Chrome version; when google is true, Google-domain-specific headers are also set.
 func (c *Client) applyChromeHeaders(req *http.Request, google bool) {
 	b := c.chromeBuild()
 	req.Header.Set("user-agent", ChromeUserAgent(b.major))
@@ -231,14 +231,14 @@ func (c *Client) applyChromeHeaders(req *http.Request, google bool) {
 	}
 }
 
-// lowEntropyClientData 返回只含低熵源变体 ID 的 x-client-data（protobuf 字段 1 的 varint 再 Base64）；低熵源每个 Chrome 安装随机，账号取账号 ID 的 FNV-1a 哈希除以 8000 的余数
+// lowEntropyClientData returns an x-client-data header containing only the low-entropy variation ID (protobuf field 1 varint, base64-encoded); Chromium picks a random low-entropy source per install, and here it is derived from the account ID's FNV-1a hash modulo 8000.
 func lowEntropyClientData(accountID string) string {
 	hash := fnv.New32a()
 	hash.Write([]byte(accountID))
 	return base64.StdEncoding.EncodeToString(binary.AppendUvarint([]byte{0x08}, uint64(chromeLowEntropyBase+hash.Sum32()%8000)))
 }
 
-// notABorder 按 Chrome 的 GetCompaneroValue 返回 x-sec-ch-ua-not-a-border：以种子的四个大端字为状态，依次逐字节吸收 API key、User-Agent 与 Unix 毫秒除以 300000 的十进制字符串，再把四个字按小端逐字节、低半字节在前映射到 qazwsxedcrfvtgby
+// notABorder computes x-sec-ch-ua-not-a-border per Chrome's GetCompaneroValue: initialized from four big-endian seed words, it absorbs the API key, User-Agent, and decimal floor(UnixMillis/300000) byte by byte, then encodes the four little-endian words (low nibble first) using the alphabet qazwsxedcrfvtgby.
 func (b *chromeBuild) notABorder(now time.Time) string {
 	state := [4]uint32{}
 	for index := range state {

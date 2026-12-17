@@ -22,26 +22,26 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// GeminiInlineData 表示 Gemini 内联文件
+// GeminiInlineData represents a Gemini inline file
 type GeminiInlineData struct {
 	MimeType string `json:"mimeType"`
 	Data     string `json:"data"`
 }
 
-// GeminiFileData 表示 Gemini 远程文件
+// GeminiFileData represents a Gemini remote file
 type GeminiFileData struct {
 	MimeType string `json:"mimeType"`
 	FileURI  string `json:"fileUri"`
 }
 
-// GeminiFunctionCall 表示 Gemini 函数调用
+// GeminiFunctionCall represents a Gemini function call
 type GeminiFunctionCall struct {
 	Name string                 `json:"name"`
 	ID   string                 `json:"id,omitempty"`
 	Args map[string]interface{} `json:"args"`
 }
 
-// GeminiFunctionResponse 表示 Gemini 函数结果，parts 为结果中的图片与文件
+// GeminiFunctionResponse represents a Gemini function result; parts holds images and files in the result
 type GeminiFunctionResponse struct {
 	ID       string          `json:"id,omitempty"`
 	Name     string          `json:"name"`
@@ -49,21 +49,21 @@ type GeminiFunctionResponse struct {
 	Parts    []GeminiPart    `json:"parts,omitempty"`
 }
 
-// GeminiExecutableCode 表示 Gemini 已执行代码
+// GeminiExecutableCode represents Gemini executable code
 type GeminiExecutableCode struct {
 	ID       string `json:"id,omitempty"`
 	Language string `json:"language"`
 	Code     string `json:"code"`
 }
 
-// GeminiCodeExecutionResult 表示 Gemini 代码执行结果
+// GeminiCodeExecutionResult represents a Gemini code execution result
 type GeminiCodeExecutionResult struct {
 	ID      string `json:"id,omitempty"`
 	Outcome string `json:"outcome"`
 	Output  string `json:"output"`
 }
 
-// GeminiPart 表示 Gemini 内容段
+// GeminiPart represents a Gemini content part
 type GeminiPart struct {
 	Text             string                     `json:"text,omitempty"`
 	Thought          bool                       `json:"thought,omitempty"`
@@ -76,13 +76,13 @@ type GeminiPart struct {
 	CodeResult       *GeminiCodeExecutionResult `json:"codeExecutionResult,omitempty"`
 }
 
-// GeminiContent 表示 Gemini 消息
+// GeminiContent represents a Gemini message
 type GeminiContent struct {
 	Role  string       `json:"role,omitempty"`
 	Parts []GeminiPart `json:"parts"`
 }
 
-// GeminiGenerateContentRequest 表示 Gemini 生成请求
+// GeminiGenerateContentRequest represents a Gemini generateContent request
 type GeminiGenerateContentRequest struct {
 	Contents           []GeminiContent `json:"contents"`
 	SystemInstruction  *GeminiContent  `json:"systemInstruction,omitempty"`
@@ -91,13 +91,13 @@ type GeminiGenerateContentRequest struct {
 	ToolConfig         json.RawMessage `json:"toolConfig,omitempty"`
 	ConversationID     string          `json:"conversationId,omitempty"`
 	PreviousResponseID string          `json:"previousResponseId,omitempty"`
-	// CachedContent 为引用的显式缓存资源名
+	// CachedContent is the referenced explicit cache resource name
 	CachedContent string `json:"cachedContent,omitempty"`
-	// GenerateContentRequest 为 countTokens 请求包装的完整生成请求
+	// GenerateContentRequest is the full generate request wrapped by a countTokens request
 	GenerateContentRequest *GeminiGenerateContentRequest `json:"generateContentRequest,omitempty"`
 }
 
-// GeminiRouterHandler 处理 Gemini 原生 models/{model}:{method}，生成、流式生成、计数与视频长时操作之外的方法返回 404
+// GeminiRouterHandler handles native Gemini models/{model}:{method}; methods other than generate, streamGenerate, countTokens, and video long-running operations return 404
 func GeminiRouterHandler(pool *balancer.AccountPool, store *requestdb.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		action := strings.TrimPrefix(c.Param("action"), "/")
@@ -311,7 +311,7 @@ func GeminiRouterHandler(pool *balancer.AccountPool, store *requestdb.Store) gin
 	}
 }
 
-// geminiPromptFeedback 在上游按输入拦截时返回 Gemini API 的输入拒绝：不含候选，promptFeedback 的 blockReason 为 OTHER（Gemini Web 不给出拦截类别），blockReasonMessage 为官网的过滤提示，并把提示写入请求记录
+// geminiPromptFeedback returns Gemini API input rejection on upstream input block: no candidates, blockReason OTHER (Gemini Web does not report categories), blockReasonMessage from upstream filter notice, and records the notice in request trace
 func geminiPromptFeedback(c *gin.Context, err error, model string, responseID string) (gin.H, bool) {
 	if !errors.Is(err, gemini.ErrInputBlocked) {
 		return nil, false
@@ -320,7 +320,7 @@ func geminiPromptFeedback(c *gin.Context, err error, model string, responseID st
 	return gin.H{"promptFeedback": gin.H{"blockReason": "OTHER", "blockReasonMessage": err.Error()}, "modelVersion": model, "responseId": responseID}, true
 }
 
-// geminiCandidateCount 返回 generationConfig.candidateCount 要求的候选数，缺省或小于 1 时为 1
+// geminiCandidateCount returns the candidate count requested by generationConfig.candidateCount, defaulting to 1 if omitted or < 1
 func geminiCandidateCount(request GeminiGenerateContentRequest) int {
 	var config struct {
 		CandidateCount protoInt `json:"candidateCount"`
@@ -329,12 +329,12 @@ func geminiCandidateCount(request GeminiGenerateContentRequest) int {
 	return max(int(config.CandidateCount), 1)
 }
 
-// geminiUnsupportedMethod 返回与官方相同的方法不可用说明，并写明 Gemini Web 不提供的能力
+// geminiUnsupportedMethod returns an official-style unsupported method message stating the capability Gemini Web lacks
 func geminiUnsupportedMethod(model string, method string, capability string) string {
 	return fmt.Sprintf("models/%s is not found for API version v1beta, or is not supported for %s. Call ListModels to see the list of available models and their supported methods. %s.", model, method, unavailableCapability(capability))
 }
 
-// geminiMethodCapability 返回 Gemini 方法对应的能力名称
+// geminiMethodCapability returns the human-readable capability name for a Gemini method
 func geminiMethodCapability(method string) string {
 	switch method {
 	case "embedContent", "batchEmbedContents", "asyncBatchEmbedContent", "embedText", "batchEmbedText":
@@ -352,7 +352,7 @@ func geminiMethodCapability(method string) string {
 	}
 }
 
-// countGeminiTokens 以生成时的提示词编码计算文本 token，附件按官方计数规则估算并按模态列出，引用显式缓存时另给出缓存的 token 数
+// countGeminiTokens counts text tokens using the generation prompt encoding, estimates attachments per official counting rules by modality, and includes cached token count when referencing an explicit cache
 func countGeminiTokens(c *gin.Context, pool *balancer.AccountPool, request GeminiGenerateContentRequest, cache *geminiCache) {
 	bridge, unsupported, err := geminiToolBridge(request)
 	if err != nil {
@@ -380,7 +380,7 @@ func countGeminiTokens(c *gin.Context, pool *balancer.AccountPool, request Gemin
 	c.JSON(http.StatusOK, fieldorder.Official("gemini", response))
 }
 
-// geminiTokenCounts 以生成时的提示词编码返回请求各模态的输入 token 数，不读取网页，只有 systemInstruction 的请求按其作为首个 user 轮计算
+// geminiTokenCounts returns per-modality input token counts using the generation prompt encoding without fetching web pages; requests with only systemInstruction count it as the first user turn
 func geminiTokenCounts(c *gin.Context, pool *balancer.AccountPool, request GeminiGenerateContentRequest, bridge ToolBridge) (map[mediaModality]int, error) {
 	if len(request.Contents) == 0 && request.SystemInstruction != nil {
 		request.Contents = []GeminiContent{{Role: "user", Parts: request.SystemInstruction.Parts}}
@@ -400,7 +400,7 @@ func geminiTokenCounts(c *gin.Context, pool *balancer.AccountPool, request Gemin
 	return counts, nil
 }
 
-// geminiPromptTokens 返回请求以生成时的提示词编码计算的输入 token 总数
+// geminiPromptTokens returns total input tokens calculated with the generation prompt encoding
 func geminiPromptTokens(c *gin.Context, pool *balancer.AccountPool, request GeminiGenerateContentRequest) (int, error) {
 	bridge, _, err := geminiToolBridge(request)
 	if err != nil {
@@ -414,7 +414,7 @@ func geminiPromptTokens(c *gin.Context, pool *balancer.AccountPool, request Gemi
 	return total, err
 }
 
-// geminiToolNames 返回带 ID 的 functionCall 的调用 ID 到结果标签的映射
+// geminiToolNames returns a map from functionCall ID to result label for calls that have an ID
 func geminiToolNames(contents []GeminiContent) map[string]string {
 	names := map[string]string{}
 	for _, content := range contents {
@@ -477,7 +477,7 @@ func buildGeminiPrompt(c *gin.Context, client *gemini.Client, request GeminiGene
 	return prompt, files, nil
 }
 
-// functionResponseText 按 Gemini 约定返回函数结果原文：output 与 error 字段分别是函数输出与错误详情，两者都没有时整个 response 是输出
+// functionResponseText returns raw function result text per Gemini conventions: output and error fields hold function output and error details, or the whole response is used when neither is present
 func functionResponseText(response json.RawMessage) string {
 	var fields map[string]json.RawMessage
 	_ = json.Unmarshal(response, &fields)
@@ -496,7 +496,7 @@ func functionResponseText(response json.RawMessage) string {
 	return strings.Join(parts, "\n")
 }
 
-// jsonValueText 返回 JSON 值写入提示词的原文：字符串取原文，其余取去掉空白的 JSON 原文，对象保持客户端输入的键顺序
+// jsonValueText returns raw JSON text for prompt insertion: strings unquoted, other values compacted while preserving client key order
 func jsonValueText(value json.RawMessage) string {
 	var text string
 	if json.Unmarshal(value, &text) == nil {
@@ -578,7 +578,7 @@ func decodeGeminiParts(c *gin.Context, client *gemini.Client, parts []GeminiPart
 			}
 			data, err := fetchRemoteMedia(c.Request.Context(), client, uri)
 			if err != nil {
-				return "", nil, fmt.Errorf("下载远程文件失败: %w", err)
+				return "", nil, fmt.Errorf("failed to download remote file: %w", err)
 			}
 			filename := fmt.Sprintf("file_%d%s", time.Now().UnixNano(), mimeTypeToExt(part.FileData.MimeType))
 			files = append(files, gemini.FileData{Data: data, FileName: filename, MimeType: part.FileData.MimeType})
@@ -612,12 +612,12 @@ func geminiToolBridge(request GeminiGenerateContentRequest) (ToolBridge, []strin
 		_ = json.Unmarshal(imageConfig["aspectRatio"], &bridge.AspectRatio)
 		if raw, ok := config["maxOutputTokens"]; ok {
 			if err := json.Unmarshal(raw, &bridge.MaxTokens); err != nil {
-				return bridge, nil, fmt.Errorf("generationConfig.maxOutputTokens 必须是整数")
+				return bridge, nil, fmt.Errorf("generationConfig.maxOutputTokens must be an integer")
 			}
 		}
 		if raw, ok := config["stopSequences"]; ok {
 			if err := json.Unmarshal(raw, &bridge.Stop); err != nil {
-				return bridge, nil, fmt.Errorf("generationConfig.stopSequences 必须是字符串数组")
+				return bridge, nil, fmt.Errorf("generationConfig.stopSequences must be an array of strings")
 			}
 		}
 		var mime string
@@ -626,13 +626,13 @@ func geminiToolBridge(request GeminiGenerateContentRequest) (ToolBridge, []strin
 		if len(schema) == 0 && len(config["responseSchema"]) > 0 {
 			converted, err := geminiSchema(config["responseSchema"])
 			if err != nil {
-				return bridge, nil, fmt.Errorf("responseSchema 无效: %w", err)
+				return bridge, nil, fmt.Errorf("invalid responseSchema: %w", err)
 			}
 			schema = converted
 		}
 		formats, err := geminiResponseFormats(config["responseFormat"])
 		if err != nil {
-			return bridge, nil, fmt.Errorf("responseFormat 无效: %w", err)
+			return bridge, nil, fmt.Errorf("invalid responseFormat: %w", err)
 		}
 		for _, format := range formats {
 			if format.Text != nil {
@@ -641,7 +641,7 @@ func geminiToolBridge(request GeminiGenerateContentRequest) (ToolBridge, []strin
 				}
 				if len(format.Text.Schema) > 0 {
 					if schema, err = geminiSchema(format.Text.Schema); err != nil {
-						return bridge, nil, fmt.Errorf("responseFormat.text.schema 无效: %w", err)
+						return bridge, nil, fmt.Errorf("invalid responseFormat.text.schema: %w", err)
 					}
 				}
 			}
@@ -663,7 +663,7 @@ func geminiToolBridge(request GeminiGenerateContentRequest) (ToolBridge, []strin
 				Enum []string `json:"enum"`
 			}
 			if err := json.Unmarshal(schema, &enum); err != nil || len(enum.Enum) == 0 {
-				return bridge, nil, fmt.Errorf("text/x.enum 需要带 enum 的 responseSchema")
+				return bridge, nil, fmt.Errorf("text/x.enum requires a responseSchema with enum")
 			}
 			bridge.Enum = enum.Enum
 		case mime == "application/json" || len(schema) > 0:
@@ -683,7 +683,7 @@ func geminiToolBridge(request GeminiGenerateContentRequest) (ToolBridge, []strin
 				switch field {
 				case "functionDeclarations", "googleSearch", "googleSearchRetrieval", "codeExecution", "urlContext":
 				default:
-					return bridge, nil, fmt.Errorf("不支持的 Gemini 工具组 %q", field)
+					return bridge, nil, fmt.Errorf("unsupported Gemini tool group %q", field)
 				}
 			}
 			if len(group["googleSearch"]) > 0 || len(group["googleSearchRetrieval"]) > 0 {
@@ -707,7 +707,7 @@ func geminiToolBridge(request GeminiGenerateContentRequest) (ToolBridge, []strin
 			for _, function := range declarations {
 				parameters, err := geminiSchema(function.Parameters)
 				if err != nil {
-					return bridge, nil, fmt.Errorf("函数 %q 的 parameters 无效: %w", function.Name, err)
+					return bridge, nil, fmt.Errorf("invalid parameters for function %q: %w", function.Name, err)
 				}
 				if len(function.ParametersJSONSchema) > 0 {
 					parameters = function.ParametersJSONSchema
@@ -769,7 +769,7 @@ func geminiToolBridge(request GeminiGenerateContentRequest) (ToolBridge, []strin
 			}
 		case "", "AUTO", "VALIDATED", "MODE_UNSPECIFIED":
 		default:
-			return bridge, nil, fmt.Errorf("不支持的 functionCallingConfig.mode %q", mode)
+			return bridge, nil, fmt.Errorf("unsupported functionCallingConfig.mode %q", mode)
 		}
 		if len(allowedNames) > 0 {
 			allowed := make(map[string]struct{}, len(allowedNames))
@@ -784,7 +784,7 @@ func geminiToolBridge(request GeminiGenerateContentRequest) (ToolBridge, []strin
 				}
 			}
 			if len(allowed) != 0 {
-				return bridge, nil, fmt.Errorf("allowedFunctionNames 包含未声明的工具")
+				return bridge, nil, fmt.Errorf("allowedFunctionNames contains undeclared tools")
 			}
 			bridge.Definitions = filtered
 		}
@@ -843,7 +843,7 @@ func buildGeminiResponse(result generationResult, bridge ToolBridge, includeThou
 	return response, nil
 }
 
-// geminiStructuredParts 返回候选输出的有序内容段：正文按代码与媒体的插入位置切分，代码为 executableCode，同一索引的执行输出合并为一个 codeExecutionResult，已下载为 data URL 的媒体为 inlineData
+// geminiStructuredParts returns ordered content parts for a candidate: text split at code and media insertion points, executableCode for code, merged codeExecutionResult per index, and inlineData for media downloaded as data URLs
 func geminiStructuredParts(text string, output CandidateOutput) []GeminiPart {
 	if hasGeneratedImage(output) && strings.TrimSpace(text) == "" {
 		text = ""
@@ -881,7 +881,7 @@ func geminiStructuredParts(text string, output CandidateOutput) []GeminiPart {
 	return parts
 }
 
-// geminiOutputPart 返回正文、代码、代码结果或内联媒体内容段在 Gemini 响应中的对象
+// geminiOutputPart converts a text, code, code result, or inline media part into its Gemini response object
 func geminiOutputPart(part GeminiPart) gin.H {
 	switch {
 	case part.ExecutableCode != nil:
@@ -894,7 +894,7 @@ func geminiOutputPart(part GeminiPart) gin.H {
 	return gin.H{"text": part.Text}
 }
 
-// geminiCodeResult 返回同一索引的代码执行输出合并成的结果，含 stderr 时为 OUTCOME_FAILED
+// geminiCodeResult merges code execution outputs sharing the same index, setting OUTCOME_FAILED if stderr is present
 func geminiCodeResult(codes []CodeOutput, index int) *GeminiCodeExecutionResult {
 	outcome := "OUTCOME_OK"
 	var output strings.Builder
@@ -914,7 +914,7 @@ func geminiCodeResult(codes []CodeOutput, index int) *GeminiCodeExecutionResult 
 	return &GeminiCodeExecutionResult{Outcome: outcome, Output: output.String()}
 }
 
-// geminiExecutableCode 返回代码段对应的 executableCode，Python 以外的语言为 LANGUAGE_UNSPECIFIED
+// geminiExecutableCode builds an executableCode part from a code block, using LANGUAGE_UNSPECIFIED for non-Python languages
 func geminiExecutableCode(code CodeOutput) *GeminiExecutableCode {
 	language := strings.ToUpper(strings.TrimSpace(code.Language))
 	if language != "PYTHON" {
@@ -923,7 +923,7 @@ func geminiExecutableCode(code CodeOutput) *GeminiExecutableCode {
 	return &GeminiExecutableCode{Language: language, Code: code.Content}
 }
 
-// geminiStreamWriter 按 alt=sse 输出 SSE 事件，未指定时与官方一样输出逐个对象的 JSON 数组
+// geminiStreamWriter writes SSE events when alt=sse, or a streaming JSON array of objects otherwise, matching the official API
 type geminiStreamWriter struct {
 	c       *gin.Context
 	w       http.ResponseWriter
@@ -932,7 +932,7 @@ type geminiStreamWriter struct {
 	closed  bool
 }
 
-// newGeminiStreamWriter 写入流式响应头
+// newGeminiStreamWriter writes the streaming response headers
 func newGeminiStreamWriter(c *gin.Context, sse bool) *geminiStreamWriter {
 	if sse {
 		setSSEHeaders(c)
@@ -943,7 +943,7 @@ func newGeminiStreamWriter(c *gin.Context, sse bool) *geminiStreamWriter {
 	return &geminiStreamWriter{c: c, w: c.Writer, sse: sse}
 }
 
-// write 输出一个 GenerateContentResponse
+// write writes a single GenerateContentResponse
 func (w *geminiStreamWriter) write(payload interface{}) error {
 	payload = fieldorder.Official("gemini", payload)
 	if w.sse {
@@ -964,7 +964,7 @@ func (w *geminiStreamWriter) write(payload interface{}) error {
 	return streamio.Flush(w.w)
 }
 
-// close 结束 JSON 数组
+// close closes the streaming JSON array
 func (w *geminiStreamWriter) close() {
 	if w.sse || w.closed {
 		return
@@ -979,7 +979,7 @@ func (w *geminiStreamWriter) close() {
 	}
 }
 
-// delta 输出第 index 个候选的一段正文或思考增量
+// delta writes a text or thought delta for candidate index
 func (w *geminiStreamWriter) delta(responseID string, model string, index int, event gemini.Event) error {
 	part := gin.H{"text": event.Delta}
 	if event.Kind == gemini.EventThought {
@@ -991,12 +991,12 @@ func (w *geminiStreamWriter) delta(responseID string, model string, index int, e
 	})
 }
 
-// fail 输出 Google 错误对象
+// fail writes a Google error object
 func (w *geminiStreamWriter) fail(status int, statusName string, err error) error {
 	return w.write(gin.H{"error": geminiErrorObject(status, statusName, err.Error(), retryAfterFor(w.c, status))})
 }
 
-// projectGeminiStreamTail 把完整回答改写为流的最后一块：去掉已在流中发出的正文与思考，带思考签名的部分保留为空文本，没有剩余部分时写一个空文本部分，google-genai 的对话历史跳过没有 parts 的块
+// projectGeminiStreamTail rewrites the full reply into the final stream chunk: strips already-streamed text and thought, keeps thoughtSignature parts as empty text, and emits a single empty text part if nothing remains because google-genai chat history skips chunks without parts
 func projectGeminiStreamTail(response gin.H, projection *streamProjection) gin.H {
 	candidates, _ := response["candidates"].([]gin.H)
 	for _, candidate := range candidates {
@@ -1057,7 +1057,7 @@ func geminiUsage(usage *gemini.Usage) gin.H {
 	}
 }
 
-// mimeTypeToExt 返回附件文件名使用的扩展名，图片、PDF、文本、Office 文档与音视频之外的类型为 .bin
+// mimeTypeToExt returns the filename extension for an attachment MIME type, defaulting to .bin outside images, PDFs, text, Office docs, and audio/video
 func mimeTypeToExt(mimeType string) string {
 	switch strings.ToLower(strings.TrimSpace(strings.Split(mimeType, ";")[0])) {
 	case "image/png":

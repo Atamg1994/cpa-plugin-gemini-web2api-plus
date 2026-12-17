@@ -9,22 +9,22 @@ import (
 	"time"
 )
 
-// StoredVideo 是视频生成任务的协议对象与成品文件
+// StoredVideo holds the protocol object and output file for a video generation task.
 type StoredVideo struct {
 	ID        string
 	CreatedAt time.Time
-	// Protocol 为 openai（/v1/videos）或 gemini（predictLongRunning）
+	// Protocol is "openai" (/v1/videos) or "gemini" (predictLongRunning).
 	Protocol string
 	Status   string
-	// Object 为协议对象 JSON：OpenAI 视频对象或 Gemini 长时操作
+	// Object is the protocol object JSON: an OpenAI video object or Gemini long-running operation.
 	Object json.RawMessage
-	// FileID 为成品视频在文件存储中的 ID，未完成时为空
+	// FileID is the generated video's ID in the file store, or empty while unfinished.
 	FileID string
-	// Session 为视频所在网页会话的 JSON，未完成时为空
+	// Session is the JSON of the web session hosting the video, or empty while unfinished.
 	Session json.RawMessage
 }
 
-// SaveVideo 写入或替换视频任务
+// SaveVideo inserts or replaces a video task.
 func (store *Store) SaveVideo(ctx context.Context, video StoredVideo) error {
 	_, err := store.db.ExecContext(ctx, `INSERT INTO videos(id,created_at,protocol,status,object,file_id) VALUES(?,?,?,?,?,?)
 ON CONFLICT(id) DO UPDATE SET status=excluded.status, object=excluded.object, file_id=excluded.file_id`,
@@ -32,13 +32,13 @@ ON CONFLICT(id) DO UPDATE SET status=excluded.status, object=excluded.object, fi
 	return err
 }
 
-// SaveVideoSession 写入视频所在的网页会话
+// SaveVideoSession updates the web session for a video task.
 func (store *Store) SaveVideoSession(ctx context.Context, id string, session json.RawMessage) error {
 	_, err := store.db.ExecContext(ctx, `UPDATE videos SET session=? WHERE id=?`, string(session), id)
 	return err
 }
 
-// Video 返回视频任务，不存在时返回 ErrNotFound
+// Video returns a video task, or ErrNotFound if missing.
 func (store *Store) Video(ctx context.Context, id string) (StoredVideo, error) {
 	rows, err := store.reads.QueryContext(ctx, `SELECT `+videoColumns+` FROM videos WHERE id=?`, id)
 	if err != nil {
@@ -54,7 +54,7 @@ func (store *Store) Video(ctx context.Context, id string) (StoredVideo, error) {
 	return videos[0], nil
 }
 
-// Videos 按创建时间返回指定协议的一页视频任务与是否还有下一页，after 为上一页最后一个 ID
+// Videos returns a page of video tasks for protocol ordered by creation time and whether another page exists; after is the last ID from the previous page.
 func (store *Store) Videos(ctx context.Context, protocol string, ascending bool, after string, limit int) ([]StoredVideo, bool, error) {
 	comparison, order := "<", "DESC"
 	if ascending {
@@ -88,7 +88,7 @@ func (store *Store) Videos(ctx context.Context, protocol string, ascending bool,
 	return videos, false, nil
 }
 
-// DeleteVideo 删除视频任务与成品文件，返回是否存在
+// DeleteVideo deletes a video task and its output file, returning whether it existed.
 func (store *Store) DeleteVideo(ctx context.Context, id string) (bool, error) {
 	video, err := store.Video(ctx, id)
 	if errors.Is(err, ErrNotFound) {
@@ -108,10 +108,10 @@ func (store *Store) DeleteVideo(ctx context.Context, id string) (bool, error) {
 	return true, nil
 }
 
-// videoColumns 是视频表按 scanVideos 顺序读取的列
+// videoColumns lists columns of the videos table in scanVideos order.
 const videoColumns = `id,created_at,protocol,status,object,file_id,session`
 
-// scanVideos 读取视频行并关闭结果集
+// scanVideos reads video rows and closes the result set.
 func scanVideos(rows *sql.Rows) ([]StoredVideo, error) {
 	defer rows.Close()
 	var videos []StoredVideo
@@ -128,7 +128,7 @@ func scanVideos(rows *sql.Rows) ([]StoredVideo, error) {
 	return videos, rows.Err()
 }
 
-// UnfinishedVideos 返回状态为 queued 或 in_progress 的视频任务
+// UnfinishedVideos returns video tasks whose status is queued or in_progress.
 func (store *Store) UnfinishedVideos(ctx context.Context) ([]StoredVideo, error) {
 	rows, err := store.reads.QueryContext(ctx, `SELECT `+videoColumns+` FROM videos WHERE status IN ('queued','in_progress')`)
 	if err != nil {

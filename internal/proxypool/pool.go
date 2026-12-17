@@ -8,57 +8,57 @@ import (
 	"time"
 )
 
-// Direct 是账号固定代理中表示直连的值
+// Direct is the fixed-proxy setting value indicating a direct connection.
 const Direct = "direct"
 
-// checkTimeout 是检测单个代理的最长时间
+// checkTimeout is the maximum duration for checking a single proxy.
 const checkTimeout = 20 * time.Second
 
-// Pool 是未设置固定代理的账号共用的代理池：每个账号绑定一个代理，代理不可用时改绑到可用代理中账号最少的一个，代理列表变化时在可用代理间均衡
+// Pool is a shared proxy pool for accounts without a fixed proxy: each account binds to one proxy, failing over to the least-loaded healthy proxy when unavailable, and rebalancing across healthy proxies when the list changes.
 type Pool struct {
 	mu       sync.Mutex
 	proxies  []*proxyState
 	bindings map[string]*proxyState
-	// fixed 记录各账号设为固定代理的地址，统计各代理账号数时一并计入
+	// fixed records fixed proxy addresses per account so they are included in per-proxy load counts.
 	fixed map[string]string
 }
 
-// proxyState 是代理池中一个代理的检测结果
+// proxyState holds the check result for a single proxy in the pool.
 type proxyState struct {
 	url     string
 	healthy bool
 	checked time.Time
 	latency time.Duration
 	err     string
-	// blockedUntil 是出口被人机验证页拦截后停用到的时间
+	// blockedUntil is the timestamp until which the exit is suspended after a captcha block.
 	blockedUntil time.Time
 }
 
-// usable 报告代理检测可用且没有因人机验证拦截停用
+// usable reports whether the proxy is healthy and not currently blocked by a captcha suspension.
 func (s *proxyState) usable() bool {
 	return s.healthy && !time.Now().Before(s.blockedUntil)
 }
 
-// Status 是代理池中一个代理的当前状态与绑定的账号
+// Status holds a proxy's current health status and bound accounts.
 type Status struct {
 	URL       string    `json:"url"`
 	Healthy   bool      `json:"healthy"`
 	CheckedAt time.Time `json:"checked_at,omitzero"`
 	LatencyMS int64     `json:"latency_ms"`
 	Error     string    `json:"error,omitempty"`
-	// BlockedUntil 是出口被人机验证页拦截后停用到的时间，没有停用时省略
+	// BlockedUntil is the timestamp until which the exit is suspended after a captcha block, omitted when not suspended.
 	BlockedUntil time.Time `json:"blocked_until,omitzero"`
 	Accounts     []string  `json:"accounts"`
 }
 
-// New 创建代理池，代理在首次检测前视为可用
+// New creates a proxy pool; proxies are treated as healthy until first checked.
 func New(urls []string) *Pool {
 	pool := &Pool{bindings: make(map[string]*proxyState), fixed: make(map[string]string)}
 	pool.SetProxies(urls)
 	return pool
 }
 
-// SetProxies 替换代理列表，仍在列表中的代理保留检测结果与绑定，已删除代理上的账号改绑到账号最少的可用代理，再以最少的改绑使可用代理绑定的账号数相差不超过一个
+// SetProxies replaces the proxy list, keeping check results and bindings for retained proxies, rebinding accounts from removed proxies to the least-loaded healthy proxy, and minimally rebalancing so healthy proxies differ by at most one account.
 func (p *Pool) SetProxies(urls []string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -93,7 +93,7 @@ func (p *Pool) SetProxies(urls []string) {
 	p.rebalance()
 }
 
-// rebalance 每次把账号最多的可用代理上 ID 最大的账号改绑到账号最少的可用代理，直到两者相差不超过一个
+// rebalance iteratively moves the lexicographically largest account on the busiest healthy proxy to the least-loaded healthy proxy until their loads differ by at most one.
 func (p *Pool) rebalance() {
 	anyHealthy := p.anyHealthy()
 	accounts := make(map[*proxyState][]string, len(p.proxies))
@@ -134,7 +134,7 @@ func (p *Pool) rebalance() {
 	}
 }
 
-// contains 报告代理是否仍在列表中
+// contains reports whether target is still in the proxy list.
 func (p *Pool) contains(target *proxyState) bool {
 	for _, state := range p.proxies {
 		if state == target {
@@ -144,7 +144,7 @@ func (p *Pool) contains(target *proxyState) bool {
 	return false
 }
 
-// Assign 返回账号使用的代理：已绑定的代理可用时沿用，否则绑定可用代理中账号最少的一个；全部不可用时保持原绑定，代理池为空时返回系统代理
+// Assign returns the proxy for an account: keeps its current binding if usable, otherwise binds to the least-loaded healthy proxy; keeps current binding if all are unhealthy, or returns the system proxy if the pool is empty.
 func (p *Pool) Assign(accountID string) string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -161,7 +161,7 @@ func (p *Pool) Assign(accountID string) string {
 	return best.url
 }
 
-// Pick 返回可用代理中账号最少的一个且不绑定，代理池为空时返回系统代理
+// Pick returns the least-loaded healthy proxy without binding, or the system proxy if the pool is empty.
 func (p *Pool) Pick() string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -171,7 +171,7 @@ func (p *Pool) Pick() string {
 	return p.leastBound("").url
 }
 
-// anyHealthy 报告是否有可用代理
+// anyHealthy reports whether any proxy in the pool is usable.
 func (p *Pool) anyHealthy() bool {
 	for _, state := range p.proxies {
 		if state.usable() {
@@ -181,7 +181,7 @@ func (p *Pool) anyHealthy() bool {
 	return false
 }
 
-// fixedCounts 返回池中每个代理当前被设为固定代理的账号数
+// fixedCounts returns the number of accounts with a fixed proxy matching each proxy in the pool.
 func (p *Pool) fixedCounts() map[*proxyState]int {
 	counts := make(map[*proxyState]int, len(p.proxies))
 	byURL := make(map[string]*proxyState, len(p.proxies))
@@ -196,7 +196,7 @@ func (p *Pool) fixedCounts() map[*proxyState]int {
 	return counts
 }
 
-// lessLoaded 报告候选代理负载是否少于当前项，负载相同时固定账号数少者优先
+// lessLoaded reports whether the candidate proxy has less load than the current one, breaking ties in favor of fewer fixed accounts.
 func lessLoaded(candidateLoad, candidateFixed, currentLoad, currentFixed int) bool {
 	if candidateLoad != currentLoad {
 		return candidateLoad < currentLoad
@@ -204,7 +204,7 @@ func lessLoaded(candidateLoad, candidateFixed, currentLoad, currentFixed int) bo
 	return candidateFixed < currentFixed
 }
 
-// leastBound 返回除 accountID 外绑定与固定账号合计最少的代理，有可用代理时只在可用代理中选，同数时优先未作固定代理的一项，再取列表中靠前的一个
+// leastBound returns the proxy with the fewest bound and fixed accounts excluding accountID, considering only usable proxies when any exist, preferring proxies with fewer fixed accounts and earlier list order on ties.
 func (p *Pool) leastBound(accountID string) *proxyState {
 	fixed := p.fixedCounts()
 	counts := make(map[*proxyState]int, len(p.proxies))
@@ -229,7 +229,7 @@ func (p *Pool) leastBound(accountID string) *proxyState {
 	return best
 }
 
-// SetFixed 登记或清除账号的固定代理：proxyURL 非空且不为 direct 时记为固定代理并解除池绑定，否则清除固定代理登记
+// SetFixed sets or clears an account's fixed proxy: if proxyURL is non-empty and not "direct", records it as fixed and clears any pool binding; otherwise clears the fixed proxy record.
 func (p *Pool) SetFixed(accountID string, proxyURL string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -241,7 +241,7 @@ func (p *Pool) SetFixed(accountID string, proxyURL string) {
 	p.fixed[accountID] = proxyURL
 }
 
-// Release 解除账号与代理的绑定及固定代理登记
+// Release removes an account's pool binding and fixed proxy record.
 func (p *Pool) Release(accountID string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -249,14 +249,14 @@ func (p *Pool) Release(accountID string) {
 	delete(p.fixed, accountID)
 }
 
-// Empty 报告代理池是否没有代理
+// Empty reports whether the proxy pool has no proxies.
 func (p *Pool) Empty() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return len(p.proxies) == 0
 }
 
-// Check 以 probe 并行检测未处于人机验证停用期的全部代理并更新状态，返回绑定在不可用代理上、且有可用代理可改绑的账号
+// Check concurrently probes all proxies not in a captcha block period, updates their status, and returns accounts bound to unusable proxies when healthy alternatives exist.
 func (p *Pool) Check(ctx context.Context, probe func(context.Context, string) (time.Duration, error)) []string {
 	now := time.Now()
 	p.mu.Lock()
@@ -308,7 +308,7 @@ func (p *Pool) Check(ctx context.Context, probe func(context.Context, string) (t
 	return moved
 }
 
-// Block 在 until 之前不使用该代理，返回绑定在它上面且有其他可用代理可改绑的账号
+// Block suspends url until until and returns accounts bound to it when other healthy proxies exist.
 func (p *Pool) Block(url string, until time.Time) []string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -331,7 +331,7 @@ func (p *Pool) Block(url string, until time.Time) []string {
 	return moved
 }
 
-// Status 返回代理池中每个代理的状态，代理 URL 隐去密码
+// Status returns the status of each proxy in the pool with passwords redacted.
 func (p *Pool) Status() []Status {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -354,7 +354,7 @@ func (p *Pool) Status() []Status {
 	return result
 }
 
-// Redact 返回隐去密码的代理 URL
+// Redact returns a proxy URL with its password redacted.
 func Redact(value string) string {
 	parsed, err := url.Parse(value)
 	if err != nil || parsed.User == nil {

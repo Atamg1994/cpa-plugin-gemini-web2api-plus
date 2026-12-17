@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-// StoredCooldown 是一个账号或其某个模型的冷却，Model 为空表示整个账号
+// StoredCooldown represents a cooldown for an account or one of its models; empty Model means the whole account.
 type StoredCooldown struct {
 	Account string
 	Model   string
@@ -13,7 +13,7 @@ type StoredCooldown struct {
 	Reason  string
 }
 
-// SaveCooldowns 在一个事务中用 cooldowns 替换已保存的全部冷却
+// SaveCooldowns replaces all saved cooldowns with cooldowns in a single transaction.
 func (store *Store) SaveCooldowns(ctx context.Context, cooldowns []StoredCooldown) error {
 	tx, err := store.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -33,7 +33,7 @@ func (store *Store) SaveCooldowns(ctx context.Context, cooldowns []StoredCooldow
 	return tx.Commit()
 }
 
-// Cooldowns 删除在 now 之前结束的冷却并返回其余冷却
+// Cooldowns deletes cooldowns that expired before now and returns the remaining ones.
 func (store *Store) Cooldowns(ctx context.Context, now time.Time) ([]StoredCooldown, error) {
 	if _, err := store.db.ExecContext(ctx, `DELETE FROM cooldowns WHERE until < ?`, now.UnixMilli()); err != nil {
 		return nil, err

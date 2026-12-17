@@ -16,7 +16,7 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/tokencount"
 )
 
-// Gemini API 官方计数规则：两边都不超过 384 像素的图片计 258，较大的图片按 768×768 分块每块 258；音频每秒 32；视频每秒 263；PDF 每页按一张图片计
+// Official Gemini API token counting rules: images <= 384px on both sides count as 258; larger images are tiled 768x768 at 258 per tile; audio is 32/s; video is 263/s; each PDF page counts as one image
 const (
 	imageTileTokens     = 258
 	imageSmallEdge      = 384
@@ -27,7 +27,7 @@ const (
 	unknownVideoBitRate = 1000000
 )
 
-// mediaModality 是 Gemini promptTokensDetails 的模态名
+// mediaModality is the modality name in Gemini promptTokensDetails
 type mediaModality string
 
 const (
@@ -38,7 +38,7 @@ const (
 	modalityDocument mediaModality = "DOCUMENT"
 )
 
-// mediaTokenCount 按模态汇总附件的估算 token 数
+// mediaTokenCount aggregates estimated attachment token counts by modality
 func mediaTokenCount(files []gemini.FileData) map[mediaModality]int {
 	counts := make(map[mediaModality]int)
 	for _, file := range files {
@@ -48,7 +48,7 @@ func mediaTokenCount(files []gemini.FileData) map[mediaModality]int {
 	return counts
 }
 
-// mediaTokens 返回附件按官方计数规则估算的 token 总数
+// mediaTokens returns total estimated attachment tokens according to official counting rules
 func mediaTokens(files []gemini.FileData) int {
 	total := 0
 	for _, tokens := range mediaTokenCount(files) {
@@ -57,7 +57,7 @@ func mediaTokens(files []gemini.FileData) int {
 	return total
 }
 
-// fileTokens 返回单个附件的模态与估算 token 数
+// fileTokens returns the modality and estimated token count of a single attachment
 func fileTokens(file gemini.FileData) (mediaModality, int) {
 	mimeType := strings.ToLower(strings.TrimSpace(strings.Split(file.MimeType, ";")[0]))
 	if mimeType == "" || mimeType == "application/octet-stream" {
@@ -78,7 +78,7 @@ func fileTokens(file gemini.FileData) (mediaModality, int) {
 	return modalityDocument, imageTileTokens
 }
 
-// imageTokens 按图片尺寸计算 token，尺寸无法识别时按一块计
+// imageTokens calculates token count from image dimensions, treating unrecognized dimensions as one tile
 func imageTokens(data []byte) int {
 	width, height := imageSize(data)
 	if width <= 0 || height <= 0 || width <= imageSmallEdge && height <= imageSmallEdge {
@@ -88,7 +88,7 @@ func imageTokens(data []byte) int {
 	return tiles * imageTileTokens
 }
 
-// imageSize 返回 PNG、JPEG、GIF 或 WebP 图片的宽高
+// imageSize returns the width and height of a PNG, JPEG, GIF, or WebP image
 func imageSize(data []byte) (int, int) {
 	if config, _, err := image.DecodeConfig(bytes.NewReader(data)); err == nil {
 		return config.Width, config.Height
@@ -110,7 +110,7 @@ func imageSize(data []byte) (int, int) {
 	return 0, 0
 }
 
-// audioSeconds 返回音频时长：WAV 与 FLAC 读取头部，Ogg Opus 读取末页位置，MP3 按首帧码率，其余按 128 kbps 估算
+// audioSeconds returns audio duration: reads headers for WAV and FLAC, last page position for Ogg Opus, first-frame bitrate for MP3, and estimates at 128 kbps otherwise
 func audioSeconds(data []byte) float64 {
 	if seconds, ok := wavSeconds(data); ok {
 		return seconds
@@ -132,7 +132,7 @@ func audioSeconds(data []byte) float64 {
 	return float64(len(data)) * 8 / unknownAudioBitRate
 }
 
-// wavSeconds 返回 RIFF WAVE 的 data 块时长
+// wavSeconds returns the duration of the RIFF WAVE data chunk
 func wavSeconds(data []byte) (float64, bool) {
 	if len(data) < 12 || string(data[:4]) != "RIFF" || string(data[8:12]) != "WAVE" {
 		return 0, false
@@ -153,7 +153,7 @@ func wavSeconds(data []byte) (float64, bool) {
 	return 0, false
 }
 
-// opusSeconds 返回 Ogg Opus 末页 granule position 减去 pre-skip 后按 48 kHz 计的时长
+// opusSeconds returns the Ogg Opus duration at 48 kHz from the last page's granule position minus pre-skip
 func opusSeconds(data []byte) (float64, bool) {
 	if len(data) < 47 || string(data[:4]) != "OggS" || string(data[28:36]) != "OpusHead" {
 		return 0, false
@@ -167,7 +167,7 @@ func opusSeconds(data []byte) (float64, bool) {
 	return float64(samples) / 48000, samples > 0
 }
 
-// mp3BitRate 返回首个 MPEG 音频帧的码率，跳过 ID3v2 标签
+// mp3BitRate returns the bitrate of the first MPEG audio frame, skipping any ID3v2 tag
 func mp3BitRate(data []byte) int {
 	offset := 0
 	if len(data) >= 10 && string(data[:3]) == "ID3" {
@@ -191,7 +191,7 @@ func mp3BitRate(data []byte) int {
 	return 0
 }
 
-// mvhdSeconds 返回 MP4 与 QuickTime 的 mvhd 盒记录的时长，单位为秒，找不到 mvhd 或时间刻度为 0 时 ok 为假
+// mvhdSeconds returns the duration in seconds recorded in an MP4/QuickTime mvhd box; ok is false if missing or timescale is 0
 func mvhdSeconds(data []byte) (seconds float64, ok bool) {
 	index := bytes.Index(data, []byte("mvhd"))
 	if index < 4 || index+24 > len(data) {
@@ -212,7 +212,7 @@ func mvhdSeconds(data []byte) (seconds float64, ok bool) {
 	return float64(duration) / float64(scale), true
 }
 
-// videoSeconds 返回 MP4 与 QuickTime 的 mvhd 时长，其余按 1 Mbps 估算
+// videoSeconds returns the mvhd duration for MP4 and QuickTime, or estimates at 1 Mbps otherwise
 func videoSeconds(data []byte) float64 {
 	if seconds, ok := mvhdSeconds(data); ok {
 		return seconds
@@ -220,7 +220,7 @@ func videoSeconds(data []byte) float64 {
 	return float64(len(data)) * 8 / unknownVideoBitRate
 }
 
-// pdfPages 统计 PDF 页对象数，至少为 1
+// pdfPages counts PDF page objects, returning at least 1
 func pdfPages(data []byte) int {
 	pages := bytes.Count(data, []byte("/Type /Page")) - bytes.Count(data, []byte("/Type /Pages"))
 	pages += bytes.Count(data, []byte("/Type/Page")) - bytes.Count(data, []byte("/Type/Pages"))
