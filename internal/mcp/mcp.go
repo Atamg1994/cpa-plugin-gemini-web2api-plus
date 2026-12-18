@@ -117,7 +117,7 @@ func (s *server) dispatch(c *gin.Context, message *request) *response {
 		reply.Result = gin.H{
 			"protocolVersion": version,
 			"capabilities":    gin.H{"tools": gin.H{"listChanged": false}},
-			"serverInfo":      gin.H{"name": "gemini-web2api", "title": "Gemini-Web2API", "version": s.version},
+			"serverInfo":      gin.H{"name": "gemini-web2api-plus", "title": "Gemini-Web2API Plus", "version": s.version},
 		}
 	case "ping":
 		reply.Result = gin.H{}

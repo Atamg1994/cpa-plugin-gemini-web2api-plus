@@ -40,7 +40,7 @@ type rpcAuthRefreshRequest struct {
 	HostCallbackID string `json:"host_callback_id,omitempty"`
 }
 
-// AuthFilePayload is the JSON structure stored in CLIProxyAPI's auths/ directory for gemini-web2api.
+// AuthFilePayload is the JSON structure stored in CLIProxyAPI's auths/ directory for gemini-web2api-plus.
 type AuthFilePayload struct {
 	Type           string             `json:"type"`
 	Provider       string             `json:"provider,omitempty"`
@@ -63,7 +63,7 @@ type AuthFilePayload struct {
 
 func isGeminiWebProvider(provider string) bool {
 	switch strings.ToLower(strings.TrimSpace(provider)) {
-	case "gemini-web2api", "gemini-web", "geminiweb2api", "geminiweb":
+	case "gemini-web2api-plus", "gemini-web-plus", "geminiweb2api-plus":
 		return true
 	default:
 		return false
@@ -74,7 +74,7 @@ func (p *Plugin) handleAuthIdentifier() (any, error) {
 	return rpcIdentifierResponse{
 		Identifier:          ProviderID,
 		Identifiers:         []string{ProviderID},
-		CredentialProviders: []string{"gemini-web2api", "gemini-web", "geminiweb2api"},
+		CredentialProviders: []string{"gemini-web2api-plus", "gemini-web-plus", "geminiweb2api-plus"},
 	}, nil
 }
 
@@ -102,8 +102,8 @@ func (p *Plugin) handleAuthParse(raw []byte) (any, error) {
 
 	providerMatched := isGeminiWebProvider(payload.Type) ||
 		isGeminiWebProvider(payload.Provider) ||
-		strings.HasPrefix(baseName, "gemini-web2api-") ||
-		strings.HasPrefix(baseName, "gemini-web-")
+		strings.HasPrefix(baseName, "gemini-web2api-plus-") ||
+		strings.HasPrefix(baseName, "gemini-web-plus-")
 
 	if !providerMatched {
 		return pluginapi.AuthParseResponse{Handled: false}, nil
@@ -176,8 +176,8 @@ func (p *Plugin) parseAndSyncAuthPayload(ctx context.Context, fileName string, r
 
 	if accountID == "" {
 		base := strings.TrimSuffix(filepath.Base(fileName), filepath.Ext(fileName))
-		base = strings.TrimPrefix(base, "gemini-web2api-")
-		base = strings.TrimPrefix(base, "gemini-web-")
+		base = strings.TrimPrefix(base, "gemini-web2api-plus-")
+		base = strings.TrimPrefix(base, "gemini-web-plus-")
 		if base != "" {
 			accountID = strings.ToLower(strings.TrimSpace(base))
 		}
@@ -237,15 +237,15 @@ func (p *Plugin) parseAndSyncAuthPayload(ctx context.Context, fileName string, r
 		label = accountID
 	}
 	if label == "" {
-		label = "gemini-web2api-pool"
+		label = "gemini-web2api-plus-pool"
 	}
 
 	authID := fileName
 	if authID == "" {
 		if accountID != "" {
-			authID = "gemini-web2api-" + sanitizeFileComponent(accountID) + ".json"
+			authID = "gemini-web2api-plus-" + sanitizeFileComponent(accountID) + ".json"
 		} else {
-			authID = "gemini-web2api-pool.json"
+			authID = "gemini-web2api-plus-pool.json"
 		}
 	}
 
@@ -443,7 +443,7 @@ func (p *Plugin) handleAuthLoginStart(raw []byte) (any, error) {
 	hostCallbackID := req.HostCallbackID
 
 	// Immediately launch the local Chrome Incognito window in the background when the user clicks "Start Login" in CPA/ECPA
-	if os.Getenv("GEMINI_WEB2API_NO_AUTO_BROWSER") == "" {
+	if os.Getenv("GEMINI_WEB2API_PLUS_NO_AUTO_BROWSER") == "" && os.Getenv("GEMINI_WEB2API_NO_AUTO_BROWSER") == "" {
 		if chromeBin := chromeauth.FindLocalChromeBinary(); chromeBin != "" && p.chromeLogin.TryLock() {
 			go func(state string, proxy string, cbID string) {
 				defer p.chromeLogin.Unlock()
@@ -491,7 +491,7 @@ func (p *Plugin) handleAuthLoginStart(raw []byte) (any, error) {
 	}
 
 	origin := resolveHostOrigin(req.BaseURL)
-	loginURL := origin + "/v0/resource/plugins/gemini-web2api/accounts"
+	loginURL := origin + "/v0/resource/plugins/gemini-web2api-plus/accounts"
 	return pluginapi.AuthLoginStartResponse{
 		Provider:  ProviderID,
 		URL:       loginURL,
@@ -660,7 +660,7 @@ func (p *Plugin) buildAuthDataForAccountID(rt *app.PluginRuntime, accountID stri
 		email = strings.ToLower(strings.TrimSpace(client.Email()))
 	}
 
-	fileName := fmt.Sprintf("gemini-web2api-%s.json", sanitizeFileComponent(cleanID))
+	fileName := fmt.Sprintf("gemini-web2api-plus-%s.json", sanitizeFileComponent(cleanID))
 	serviceStopped := p.serviceStopped.Load()
 	disabled := !enabled || serviceStopped
 
@@ -814,7 +814,7 @@ func (p *Plugin) setHostAuthFilesDisabled(rt *app.PluginRuntime, forceDisabled b
 		}
 		name := entry.Name()
 		lower := strings.ToLower(name)
-		if !strings.HasSuffix(lower, ".json") || (!strings.HasPrefix(lower, "gemini-web2api-") && !strings.HasPrefix(lower, "gemini-web-")) {
+		if !strings.HasSuffix(lower, ".json") || (!strings.HasPrefix(lower, "gemini-web2api-plus-") && !strings.HasPrefix(lower, "gemini-web-plus-")) {
 			continue
 		}
 		fullPath := filepath.Join(authDir, name)
@@ -859,7 +859,7 @@ func (p *Plugin) RemoveAccountFromHostAuth(accountID string) {
 	if err != nil || strings.TrimSpace(home) == "" {
 		return
 	}
-	fileName := fmt.Sprintf("gemini-web2api-%s.json", sanitizeFileComponent(strings.ToLower(strings.TrimSpace(accountID))))
+	fileName := fmt.Sprintf("gemini-web2api-plus-%s.json", sanitizeFileComponent(strings.ToLower(strings.TrimSpace(accountID))))
 	_ = os.Remove(filepath.Join(home, ".cli-proxy-api", fileName))
 }
 

@@ -25,9 +25,11 @@ import (
 
 const dataDir = "data"
 
+var pluginVersion = "1.1.0"
+
 // Version returns the plugin runtime version.
 func Version() string {
-	return "1.0.12"
+	return pluginVersion
 }
 
 func authDir(paths []string) string {
@@ -95,7 +97,7 @@ func NewPluginRuntime(ctx context.Context, cfg config.Config, runtimeDataDir str
 		Writer: io.Discard,
 	})
 	if cfg.LogFile {
-		logPath := filepath.Join(runtimeDataDir, "gemini-web2api.log")
+		logPath := filepath.Join(runtimeDataDir, "gemini-web2api-plus.log")
 		_ = logging.SetFile(logPath, cfg.LogFile, cfg.LogMaxTotalMB)
 	}
 	go logging.Watch(runtimeCtx)

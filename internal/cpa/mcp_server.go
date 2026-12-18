@@ -140,7 +140,7 @@ func (p *Plugin) newMCPHTTPHandler() http.Handler {
 		if p.serviceStopped.Load() {
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","error":{"code":-32000,"message":"gemini-web2api service is stopped"}}`))
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","error":{"code":-32000,"message":"gemini-web2api-plus service is stopped"}}`))
 			return
 		}
 
@@ -148,7 +148,7 @@ func (p *Plugin) newMCPHTTPHandler() http.Handler {
 		if err != nil || rt == nil || rt.Handler == nil {
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","error":{"code":-32000,"message":"gemini-web2api runtime is not ready"}}`))
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","error":{"code":-32000,"message":"gemini-web2api-plus runtime is not ready"}}`))
 			return
 		}
 

@@ -11,7 +11,7 @@ import (
 )
 
 type winCliproxyBuffer struct {
-	ptr    uintptr
+	ptr    unsafe.Pointer
 	length uintptr
 }
 
@@ -105,11 +105,11 @@ func CallSharedLibraryABISequence(dllPath string, calls []struct {
 		if int32(callRC) != 0 {
 			return "", fmt.Errorf("cliproxyPluginCall(%s) returned %d", item.Method, int32(callRC))
 		}
-		if resp.ptr != 0 && resp.length > 0 {
-			// Copy response buffer into Go memory before calling cliproxyPluginFree.
-			raw := unsafe.Slice((*byte)(unsafe.Pointer(resp.ptr)), int(resp.length))
+		if resp.ptr != nil && resp.length > 0 {
+			// Copy C-allocated response buffer into Go memory before calling cliproxyPluginFree.
+			raw := unsafe.Slice((*byte)(resp.ptr), int(resp.length))
 			lastOut = string(raw)
-			freeProc.Call(resp.ptr, resp.length)
+			freeProc.Call(uintptr(resp.ptr), resp.length)
 		} else {
 			lastOut = ""
 		}

@@ -175,10 +175,17 @@ func MapModel(model string) string {
 	return model
 }
 
-// ParseOptionalSeconds parses "off" or positive integer seconds into a duration (0 when off/empty).
+// ParseOptionalSeconds parses "off", positive integer seconds (e.g. "45"), or a positive Go duration (e.g. "45s", "1m") into a duration (0 when off/empty/invalid).
 func ParseOptionalSeconds(value string) time.Duration {
-	if seconds, err := strconv.Atoi(strings.TrimSpace(value)); err == nil && seconds > 0 {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" || strings.EqualFold(trimmed, "off") {
+		return 0
+	}
+	if seconds, err := strconv.Atoi(trimmed); err == nil && seconds > 0 {
 		return time.Duration(seconds) * time.Second
+	}
+	if d, err := time.ParseDuration(trimmed); err == nil && d > 0 {
+		return d
 	}
 	return 0
 }

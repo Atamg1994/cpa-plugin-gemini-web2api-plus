@@ -46,7 +46,7 @@ func (p *Plugin) handleSchedulerPick(raw []byte) (any, error) {
 		return pluginapi.SchedulerPickResponse{Handled: false}, nil
 	}
 
-	// Only handle scheduling when candidates belong to gemini-web2api.
+	// Only handle scheduling when candidates belong to gemini-web2api-plus.
 	geminiWebCandidates := make([]pluginapi.SchedulerAuthCandidate, 0, len(req.Candidates))
 	for _, cand := range req.Candidates {
 		if isGeminiWebProvider(cand.Provider) || isGeminiWebCandidate(cand) {
@@ -64,7 +64,7 @@ func (p *Plugin) handleSchedulerPick(raw []byte) (any, error) {
 			Handled:      true,
 			Reject:       true,
 			RejectCode:   "service_stopped",
-			RejectReason: "gemini-web2api service is stopped",
+			RejectReason: "gemini-web2api-plus service is stopped",
 		}, nil
 	}
 
@@ -331,7 +331,7 @@ func isGeminiWebCandidate(cand pluginapi.SchedulerAuthCandidate) bool {
 		}
 	}
 	idLower := strings.ToLower(strings.TrimSpace(cand.ID))
-	return strings.HasPrefix(idLower, "gemini-web2api") || strings.HasPrefix(idLower, "gemini-web-")
+	return strings.HasPrefix(idLower, "gemini-web2api-plus") || strings.HasPrefix(idLower, "gemini-web-plus-")
 }
 
 func (p *Plugin) handleRequestComplete(raw []byte) (any, error) {
@@ -345,15 +345,15 @@ func (p *Plugin) handleRequestComplete(raw []byte) (any, error) {
 func (p *Plugin) handleQuotaIdentifier() (any, error) {
 	return rpcIdentifierResponse{
 		Identifier:          ProviderID,
-		Identifiers:         []string{"gemini-web2api", "gemini-web", "geminiweb2api"},
-		CredentialProviders: []string{"gemini-web2api", "gemini-web", "geminiweb2api"},
+		Identifiers:         []string{"gemini-web2api-plus", "gemini-web-plus", "geminiweb2api-plus"},
+		CredentialProviders: []string{"gemini-web2api-plus", "gemini-web-plus", "geminiweb2api-plus"},
 	}, nil
 }
 
 func (p *Plugin) handleQuotaDescribe() (any, error) {
 	return pluginapi.QuotaDescribeResponse{
-		SupportedProviders: []string{"gemini-web2api", "gemini-web", "geminiweb2api"},
-		DisplayName:        "Google Gemini Web",
+		SupportedProviders: []string{"gemini-web2api-plus", "gemini-web-plus", "geminiweb2api-plus"},
+		DisplayName:        "Google Gemini Web Plus",
 		SupportsReset:      true,
 	}, nil
 }
@@ -535,7 +535,7 @@ func (p *Plugin) handleQuotaReset(raw []byte) (any, error) {
 func (p *Plugin) notifyHostCooldownReset(callbackID, authID, accountID, model string) {
 	cleanAcc := strings.ToLower(strings.TrimSpace(accountID))
 	if authID == "" && cleanAcc != "" {
-		authID = fmt.Sprintf("gemini-web2api-%s.json", sanitizeFileComponent(cleanAcc))
+		authID = fmt.Sprintf("gemini-web2api-plus-%s.json", sanitizeFileComponent(cleanAcc))
 	}
 	req := map[string]any{
 		"host_callback_id": strings.TrimSpace(callbackID),

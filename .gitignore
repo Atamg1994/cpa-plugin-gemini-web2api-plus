@@ -5,6 +5,7 @@
 *.so
 *.dll
 gemini-web2api.h
+gemini-web2api-plus.h
 *.zip
 checksums.txt
 

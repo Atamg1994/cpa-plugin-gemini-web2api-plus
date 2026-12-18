@@ -41,8 +41,8 @@ type rpcExecutorStreamResponse struct {
 func (p *Plugin) handleExecutorIdentifier() (any, error) {
 	return rpcIdentifierResponse{
 		Identifier:          ProviderID,
-		Identifiers:         []string{"gemini-web2api", "gemini-web", "geminiweb2api"},
-		CredentialProviders: []string{"gemini-web2api", "gemini-web", "geminiweb2api"},
+		Identifiers:         []string{"gemini-web2api-plus", "gemini-web-plus", "geminiweb2api-plus"},
+		CredentialProviders: []string{"gemini-web2api-plus", "gemini-web-plus", "geminiweb2api-plus"},
 	}, nil
 }
 
@@ -209,7 +209,7 @@ func (p *Plugin) buildInternalHTTPRequest(
 		}
 	}
 
-	fullURL := "http://gemini-web2api.local" + targetPath
+	fullURL := "http://gemini-web2api-plus.local" + targetPath
 	if encodedQuery := targetQuery.Encode(); encodedQuery != "" {
 		fullURL += "?" + encodedQuery
 	}
@@ -516,7 +516,7 @@ func (p *Plugin) handleExecutorCountTokens(raw []byte) (any, error) {
 		}, nil
 	}
 
-	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "http://gemini-web2api.local"+targetPath, bytes.NewReader(body))
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "http://gemini-web2api-plus.local"+targetPath, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -556,7 +556,7 @@ func (p *Plugin) handleExecutorHTTPRequest(raw []byte) (any, error) {
 		targetURL = "/v1/models"
 	}
 	if strings.HasPrefix(targetURL, "/") {
-		targetURL = "http://gemini-web2api.local" + targetURL
+		targetURL = "http://gemini-web2api-plus.local" + targetURL
 	}
 
 	httpReq, err := http.NewRequestWithContext(reqCtx, method, targetURL, bytes.NewReader(req.Body))

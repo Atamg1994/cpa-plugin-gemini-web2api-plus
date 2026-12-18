@@ -13,13 +13,13 @@ import (
 )
 
 const (
-	PluginID   = "gemini-web2api"
-	ProviderID = "gemini-web2api"
+	PluginID   = "gemini-web2api-plus"
+	ProviderID = "gemini-web2api-plus"
 )
 
 var PluginVersion = app.Version()
 
-// PluginConfig defines the YAML/JSON configuration under plugins.configs.gemini-web2api in CLIProxyAPI's config.yaml.
+// PluginConfig defines the YAML/JSON configuration under plugins.configs.gemini-web2api-plus in CLIProxyAPI's config.yaml.
 type PluginConfig struct {
 	DataDir               string            `json:"data_dir" yaml:"data_dir"`
 	AccountsDir           string            `json:"accounts_dir" yaml:"accounts_dir"`
@@ -58,13 +58,13 @@ type PluginConfig struct {
 }
 
 func defaultPluginDataDir() string {
-	if envDir := strings.TrimSpace(os.Getenv("GEMINI_WEB2API_DATA_DIR")); envDir != "" {
+	if envDir := strings.TrimSpace(os.Getenv("GEMINI_WEB2API_PLUS_DATA_DIR")); envDir != "" {
 		return envDir
 	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		return filepath.Join(home, ".gemini-web2api")
+		return filepath.Join(home, ".gemini-web2api-plus")
 	}
-	return filepath.Join(os.TempDir(), "cpa-gemini-web2api")
+	return filepath.Join(os.TempDir(), "cpa-gemini-web2api-plus")
 }
 
 // ParsePluginConfig decodes the plugin YAML or JSON config and builds an internal config.Config.
@@ -205,6 +205,9 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 	}
 
 	proxyURL := strings.TrimSpace(pcfg.Proxy)
+	if proxyURL == "" {
+		proxyURL = strings.TrimSpace(os.Getenv("GEMINI_WEB2API_PLUS_PROXY"))
+	}
 	if proxyURL == "" {
 		proxyURL = strings.TrimSpace(os.Getenv("GEMINI_WEB2API_PROXY"))
 	}

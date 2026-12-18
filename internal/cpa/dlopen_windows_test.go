@@ -13,7 +13,7 @@ import (
 )
 
 func TestDynamicLibraryWindowsABI(t *testing.T) {
-	dllPath, err := filepath.Abs(filepath.Join("..", "..", "dist", "plugins", "windows", "amd64", "gemini-web2api.dll"))
+	dllPath, err := filepath.Abs(filepath.Join("..", "..", "dist", "plugins", "windows", "amd64", "gemini-web2api-plus.dll"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,7 +40,7 @@ func TestDynamicLibraryWindowsABI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CallSharedLibraryABISequence failed: %v", err)
 	}
-	if !strings.Contains(got, `"ok":true`) || !strings.Contains(got, `"gemini-gif"`) || !strings.Contains(got, `"gemini-video-gif"`) {
+	if !strings.Contains(got, `"ok":true`) || !strings.Contains(got, `"gemini-gif"`) || !strings.Contains(got, `"gemini-video-gif"`) || !strings.Contains(got, `"gemini-web2api-plus"`) {
 		t.Fatalf("unexpected Windows DLL C ABI response from model.static: %s", got)
 	}
 	t.Logf("Windows DLL C ABI model.static verified cleanly (%d bytes)", len(got))

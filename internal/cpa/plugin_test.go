@@ -43,11 +43,11 @@ func TestPluginLifecycleAndCapabilities(t *testing.T) {
 		t.Fatalf("plugin.register failed: %v", err)
 	}
 	regJSON, _ := json.Marshal(regRes)
-	if !strings.Contains(string(regJSON), `"Name":"gemini-web2api"`) {
+	if !strings.Contains(string(regJSON), `"Name":"gemini-web2api-plus"`) {
 		t.Fatalf("unexpected registration metadata: %s", string(regJSON))
 	}
-	if !strings.Contains(string(regJSON), `"Version":"1.0.12"`) || !strings.Contains(string(regJSON), `"continue_session"`) || !strings.Contains(string(regJSON), `"hidden_models"`) || !strings.Contains(string(regJSON), `"least-used"`) || !strings.Contains(string(regJSON), `"first_event_timeout"`) {
-		t.Fatalf("expected version 1.0.12, continue_session, hidden_models, least-used, and first_event_timeout config fields: %s", string(regJSON))
+	if !strings.Contains(string(regJSON), `"Version":"1.1.0"`) || !strings.Contains(string(regJSON), `"continue_session"`) || !strings.Contains(string(regJSON), `"hidden_models"`) || !strings.Contains(string(regJSON), `"least-used"`) || !strings.Contains(string(regJSON), `"first_event_timeout"`) {
+		t.Fatalf("expected version 1.1.0, continue_session, hidden_models, least-used, and first_event_timeout config fields: %s", string(regJSON))
 	}
 	if !strings.Contains(string(regJSON), `"executor":true`) || !strings.Contains(string(regJSON), `"auth_provider":true`) {
 		t.Fatalf("missing expected capabilities: %s", string(regJSON))
@@ -59,36 +59,37 @@ func TestPluginLifecycleAndCapabilities(t *testing.T) {
 		t.Fatalf("auth.identifier failed: %v", err)
 	}
 	authIDJSON, _ := json.Marshal(authIDRes)
-	if !strings.Contains(string(authIDJSON), `"identifiers":["gemini-web2api"]`) {
+	if !strings.Contains(string(authIDJSON), `"identifiers":["gemini-web2api-plus"]`) {
 		t.Fatalf("expected single auth identifier to avoid duplicate OAuth cards, got: %s", string(authIDJSON))
 	}
 
-	// Unrelated provider should return Handled: false
-	unrelatedParseReq, _ := json.Marshal(pluginapi.AuthParseRequest{
-		Provider: "openai",
-		FileName: "openai-key.json",
-		RawJSON:  []byte(`{"type":"openai"}`),
-	})
-	unrelatedRes, err := p.HandleMethod(pluginabi.MethodAuthParse, unrelatedParseReq)
-	if err != nil {
-		t.Fatalf("auth.parse unrelated failed: %v", err)
-	}
-	if unrelatedRes.(pluginapi.AuthParseResponse).Handled {
-		t.Fatalf("expected Handled=false for unrelated provider")
+	// Unrelated providers (including legacy gemini-web2api) should return Handled: false
+	for _, unrelated := range []pluginapi.AuthParseRequest{
+		{Provider: "openai", FileName: "openai-key.json", RawJSON: []byte(`{"type":"openai"}`)},
+		{Provider: "gemini-web2api", FileName: "gemini-web2api-legacy@example.com.json", RawJSON: []byte(`{"type":"gemini-web2api"}`)},
+	} {
+		unrelatedParseReq, _ := json.Marshal(unrelated)
+		unrelatedRes, err := p.HandleMethod(pluginabi.MethodAuthParse, unrelatedParseReq)
+		if err != nil {
+			t.Fatalf("auth.parse unrelated failed: %v", err)
+		}
+		if unrelatedRes.(pluginapi.AuthParseResponse).Handled {
+			t.Fatalf("expected Handled=false for unrelated provider %s", unrelated.Provider)
+		}
 	}
 
-	// Matching gemini-web2api auth file
+	// Matching gemini-web2api-plus auth file
 	matchingParseReq, _ := json.Marshal(pluginapi.AuthParseRequest{
-		Provider: "gemini-web2api",
-		FileName: "gemini-web2api-user@example.com.json",
-		RawJSON:  []byte(`{"type":"gemini-web2api","account_id":"user@example.com","tier":"PRO"}`),
+		Provider: "gemini-web2api-plus",
+		FileName: "gemini-web2api-plus-user@example.com.json",
+		RawJSON:  []byte(`{"type":"gemini-web2api-plus","account_id":"user@example.com","tier":"PRO"}`),
 	})
 	matchingRes, err := p.HandleMethod(pluginabi.MethodAuthParse, matchingParseReq)
 	if err != nil {
 		t.Fatalf("auth.parse matching failed: %v", err)
 	}
 	parsedAuth := matchingRes.(pluginapi.AuthParseResponse)
-	if !parsedAuth.Handled || parsedAuth.Auth.Provider != "gemini-web2api" || parsedAuth.Auth.Attributes["account_id"] != "user@example.com" {
+	if !parsedAuth.Handled || parsedAuth.Auth.Provider != "gemini-web2api-plus" || parsedAuth.Auth.Attributes["account_id"] != "user@example.com" {
 		t.Fatalf("unexpected parsed auth: %+v", parsedAuth)
 	}
 
@@ -98,7 +99,7 @@ func TestPluginLifecycleAndCapabilities(t *testing.T) {
 		t.Fatalf("model.static failed: %v", err)
 	}
 	modelResp := staticRes.(pluginapi.ModelResponse)
-	if modelResp.Provider != "gemini-web2api" || len(modelResp.Models) == 0 {
+	if modelResp.Provider != "gemini-web2api-plus" || len(modelResp.Models) == 0 {
 		t.Fatalf("expected non-empty models from model.static, got: %+v", modelResp)
 	}
 	hasPrefixed := false
@@ -107,17 +108,17 @@ func TestPluginLifecycleAndCapabilities(t *testing.T) {
 		if m.ID == "gemini-3.8-flash" || m.ID == "gemini-4-carbon" || m.ID == "gemini-4-argon" {
 			hasUnprefixed = true
 		}
-		if strings.HasPrefix(m.ID, "gemini-web/") {
+		if strings.HasPrefix(m.ID, "gemini-web-plus/") {
 			hasPrefixed = true
 		}
 	}
 	if !hasUnprefixed || hasPrefixed {
-		t.Fatalf("expected unprefixed gemini models without duplicate gemini-web/* prefix in catalog")
+		t.Fatalf("expected unprefixed gemini models without duplicate gemini-web-plus/* prefix in catalog")
 	}
 
 	routeReq, _ := json.Marshal(pluginapi.ModelRouteRequest{
-		RequestedModel: "gemini-web/gemini-3.0-pro",
-		Body:           []byte(`{"model":"gemini-web/gemini-3.0-pro","messages":[{"role":"user","content":"hi"}]}`),
+		RequestedModel: "gemini-web-plus/gemini-3.0-pro",
+		Body:           []byte(`{"model":"gemini-web-plus/gemini-3.0-pro","messages":[{"role":"user","content":"hi"}]}`),
 	})
 	routeRes, err := p.HandleMethod(pluginabi.MethodModelRoute, routeReq)
 	if err != nil {
@@ -130,14 +131,14 @@ func TestPluginLifecycleAndCapabilities(t *testing.T) {
 
 	// 4. scheduler.pick
 	schedReq, _ := json.Marshal(pluginapi.SchedulerPickRequest{
-		Provider: "gemini-web2api",
+		Provider: "gemini-web2api-plus",
 		Model:    "gemini-3.0-pro",
 		Candidates: []pluginapi.SchedulerAuthCandidate{
 			{
-				ID:         "gemini-web2api-user@example.com.json",
-				Provider:   "gemini-web2api",
+				ID:         "gemini-web2api-plus-user@example.com.json",
+				Provider:   "gemini-web2api-plus",
 				Status:     "active",
-				Attributes: map[string]string{"provider": "gemini-web2api", "account_id": "user@example.com"},
+				Attributes: map[string]string{"provider": "gemini-web2api-plus", "account_id": "user@example.com"},
 			},
 		},
 	})
@@ -159,7 +160,7 @@ func TestPluginLifecycleAndCapabilities(t *testing.T) {
 		t.Fatalf("expected SupportsReset=true")
 	}
 
-	qFetch, err := p.HandleMethod(pluginabi.MethodQuotaFetch, []byte(`{"provider":"gemini-web2api"}`))
+	qFetch, err := p.HandleMethod(pluginabi.MethodQuotaFetch, []byte(`{"provider":"gemini-web2api-plus"}`))
 	if err != nil {
 		t.Fatalf("quota.fetch failed: %v", err)
 	}
@@ -179,7 +180,7 @@ func TestPluginLifecycleAndCapabilities(t *testing.T) {
 
 	uiReq, _ := json.Marshal(pluginapi.ManagementRequest{
 		Method: http.MethodGet,
-		Path:   "/v0/resource/plugins/gemini-web2api/accounts",
+		Path:   "/v0/resource/plugins/gemini-web2api-plus/accounts",
 	})
 	uiRes, err := p.HandleMethod(pluginabi.MethodManagementHandle, uiReq)
 	if err != nil {
@@ -192,7 +193,7 @@ func TestPluginLifecycleAndCapabilities(t *testing.T) {
 
 	resStatusReq, _ := json.Marshal(pluginapi.ManagementRequest{
 		Method: http.MethodGet,
-		Path:   "/v0/resource/plugins/gemini-web2api/accounts",
+		Path:   "/v0/resource/plugins/gemini-web2api-plus/accounts",
 		Query:  map[string][]string{"view": {"status"}},
 	})
 	resStatusRes, err := p.HandleMethod(pluginabi.MethodManagementHandle, resStatusReq)
@@ -206,7 +207,7 @@ func TestPluginLifecycleAndCapabilities(t *testing.T) {
 
 	statusReq, _ := json.Marshal(pluginapi.ManagementRequest{
 		Method: http.MethodGet,
-		Path:   "/v0/management/gemini-web2api/status",
+		Path:   "/v0/management/gemini-web2api-plus/status",
 	})
 	statusRes, err := p.HandleMethod(pluginabi.MethodManagementHandle, statusReq)
 	if err != nil {
@@ -218,12 +219,12 @@ func TestPluginLifecycleAndCapabilities(t *testing.T) {
 	}
 
 	t.Setenv("GEMINI_WEB2API_NO_AUTO_BROWSER", "1")
-	startRes, err := p.HandleMethod(pluginabi.MethodAuthLoginStart, []byte(`{"provider":"gemini-web2api","base_url":"http://127.0.0.1:8317/v8/management/oauth/callback"}`))
+	startRes, err := p.HandleMethod(pluginabi.MethodAuthLoginStart, []byte(`{"provider":"gemini-web2api-plus","base_url":"http://127.0.0.1:8317/v8/management/oauth/callback"}`))
 	if err != nil {
 		t.Fatalf("auth.login_start failed: %v", err)
 	}
 	startResp := startRes.(pluginapi.AuthLoginStartResponse)
-	if startResp.URL != "http://127.0.0.1:8317/v0/resource/plugins/gemini-web2api/accounts" {
+	if startResp.URL != "http://127.0.0.1:8317/v0/resource/plugins/gemini-web2api-plus/accounts" {
 		t.Fatalf("expected valid full URL in AuthLoginStartResponse, got %q", startResp.URL)
 	}
 
@@ -233,7 +234,7 @@ func TestPluginLifecycleAndCapabilities(t *testing.T) {
 		t.Fatalf("executor.identifier failed: %v", err)
 	}
 	execIDJSON, _ := json.Marshal(execIDRes)
-	if !strings.Contains(string(execIDJSON), `"gemini-web2api"`) {
+	if !strings.Contains(string(execIDJSON), `"gemini-web2api-plus"`) {
 		t.Fatalf("unexpected executor.identifier: %s", string(execIDJSON))
 	}
 
@@ -260,11 +261,11 @@ func TestAuthFileDisabledSyncOnServiceStopAndShutdown(t *testing.T) {
 	if err := os.MkdirAll(authDir, 0o700); err != nil {
 		t.Fatalf("mkdir authDir: %v", err)
 	}
-	dataDir := filepath.ToSlash(filepath.Join(tmpHome, ".gemini-web2api"))
-	authFilePath := filepath.Join(authDir, "gemini-web2api-testuser@gmail.com.json")
+	dataDir := filepath.ToSlash(filepath.Join(tmpHome, ".gemini-web2api-plus"))
+	authFilePath := filepath.Join(authDir, "gemini-web2api-plus-testuser@gmail.com.json")
 	initialPayload := `{
-		"type": "gemini-web2api",
-		"provider": "gemini-web2api",
+		"type": "gemini-web2api-plus",
+		"provider": "gemini-web2api-plus",
 		"account_id": "testuser@gmail.com",
 		"email": "testuser@gmail.com",
 		"label": "testuser@gmail.com",
@@ -308,7 +309,7 @@ func TestAuthFileDisabledSyncOnServiceStopAndShutdown(t *testing.T) {
 
 	// 1. Parse auth during startup window -> should import account as enabled and flip disabled=false on disk
 	parseReq, _ := json.Marshal(pluginapi.AuthParseRequest{
-		FileName: "gemini-web2api-testuser@gmail.com.json",
+		FileName: "gemini-web2api-plus-testuser@gmail.com.json",
 		RawJSON:  []byte(initialPayload),
 	})
 	parseRes, err := p.HandleMethod(pluginabi.MethodAuthParse, parseReq)
@@ -341,7 +342,7 @@ func TestAuthFileDisabledSyncOnServiceStopAndShutdown(t *testing.T) {
 	// 2. Stop service via management API -> should mark disk auth file disabled=true, service_stopped=true
 	stopReq, _ := json.Marshal(pluginapi.ManagementRequest{
 		Method: http.MethodPost,
-		Path:   "/v0/management/gemini-web2api/service/stop",
+		Path:   "/v0/management/gemini-web2api-plus/service/stop",
 	})
 	if _, err := p.HandleMethod(pluginabi.MethodManagementHandle, stopReq); err != nil {
 		t.Fatalf("service/stop failed: %v", err)
@@ -404,20 +405,20 @@ func TestPluginReloadAndSchedulerFiltering(t *testing.T) {
 	pickModel := func(model string) string {
 		t.Helper()
 		schedReq, _ := json.Marshal(pluginapi.SchedulerPickRequest{
-			Provider: "gemini-web2api",
+			Provider: "gemini-web2api-plus",
 			Model:    model,
 			Candidates: []pluginapi.SchedulerAuthCandidate{
 				{
-					ID:         "gemini-web2api-acc1.json",
-					Provider:   "gemini-web2api",
+					ID:         "gemini-web2api-plus-acc1.json",
+					Provider:   "gemini-web2api-plus",
 					Status:     "active",
-					Attributes: map[string]string{"provider": "gemini-web2api", "account_id": "acc1@example.com"},
+					Attributes: map[string]string{"provider": "gemini-web2api-plus", "account_id": "acc1@example.com"},
 				},
 				{
-					ID:         "gemini-web2api-acc2.json",
-					Provider:   "gemini-web2api",
+					ID:         "gemini-web2api-plus-acc2.json",
+					Provider:   "gemini-web2api-plus",
 					Status:     "active",
-					Attributes: map[string]string{"provider": "gemini-web2api", "account_id": "acc2@example.com"},
+					Attributes: map[string]string{"provider": "gemini-web2api-plus", "account_id": "acc2@example.com"},
 				},
 			},
 		})
@@ -433,11 +434,11 @@ func TestPluginReloadAndSchedulerFiltering(t *testing.T) {
 	}
 
 	// fill-first + account_order puts acc2 first, so unrestricted model picks acc2.
-	if got := pickModel("gemini-3.8-flash"); got != "gemini-web2api-acc2.json" {
+	if got := pickModel("gemini-3.8-flash"); got != "gemini-web2api-plus-acc2.json" {
 		t.Fatalf("expected acc2 first under fill-first account_order, got %s", got)
 	}
 	// model_accounts restricts gemini-4-carbon to acc1 only.
-	if got := pickModel("gemini-4-carbon"); got != "gemini-web2api-acc1.json" {
+	if got := pickModel("gemini-4-carbon"); got != "gemini-web2api-plus-acc1.json" {
 		t.Fatalf("expected acc1 for model_accounts-restricted gemini-4-carbon, got %s", got)
 	}
 
@@ -453,7 +454,7 @@ func TestPluginReloadAndSchedulerFiltering(t *testing.T) {
 	if reconfCfg := p.Config(); reconfCfg.ContinueSession == nil || !*reconfCfg.ContinueSession {
 		t.Fatalf("expected continue_session=true after reconfigure, got: %+v", reconfCfg.ContinueSession)
 	}
-	if got := pickModel("google/gemini-4-carbon"); got != "gemini-web2api-acc2.json" {
+	if got := pickModel("google/gemini-4-carbon"); got != "gemini-web2api-plus-acc2.json" {
 		t.Fatalf("expected acc2 for google/gemini-4-carbon after reconfigure, got %s", got)
 	}
 	googleRouteReq, _ := json.Marshal(pluginapi.ModelRouteRequest{
@@ -474,7 +475,7 @@ func TestPluginReloadAndSchedulerFiltering(t *testing.T) {
 	if !rt.Pool.AllowsAccountForModel(t.Context(), "acc2@example.com", "gemini-4-carbon") {
 		t.Fatalf("expected acc2 to be allowed after reconfigure")
 	}
-	if got := pickModel("gemini-4-carbon"); got != "gemini-web2api-acc2.json" {
+	if got := pickModel("gemini-4-carbon"); got != "gemini-web2api-plus-acc2.json" {
 		t.Fatalf("expected acc2 for gemini-4-carbon after reconfigure, got %s", got)
 	}
 
@@ -542,14 +543,14 @@ func TestRouteUnprefixedModelsAndHostCallbacks(t *testing.T) {
 	}
 
 	prefixedReq, _ := json.Marshal(pluginapi.ModelRouteRequest{
-		RequestedModel: "gemini-web/gemini-4-carbon",
+		RequestedModel: "gemini-web-plus/gemini-4-carbon",
 	})
 	prefixedRes, err := p.HandleMethod(pluginabi.MethodModelRoute, prefixedReq)
 	if err != nil {
 		t.Fatalf("model.route prefixed failed: %v", err)
 	}
 	if !prefixedRes.(pluginapi.ModelRouteResponse).Handled {
-		t.Fatalf("expected Handled=true for gemini-web/ prefix even when route_unprefixed_models is false")
+		t.Fatalf("expected Handled=true for gemini-web-plus/ prefix even when route_unprefixed_models is false")
 	}
 
 	// SyncAccountIDToHostAuth without callbackID must still invoke host.auth.save over ABI.
@@ -588,7 +589,7 @@ func TestRouteUnprefixedModelsAndHostCallbacks(t *testing.T) {
 	// Guest stop management endpoint must succeed and return status JSON.
 	guestStopReq, _ := json.Marshal(pluginapi.ManagementRequest{
 		Method: http.MethodPost,
-		Path:   "/v0/management/gemini-web2api/guest/stop",
+		Path:   "/v0/management/gemini-web2api-plus/guest/stop",
 	})
 	guestStopRes, err := p.HandleMethod(pluginabi.MethodManagementHandle, guestStopReq)
 	if err != nil {
@@ -1000,11 +1001,11 @@ func TestGIFRoutingHighDemandSchedulingAndManagementStats(t *testing.T) {
 	pick := func(model string) string {
 		t.Helper()
 		schedReq, _ := json.Marshal(pluginapi.SchedulerPickRequest{
-			Provider: "gemini-web2api",
+			Provider: "gemini-web2api-plus",
 			Model:    model,
 			Candidates: []pluginapi.SchedulerAuthCandidate{
-				{ID: "gemini-web2api-acc1.json", Provider: "gemini-web2api", Status: "active", Attributes: map[string]string{"provider": "gemini-web2api", "account_id": "acc1@example.com"}},
-				{ID: "gemini-web2api-acc2.json", Provider: "gemini-web2api", Status: "active", Attributes: map[string]string{"provider": "gemini-web2api", "account_id": "acc2@example.com"}},
+				{ID: "gemini-web2api-plus-acc1.json", Provider: "gemini-web2api-plus", Status: "active", Attributes: map[string]string{"provider": "gemini-web2api-plus", "account_id": "acc1@example.com"}},
+				{ID: "gemini-web2api-plus-acc2.json", Provider: "gemini-web2api-plus", Status: "active", Attributes: map[string]string{"provider": "gemini-web2api-plus", "account_id": "acc2@example.com"}},
 			},
 		})
 		res, err := p.HandleMethod(pluginabi.MethodSchedulerPick, schedReq)
@@ -1013,22 +1014,22 @@ func TestGIFRoutingHighDemandSchedulingAndManagementStats(t *testing.T) {
 		}
 		return res.(pluginapi.SchedulerPickResponse).AuthID
 	}
-	if got := pick("gemini-4-carbon"); got != "gemini-web2api-acc1.json" {
+	if got := pick("gemini-4-carbon"); got != "gemini-web2api-plus-acc1.json" {
 		t.Fatalf("expected acc1 before high-demand mark, got %s", got)
 	}
 	rt.Pool.ReportFailure("acc1@example.com", "gemini-4-carbon", &gemini.ModelMismatchError{HighDemand: true})
-	if got := pick("gemini-4-carbon"); got != "gemini-web2api-acc2.json" {
+	if got := pick("gemini-4-carbon"); got != "gemini-web2api-plus-acc2.json" {
 		t.Fatalf("expected scheduler.pick to avoid high-demand acc1 and pick acc2, got %s", got)
 	}
 	// Other models unaffected by acc1's gemini-4-carbon high-demand mark must still prefer acc1 under fill-first.
-	if got := pick("gemini-3.8-flash"); got != "gemini-web2api-acc1.json" {
+	if got := pick("gemini-3.8-flash"); got != "gemini-web2api-plus-acc1.json" {
 		t.Fatalf("expected acc1 to remain preferred for unaffected model, got %s", got)
 	}
 
 	// 3. Verify management stats, usage-refresh, status request_stats, and upgraded WebUI markers.
 	statsReq, _ := json.Marshal(pluginapi.ManagementRequest{
 		Method: http.MethodGet,
-		Path:   "/v0/management/gemini-web2api/stats",
+		Path:   "/v0/management/gemini-web2api-plus/stats",
 	})
 	statsRes, err := p.HandleMethod(pluginabi.MethodManagementHandle, statsReq)
 	if err != nil {
@@ -1041,7 +1042,7 @@ func TestGIFRoutingHighDemandSchedulingAndManagementStats(t *testing.T) {
 
 	statusReq, _ := json.Marshal(pluginapi.ManagementRequest{
 		Method: http.MethodGet,
-		Path:   "/v0/management/gemini-web2api/status",
+		Path:   "/v0/management/gemini-web2api-plus/status",
 	})
 	statusRes, err := p.HandleMethod(pluginabi.MethodManagementHandle, statusReq)
 	if err != nil {
@@ -1054,7 +1055,7 @@ func TestGIFRoutingHighDemandSchedulingAndManagementStats(t *testing.T) {
 
 	uiReq, _ := json.Marshal(pluginapi.ManagementRequest{
 		Method: http.MethodGet,
-		Path:   "/v0/resource/plugins/gemini-web2api/accounts",
+		Path:   "/v0/resource/plugins/gemini-web2api-plus/accounts",
 	})
 	uiRes, err := p.HandleMethod(pluginabi.MethodManagementHandle, uiReq)
 	if err != nil {
@@ -1089,7 +1090,7 @@ func TestEmbeddedMCPListenerAndManagementRoute(t *testing.T) {
 	// 1. Check status reports live MCP endpoint
 	statusReq, _ := json.Marshal(pluginapi.ManagementRequest{
 		Method: http.MethodGet,
-		Path:   "/v0/management/gemini-web2api/status",
+		Path:   "/v0/management/gemini-web2api-plus/status",
 	})
 	statusRes, err := p.HandleMethod(pluginabi.MethodManagementHandle, statusReq)
 	if err != nil {
@@ -1155,10 +1156,10 @@ func TestEmbeddedMCPListenerAndManagementRoute(t *testing.T) {
 		}
 	}
 
-	// 4. Management MCP route (/v0/management/gemini-web2api/mcp) must also respond cleanly
+	// 4. Management MCP route (/v0/management/gemini-web2api-plus/mcp) must also respond cleanly
 	mgmtMCPReq, _ := json.Marshal(pluginapi.ManagementRequest{
 		Method: http.MethodPost,
-		Path:   "/v0/management/gemini-web2api/mcp",
+		Path:   "/v0/management/gemini-web2api-plus/mcp",
 		Body:   []byte(`{"jsonrpc":"2.0","id":3,"method":"tools/list"}`),
 	})
 	mgmtMCPRes, err := p.HandleMethod(pluginabi.MethodManagementHandle, mgmtMCPReq)
@@ -1179,7 +1180,7 @@ func TestBuiltDynamicLibraryExists(t *testing.T) {
 	case "windows":
 		ext = ".dll"
 	}
-	libPath := filepath.Join("..", "..", "dist", "plugins", runtime.GOOS, runtime.GOARCH, "gemini-web2api"+ext)
+	libPath := filepath.Join("..", "..", "dist", "plugins", runtime.GOOS, runtime.GOARCH, "gemini-web2api-plus"+ext)
 	info, err := os.Stat(libPath)
 	if err != nil {
 		t.Skipf("shared library not found at %s: %v", libPath, err)

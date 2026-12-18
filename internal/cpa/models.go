@@ -94,11 +94,11 @@ func (p *Plugin) handleModelRoute(raw []byte) (any, error) {
 
 	prefix := strings.TrimSpace(p.Config().ModelPrefix)
 	if prefix == "" {
-		prefix = "gemini-web/"
+		prefix = "gemini-web-plus/"
 	}
 
 	lowerModel := strings.ToLower(model)
-	for _, pfx := range []string{strings.ToLower(prefix), "gemini-web/", "gemini-web2api/"} {
+	for _, pfx := range []string{strings.ToLower(prefix), "gemini-web-plus/", "gemini-web2api-plus/"} {
 		if pfx != "" && strings.HasPrefix(lowerModel, pfx) {
 			clean := strings.TrimSpace(model[len(pfx):])
 			if clean == "" {
@@ -109,7 +109,7 @@ func (p *Plugin) handleModelRoute(raw []byte) (any, error) {
 				TargetKind:  pluginapi.ModelRouteTargetSelf,
 				Target:      PluginID,
 				TargetModel: clean,
-				Reason:      "routed prefixed Gemini Web model to gemini-web2api",
+				Reason:      "routed prefixed Gemini Web model to gemini-web2api-plus",
 			}, nil
 		}
 	}
@@ -129,7 +129,7 @@ func (p *Plugin) handleModelRoute(raw []byte) (any, error) {
 				TargetKind:  pluginapi.ModelRouteTargetSelf,
 				Target:      PluginID,
 				TargetModel: model,
-				Reason:      "routed Gemini Web model to gemini-web2api",
+				Reason:      "routed Gemini Web model to gemini-web2api-plus",
 			}, nil
 		}
 	}
@@ -167,7 +167,7 @@ func (p *Plugin) isKnownModel(modelID string) bool {
 func StripModelPrefix(model string, configuredPrefix string) string {
 	trimmed := strings.TrimSpace(model)
 	lower := strings.ToLower(trimmed)
-	for _, pfx := range []string{strings.ToLower(strings.TrimSpace(configuredPrefix)), "gemini-web/", "gemini-web2api/"} {
+	for _, pfx := range []string{strings.ToLower(strings.TrimSpace(configuredPrefix)), "gemini-web-plus/", "gemini-web2api-plus/"} {
 		if pfx != "" && strings.HasPrefix(lower, pfx) {
 			return strings.TrimSpace(trimmed[len(pfx):])
 		}

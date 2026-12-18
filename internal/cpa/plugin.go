@@ -63,7 +63,7 @@ func (p *Plugin) SetHostCall(fn HostCallFunc) {
 
 func (p *Plugin) Runtime() (*app.PluginRuntime, error) {
 	if p.serviceStopped.Load() {
-		return nil, pluginabi.NewError("service_stopped", "gemini-web2api service is currently stopped", 503)
+		return nil, pluginabi.NewError("service_stopped", "gemini-web2api-plus service is currently stopped", 503)
 	}
 	p.mu.RLock()
 	rt := p.runtime
@@ -208,15 +208,16 @@ func (p *Plugin) handleRegister(raw []byte) (any, error) {
 		SchemaVersion: pluginabi.SchemaVersion,
 		Metadata: pluginapi.Metadata{
 			Name:             PluginID,
-			Version:          PluginVersion,
-			Author:           "jianli9158 (Upstream: Mag1cFall)",
-			GitHubRepository: "https://github.com/jianli9158/cpa-plugin-gemini-web2api",
+			Version:          app.Version(),
+			Author:           "rapro-lab (Upstream: Mag1cFall & jianli9158)",
+			GitHubRepository: "https://github.com/rapro-lab/cpa-plugin-gemini-web2api-plus",
+			Logo:             "https://raw.githubusercontent.com/rapro-lab/cpa-plugin-gemini-web2api-plus/main/logo.png",
 			ConfigFields: []pluginapi.ConfigField{
 				{
 					Name:        "data_dir",
 					Type:        pluginapi.ConfigFieldTypeString,
-					Default:     "~/.gemini-web2api",
-					Description: "Directory storing Gemini Web accounts, SQLite request ledger, and cooldowns",
+					Default:     "~/.gemini-web2api-plus",
+					Description: "Directory storing Gemini Web Plus accounts, SQLite request ledger, and cooldowns",
 				},
 				{
 					Name:        "proxy",
@@ -398,7 +399,7 @@ func (p *Plugin) applyConfig(configYAML []byte) error {
 			_ = p.SyncAccountIDToHostAuth("", accountID)
 		})
 		rt.Accounts.SetOnSessionExpired(func(accountID string, authErr error) {
-			msg := fmt.Sprintf("Gemini Web account %s session expired and requires re-login via the Gemini-Web2API console", accountID)
+			msg := fmt.Sprintf("Gemini Web account %s session expired and requires re-login via the Gemini-Web2API Plus console", accountID)
 			fields := map[string]string{
 				"plugin":     PluginID,
 				"account_id": accountID,

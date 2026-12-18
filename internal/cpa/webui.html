@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Gemini-Web2API Plugin Console · CLIProxyAPI</title>
+<title>Gemini-Web2API Plus Console · CLIProxyAPI</title>
 <style>
   :root {
     --bg-base: #060913;
@@ -580,7 +580,7 @@
   <header class="top-header">
     <div>
       <div class="brand-row">
-        <h1>Gemini-Web2API Plugin Console</h1>
+        <h1>Gemini-Web2API Plus Console</h1>
         <span id="stateBadge" class="badge"><span class="status-dot"></span>Loading</span>
         <span id="routingBadge" class="badge">Routing: -</span>
         <span id="mcpBadge" class="badge" style="display:none; cursor:pointer;" onclick="copyMcpUrl()" title="Click to copy MCP Streamable HTTP endpoint">MCP: -</span>
@@ -843,7 +843,7 @@ function getKey() {
   if (urlKey && urlKey.trim()) {
     const cleanKey = urlKey.trim();
     input.value = cleanKey;
-    localStorage.setItem('cpa_gemini_web2api_key', cleanKey);
+    localStorage.setItem('cpa_gemini_web2api_plus_key', cleanKey);
     params.delete('key');
     params.delete('management_key');
     params.delete('token');
@@ -852,7 +852,7 @@ function getKey() {
     updateKeyBadge();
     return cleanKey;
   }
-  const candidates = ['cpa_gemini_web2api_key', 'cpa_aistudio2api_key', 'management_key', 'cpa-management-key', 'secret-key', 'secretKey', 'managementKey', 'apiKey', 'token'];
+  const candidates = ['cpa_gemini_web2api_plus_key', 'cpa_gemini_web2api_key', 'cpa_aistudio2api_key', 'management_key', 'cpa-management-key', 'secret-key', 'secretKey', 'managementKey', 'apiKey', 'token'];
   const stores = [localStorage, sessionStorage];
   try {
     if (window.parent && window.parent !== window && window.parent.location.origin === window.location.origin && window.parent.localStorage) {
@@ -878,11 +878,11 @@ function getKey() {
 function saveKeyAndReload() {
   const k = document.getElementById('mgmtKey').value.trim();
   if (k) {
-    localStorage.setItem('cpa_gemini_web2api_key', k);
+    localStorage.setItem('cpa_gemini_web2api_plus_key', k);
     if (lastRejectedKey === k) lastRejectedKey = null;
     showToast('Management key saved; loading status...', false);
   } else {
-    localStorage.removeItem('cpa_gemini_web2api_key');
+    localStorage.removeItem('cpa_gemini_web2api_plus_key');
     lastRejectedKey = null;
     showToast('Saved management key cleared', false);
   }
@@ -954,7 +954,7 @@ async function loadStatus() {
     return;
   }
   try {
-    const data = await apiCall('/v0/management/gemini-web2api/status');
+    const data = await apiCall('/v0/management/gemini-web2api-plus/status');
     const st = data.status || {};
     const counts = st.accounts || {};
     const state = (st.state || 'STOPPED').toUpperCase();
@@ -1282,7 +1282,7 @@ async function saveAccountProxy(accountId, overrideProxy) {
   }
   try {
     showToast('Updating proxy for account ' + accountId + '...', false);
-    await apiCall('/v0/management/gemini-web2api/accounts/update', 'POST', {
+    await apiCall('/v0/management/gemini-web2api-plus/accounts/update', 'POST', {
       account_id: accountId,
       proxy: proxy
     });
@@ -1307,8 +1307,8 @@ async function toggleService() {
 
 async function startService() {
   try {
-    showToast('Starting Gemini-Web2API service...', false);
-    await apiCall('/v0/management/gemini-web2api/service/start', 'POST', {});
+    showToast('Starting Gemini-Web2API Plus service...', false);
+    await apiCall('/v0/management/gemini-web2api-plus/service/start', 'POST', {});
     showToast('Service started', false);
     await loadStatus();
     loadLogs();
@@ -1320,7 +1320,7 @@ async function startService() {
 
 async function stopService() {
   try {
-    await apiCall('/v0/management/gemini-web2api/service/stop', 'POST', {});
+    await apiCall('/v0/management/gemini-web2api-plus/service/stop', 'POST', {});
     showToast('Service stopped', false);
     await loadStatus();
   } catch (e) {
@@ -1332,7 +1332,7 @@ async function stopService() {
 async function relaunchGuestSession() {
   try {
     showToast('Initializing/relaunching guest session...', false);
-    await apiCall('/v0/management/gemini-web2api/guest/relaunch', 'POST', {});
+    await apiCall('/v0/management/gemini-web2api-plus/guest/relaunch', 'POST', {});
     showToast('Guest session relaunched', false);
     await loadStatus();
     loadLogs();
@@ -1343,7 +1343,7 @@ async function relaunchGuestSession() {
 
 async function stopGuestSession() {
   try {
-    await apiCall('/v0/management/gemini-web2api/guest/stop', 'POST', {});
+    await apiCall('/v0/management/gemini-web2api-plus/guest/stop', 'POST', {});
     showToast('Guest session stopped', false);
     await loadStatus();
     loadLogs();
@@ -1362,7 +1362,7 @@ async function loginWithChromeBrowser() {
   }
   try {
     showToast('Isolated local Chrome window launched. Sign in to Google and open Gemini Web; it will close automatically when done...', false);
-    const res = await apiCall('/v0/management/gemini-web2api/accounts/login-browser', 'POST', { proxy });
+    const res = await apiCall('/v0/management/gemini-web2api-plus/accounts/login-browser', 'POST', { proxy });
     const accId = res.account ? res.account.id : '';
     showToast('Chrome login succeeded; imported account: ' + accId, false);
     await loadStatus();
@@ -1380,7 +1380,7 @@ async function loginWithChromeBrowser() {
 async function reloginAccount(id) {
   try {
     showToast('Launched isolated local Chrome window for account ' + id + '. Complete sign-in with that Google account (saved proxy/settings will be preserved)...', false);
-    const res = await apiCall('/v0/management/gemini-web2api/accounts/relogin', 'POST', { account_id: id });
+    const res = await apiCall('/v0/management/gemini-web2api-plus/accounts/relogin', 'POST', { account_id: id });
     showToast('Account ' + (res.account ? res.account.id : id) + ' re-authenticated successfully!', false);
     await loadStatus();
     loadLogs();
@@ -1395,7 +1395,7 @@ async function refreshAllUsage(btn) {
     btn.textContent = 'Refreshing...';
   }
   try {
-    await apiCall('/v0/management/gemini-web2api/accounts/usage-refresh', 'POST', {});
+    await apiCall('/v0/management/gemini-web2api-plus/accounts/usage-refresh', 'POST', {});
     showToast('Refreshed 5h / weekly usage quotas across accounts', false);
     await loadStatus();
   } catch (e) {
@@ -1414,7 +1414,7 @@ async function probeAccountProxy(accountId, btn) {
     btn.textContent = '...';
   }
   try {
-    const res = await apiCall('/v0/management/gemini-web2api/proxies/probe', 'POST', { account_id: accountId });
+    const res = await apiCall('/v0/management/gemini-web2api-plus/proxies/probe', 'POST', { account_id: accountId });
     proxyProbeResults[accountId] = res;
     if (res.ok) {
       showToast('Proxy OK for ' + accountId + ' (' + res.latency_ms + 'ms' + (res.exit_ip ? ', IP ' + res.exit_ip : '') + ')', false);
@@ -1440,7 +1440,7 @@ async function probeGlobalProxy(btn) {
     btn.textContent = 'Testing...';
   }
   try {
-    const res = await apiCall('/v0/management/gemini-web2api/proxies/probe', 'POST', {});
+    const res = await apiCall('/v0/management/gemini-web2api-plus/proxies/probe', 'POST', {});
     if (res.ok) {
       showToast('Global egress (' + (res.proxy || 'direct') + ') OK · ' + res.latency_ms + 'ms' + (res.exit_ip ? ' · IP ' + res.exit_ip : ''), false);
     } else if (res.captcha) {
@@ -1468,7 +1468,7 @@ function formatCompactNumber(n) {
 async function loadStats() {
   if (!getKey()) return;
   try {
-    const data = await apiCall('/v0/management/gemini-web2api/stats');
+    const data = await apiCall('/v0/management/gemini-web2api-plus/stats');
     const totals = data.totals || {};
     const recent = data.recent || {};
     const records = data.records || [];
@@ -1527,7 +1527,7 @@ async function importCookieAccount() {
   const authUser = parseInt(document.getElementById('accAuthUser').value || '0', 10);
   try {
     showToast('Validating Cookie and importing account...', false);
-    const res = await apiCall('/v0/management/gemini-web2api/accounts', 'POST', {
+    const res = await apiCall('/v0/management/gemini-web2api-plus/accounts', 'POST', {
       label, proxy, auth_user: authUser, cookies
     });
     document.getElementById('accCookies').value = '';
@@ -1542,7 +1542,7 @@ async function importCookieAccount() {
 async function refreshAccount(id) {
   try {
     showToast('Re-validating session and model catalog for account ' + id + '...', false);
-    const res = await apiCall('/v0/management/gemini-web2api/accounts/refresh', 'POST', { account_id: id });
+    const res = await apiCall('/v0/management/gemini-web2api-plus/accounts/refresh', 'POST', { account_id: id });
     showToast('Validated successfully (' + (res.models_count || 0) + ' models)', false);
     loadStatus();
     loadLogs();
@@ -1553,7 +1553,7 @@ async function refreshAccount(id) {
 
 async function toggleAccount(id, enabled) {
   try {
-    await apiCall('/v0/management/gemini-web2api/accounts/update', 'POST', {
+    await apiCall('/v0/management/gemini-web2api-plus/accounts/update', 'POST', {
       account_id: id, enabled
     });
     loadStatus();
@@ -1565,7 +1565,7 @@ async function toggleAccount(id, enabled) {
 async function deleteAccount(id) {
   if (!confirm('Delete account ' + id + '?')) return;
   try {
-    await apiCall('/v0/management/gemini-web2api/accounts/delete', 'POST', { account_id: id });
+    await apiCall('/v0/management/gemini-web2api-plus/accounts/delete', 'POST', { account_id: id });
     showToast('Deleted account ' + id, false);
     loadStatus();
   } catch (e) {
@@ -1575,7 +1575,7 @@ async function deleteAccount(id) {
 
 async function syncAuthFiles() {
   try {
-    const res = await apiCall('/v0/management/gemini-web2api/accounts/sync-auth', 'POST', {});
+    const res = await apiCall('/v0/management/gemini-web2api-plus/accounts/sync-auth', 'POST', {});
     showToast('Synced ' + (res.synced || 0) + ' account(s) to CLIProxyAPI auth directory', false);
   } catch (e) {
     showToast('Sync failed: ' + e.message, true);
@@ -1600,7 +1600,7 @@ async function clearCooldowns(accountId, scope = '') {
     return;
   }
   try {
-    await apiCall('/v0/management/gemini-web2api/cooldowns/clear', 'POST', {
+    await apiCall('/v0/management/gemini-web2api-plus/cooldowns/clear', 'POST', {
       account_id: accountId,
       scope: scope || ''
     });
@@ -1628,7 +1628,7 @@ async function loadLogs() {
     return;
   }
   try {
-    const res = await apiCall('/v0/management/gemini-web2api/logs');
+    const res = await apiCall('/v0/management/gemini-web2api-plus/logs');
     const logs = res.logs || [];
     const box = document.getElementById('logsBox');
     if (!logs.length) {

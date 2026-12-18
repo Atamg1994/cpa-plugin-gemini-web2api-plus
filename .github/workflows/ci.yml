@@ -45,4 +45,4 @@ jobs:
         env:
           CGO_ENABLED: "1"
         run: |
-          go build -trimpath -ldflags="-s -w" -buildmode=c-shared -o "gemini-web2api${{ matrix.ext }}" ./cmd/gemini-web2api-plugin
+          go build -trimpath -ldflags="-s -w" -buildmode=c-shared -o "gemini-web2api-plus${{ matrix.ext }}" ./cmd/gemini-web2api-plugin
