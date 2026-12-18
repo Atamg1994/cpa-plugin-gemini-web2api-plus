@@ -128,6 +128,7 @@ type AccountStatus struct {
 	CooldownUntil    *time.Time        `json:"cooldown_until,omitempty"`
 	CooldownReason   string            `json:"cooldown_reason,omitempty"`
 	ModelCooldowns   []ModelCooldown   `json:"model_cooldowns,omitempty"`
+	AvoidedModels    []string          `json:"avoided_models,omitempty"`
 	ConsecutiveFails int               `json:"consecutive_failures"`
 	LastError        string            `json:"last_error,omitempty"`
 	LastErrorAt      *time.Time        `json:"last_error_at,omitempty"`
@@ -1442,6 +1443,12 @@ func (e *accountEntry) status(now time.Time) AccountStatus {
 		}
 	}
 	sort.Slice(status.ModelCooldowns, func(i, j int) bool { return status.ModelCooldowns[i].Model < status.ModelCooldowns[j].Model })
+	for model, until := range e.modelAvoidUntil {
+		if now.Before(until) {
+			status.AvoidedModels = append(status.AvoidedModels, model)
+		}
+	}
+	sort.Strings(status.AvoidedModels)
 	if e.Client != nil {
 		status.Pending = e.Client.Pending()
 		if e.State != StateInitializing && e.State != StateDisabled {

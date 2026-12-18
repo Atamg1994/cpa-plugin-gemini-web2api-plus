@@ -378,6 +378,27 @@ func (p *Plugin) applyConfig(configYAML []byte) error {
 			p.mu.Unlock()
 			return err
 		}
+		rt.Accounts.SetOnCredentialsUpdated(func(accountID string) {
+			if p.serviceStopped.Load() || !boolOrDefault(p.Config().SyncAuthFiles, true) {
+				return
+			}
+			_ = p.SyncAccountIDToHostAuth("", accountID)
+		})
+		rt.Accounts.SetOnSessionExpired(func(accountID string, authErr error) {
+			msg := fmt.Sprintf("Gemini Web account %s session expired and requires re-login via the Gemini-Web2API console", accountID)
+			fields := map[string]string{
+				"plugin":     PluginID,
+				"account_id": accountID,
+				"state":      "auth_required",
+			}
+			if authErr != nil {
+				fields["error"] = authErr.Error()
+			}
+			p.logHost("", "warn", msg, fields)
+			if !p.serviceStopped.Load() && boolOrDefault(p.Config().SyncAuthFiles, true) {
+				_ = p.SyncAccountIDToHostAuth("", accountID)
+			}
+		})
 		p.runtime = rt
 		created = true
 	}

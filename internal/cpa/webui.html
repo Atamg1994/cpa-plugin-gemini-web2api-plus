@@ -179,7 +179,17 @@
     transform: translateY(-1px);
   }
   button:active:not(:disabled) { transform: translateY(0); }
+  button:focus-visible {
+    outline: 2px solid #93c5fd;
+    outline-offset: 2px;
+  }
   button:disabled { opacity: 0.55; cursor: not-allowed; }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
 
   button.secondary {
     background: rgba(51, 65, 85, 0.48);
@@ -423,6 +433,90 @@
     flex-wrap: nowrap;
   }
 
+  .usage-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 148px;
+  }
+  .usage-row {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .usage-row-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+    font-size: 11px;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+  .usage-row-meta {
+    font-size: 10px;
+    color: var(--muted);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .usage-bar-track {
+    width: 100%;
+    height: 6px;
+    border-radius: 999px;
+    background: rgba(148, 163, 184, 0.16);
+    overflow: hidden;
+  }
+  .usage-bar-fill {
+    height: 100%;
+    border-radius: 999px;
+    transition: width 0.22s ease;
+  }
+  .usage-bar-fill.ok { background: linear-gradient(90deg, #10b981, #34d399); }
+  .usage-bar-fill.warn { background: linear-gradient(90deg, #f59e0b, #fbbf24); }
+  .usage-bar-fill.danger { background: linear-gradient(90deg, #ef4444, #f87171); }
+
+  .probe-result {
+    margin-top: 4px;
+    font-size: 11px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    line-height: 1.35;
+  }
+  .probe-result.ok { color: #34d399; }
+  .probe-result.warn { color: #fbbf24; }
+  .probe-result.err { color: #f87171; }
+
+  .kpi-strip {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 12px;
+    margin-bottom: 14px;
+  }
+  @media (max-width: 820px) {
+    .kpi-strip { grid-template-columns: repeat(2, 1fr); }
+  }
+  .kpi-item {
+    background: var(--glass-bg-subtle);
+    border: 1px solid var(--glass-border);
+    border-radius: 10px;
+    padding: 10px 14px;
+  }
+  .kpi-label {
+    font-size: 11px;
+    color: var(--muted);
+    margin-bottom: 4px;
+  }
+  .kpi-val {
+    font-size: 18px;
+    font-weight: 700;
+    color: #fff;
+    font-variant-numeric: tabular-nums;
+  }
+  .kpi-sub {
+    font-size: 11px;
+    color: var(--text-secondary);
+    margin-top: 2px;
+    font-variant-numeric: tabular-nums;
+  }
+
   .logs {
     background: rgba(6, 9, 18, 0.72);
     border: 1px solid var(--glass-border);
@@ -488,12 +582,13 @@
       <div class="brand-row">
         <h1>Gemini-Web2API Plugin Console</h1>
         <span id="stateBadge" class="badge"><span class="status-dot"></span>Loading</span>
+        <span id="routingBadge" class="badge">Routing: -</span>
         <span id="guestBadge" class="badge accent">Guest Session: Checking</span>
         <button id="guestRelaunchBtn" class="secondary sm" onclick="relaunchGuestSession()" style="padding:3px 9px; font-size:11px;">Relaunch Guest</button>
         <button id="guestStopBtn" class="secondary sm" onclick="stopGuestSession()" style="padding:3px 9px; font-size:11px;">Stop Guest</button>
       </div>
       <div class="subtitle">
-        Google Gemini Web (gemini.google.com) · Chrome TLS fingerprint &amp; automatic Cookie/OAuth rotation · Native OpenAI / Responses / Claude / Gemini / Imagen / Veo
+        Google Gemini Web (gemini.google.com) · Chrome 142–158 TLS fingerprint, IPv4 /sorry fallback &amp; automatic Cookie rotation · Native OpenAI / Responses / Claude / Gemini / GIF / Veo
       </div>
     </div>
     <div class="auth-bar">
@@ -530,7 +625,7 @@
         <span>Discovered Gemini Models</span>
       </div>
       <div class="stat-value" id="statModels">0</div>
-      <div class="stat-footer">Includes Nano Banana 2, Veo, Deep Research, etc.</div>
+      <div class="stat-footer">Includes Nano Banana 2, GIF, Veo, Deep Research</div>
     </div>
 
     <div class="glass-card stat-card">
@@ -597,11 +692,15 @@
 
   <div class="glass-card">
     <div class="section-header">
-      <div style="display:flex; align-items:center; gap:10px;">
+      <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
         <h2 class="section-title">Account Pool &amp; Session Status</h2>
         <span id="accountPoolBadge" class="badge">0 accounts</span>
       </div>
-      <button class="secondary sm" onclick="loadStatus()">Refresh List</button>
+      <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+        <button id="globalProbeBtn" class="secondary sm" onclick="probeGlobalProxy(this)">Test Global Proxy</button>
+        <button id="refreshUsageBtn" class="secondary sm" onclick="refreshAllUsage(this)">Refresh Quotas</button>
+        <button class="secondary sm" onclick="loadStatus()">Refresh List</button>
+      </div>
     </div>
     <div class="table-wrap">
       <table>
@@ -611,13 +710,64 @@
             <th>Status</th>
             <th>Source / Tier</th>
             <th>Models (Context)</th>
-            <th>Per-Account Proxy (Editable)</th>
+            <th>Quota (5h / Weekly)</th>
+            <th>Per-Account Proxy</th>
             <th>Cooldown End / Status Details</th>
             <th>Actions</th>
           </tr>
         </thead>
         <tbody id="accountsBody">
-          <tr><td colspan="7" style="color:var(--muted); text-align:center; padding:24px;">No account data yet</td></tr>
+          <tr><td colspan="8" style="color:var(--muted); text-align:center; padding:24px;">No account data yet</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="glass-card">
+    <div class="section-header">
+      <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+        <h2 class="section-title">Request Activity (Last 24h)</h2>
+        <span id="statsWindowBadge" class="badge">SQLite requestdb</span>
+      </div>
+      <button class="secondary sm" onclick="loadStats()">Refresh Stats</button>
+    </div>
+    <div class="kpi-strip">
+      <div class="kpi-item">
+        <div class="kpi-label">Total Requests (24h)</div>
+        <div class="kpi-val" id="kpiTotalReq">0</div>
+        <div class="kpi-sub" id="kpiRecentReq">Last 5m: 0 req</div>
+      </div>
+      <div class="kpi-item">
+        <div class="kpi-label">Success Rate</div>
+        <div class="kpi-val" id="kpiSuccessRate">-</div>
+        <div class="kpi-sub" id="kpiSucceededCount">0 succeeded</div>
+      </div>
+      <div class="kpi-item">
+        <div class="kpi-label">Errors / Rate Limits</div>
+        <div class="kpi-val" id="kpiErrors">0 / 0</div>
+        <div class="kpi-sub" id="kpiCanceled">0 canceled</div>
+      </div>
+      <div class="kpi-item">
+        <div class="kpi-label">Avg First Event / Tokens</div>
+        <div class="kpi-val" id="kpiAvgTTFT">-</div>
+        <div class="kpi-sub" id="kpiTokens">0 tokens</div>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Time</th>
+            <th>Model</th>
+            <th>Account</th>
+            <th>Status</th>
+            <th>TTFT / Total</th>
+            <th>Tokens</th>
+            <th>Error / Mode</th>
+          </tr>
+        </thead>
+        <tbody id="recentRequestsBody">
+          <tr><td colspan="7" style="color:var(--muted); text-align:center; padding:20px;">No recorded requests in the last 24h</td></tr>
         </tbody>
       </table>
     </div>
@@ -652,6 +802,7 @@
 let lastRejectedKey = null;
 let latestAccounts = [];
 let latestCooldowns = [];
+let proxyProbeResults = {};
 let editingProxyAccountId = null;
 let editingProxyDraft = '';
 let toastTimer = null;
@@ -736,6 +887,7 @@ function saveKeyAndReload() {
   }
   updateKeyBadge();
   loadStatus();
+  loadStats();
   loadLogs();
 }
 
@@ -796,7 +948,7 @@ async function loadStatus() {
     }
     const tbody = document.getElementById('accountsBody');
     if (tbody) {
-      tbody.innerHTML = '<tr><td colspan="7" style="color:var(--muted); text-align:center; padding:26px;">Enter the CPA management key in the top-right and click "Save Key" to load accounts and status</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="8" style="color:var(--muted); text-align:center; padding:26px;">Enter the CPA management key in the top-right and click "Save Key" to load accounts and status</td></tr>';
     }
     return;
   }
@@ -831,6 +983,12 @@ async function loadStatus() {
       const gState = st.guest_state || 'disabled';
       guestBadge.textContent = 'Guest Session: ' + gState;
       guestBadge.className = 'badge ' + (gState === 'ready' ? 'success' : 'accent');
+    }
+    const routingBadge = document.getElementById('routingBadge');
+    if (routingBadge) {
+      const strat = st.routing_strategy || 'round-robin';
+      routingBadge.textContent = 'Routing: ' + strat;
+      routingBadge.className = 'badge ' + (strat === 'least-used' ? 'accent' : '');
     }
 
     document.getElementById('statAccounts').textContent = (counts.ready || 0) + ' / ' + (counts.total || 0);
@@ -902,10 +1060,31 @@ function formatCooldownRemaining(untilStr) {
   return s + 's left';
 }
 
+function renderUsageCell(usage) {
+  if (!usage || (!usage.current && !usage.weekly)) {
+    return '<span style="color:var(--muted); font-size:12px;">N/A</span>';
+  }
+  const renderBar = (label, win) => {
+    if (!win) return '';
+    const resetDate = win.reset_at ? new Date(win.reset_at) : null;
+    const expired = resetDate && !isNaN(resetDate.getTime()) && resetDate.getTime() <= Date.now();
+    const rawPct = expired ? 0 : Math.max(0, Math.min(100, Math.round((win.used_ratio || 0) * 100)));
+    const cls = rawPct >= 90 ? 'danger' : (rawPct >= 65 ? 'warn' : 'ok');
+    const resetSpan = (!expired && win.reset_at)
+      ? '<span class="usage-row-meta" data-until="' + escapeHtml(win.reset_at) + '">' + escapeHtml(formatCooldownRemaining(win.reset_at)) + '</span>'
+      : '';
+    return '<div class="usage-row">' +
+      '<div class="usage-row-head"><span><strong>' + label + ':</strong> ' + rawPct + '%</span>' + resetSpan + '</div>' +
+      '<div class="usage-bar-track"><div class="usage-bar-fill ' + cls + '" style="width:' + rawPct + '%;"></div></div>' +
+    '</div>';
+  };
+  return '<div class="usage-stack">' + renderBar('5h', usage.current) + renderBar('7d', usage.weekly) + '</div>';
+}
+
 function renderAccounts(accounts, cooldowns) {
   const tbody = document.getElementById('accountsBody');
   if (!accounts.length) {
-    tbody.innerHTML = '<tr><td colspan="7" style="color:var(--muted); text-align:center; padding:26px;">No imported accounts yet (Guest session can still be used automatically). Use "Launch Local Chrome Incognito Login" or paste a Cookie above.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="8" style="color:var(--muted); text-align:center; padding:26px;">No imported accounts yet (Guest session can still be used automatically). Use "Launch Local Chrome Incognito Login" or paste a Cookie above.</td></tr>';
     return;
   }
   const cdByAccount = new Map();
@@ -936,10 +1115,25 @@ function renderAccounts(accounts, cooldowns) {
       const proxyLabel = acc.proxy
         ? '<span style="color:#93c5fd; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px;">' + escapeHtml(acc.proxy) + '</span>'
         : '<span style="color:var(--muted);">Global / Direct</span>';
+      const probe = proxyProbeResults[acc.id];
+      let probeHtml = '';
+      if (probe) {
+        const pCls = probe.ok ? 'ok' : (probe.captcha ? 'warn' : 'err');
+        const pText = probe.ok
+          ? ('OK · ' + probe.latency_ms + 'ms' + (probe.exit_ip ? (' · ' + probe.exit_ip) : ''))
+          : (probe.captcha ? 'CAPTCHA /sorry blocked' : ('ERR · ' + (probe.error || 'probe failed')));
+        probeHtml = '<div class="probe-result ' + pCls + '" title="' + escapeHtml(probe.error || pText) + '">' + escapeHtml(pText) + '</div>';
+      }
       proxyCell =
-        '<div style="display:flex; align-items:center; justify-content:space-between; gap:10px; min-width:160px;">' +
-          '<div>' + proxyLabel + '</div>' +
-          '<button class="secondary sm" onclick="openEditProxy(\'' + escapeJs(acc.id) + '\', \'' + escapeJs(acc.proxy || '') + '\')">Set Proxy</button>' +
+        '<div style="display:flex; flex-direction:column; gap:4px; min-width:190px;">' +
+          '<div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">' +
+            '<div>' + proxyLabel + '</div>' +
+            '<div style="display:flex; gap:5px;">' +
+              '<button class="secondary sm" onclick="probeAccountProxy(\'' + escapeJs(acc.id) + '\', this)">Test</button>' +
+              '<button class="secondary sm" onclick="openEditProxy(\'' + escapeJs(acc.id) + '\', \'' + escapeJs(acc.proxy || '') + '\')">Set</button>' +
+            '</div>' +
+          '</div>' +
+          probeHtml +
         '</div>';
     }
 
@@ -957,6 +1151,11 @@ function renderAccounts(accounts, cooldowns) {
           '<div class="cooldown-pill-time">Ends: ' + escapeHtml(endText) + '</div>' +
           (c.reason ? '<div class="cooldown-pill-reason">' + escapeHtml(c.reason) + '</div>' : '') +
         '</div>'
+      );
+    }
+    if (Array.isArray(acc.avoided_models) && acc.avoided_models.length) {
+      detailParts.push(
+        '<div style="margin:2px 0;"><span class="badge warning" style="font-size:10px;">High demand: ' + escapeHtml(acc.avoided_models.join(', ')) + '</span></div>'
       );
     }
     const rawMsg = acc.message || '';
@@ -979,11 +1178,12 @@ function renderAccounts(accounts, cooldowns) {
       '<td><span class="badge ' + badgeClass + '"><span class="status-dot"></span>' + escapeHtml(acc.state) + '</span></td>' +
       '<td><span class="badge ' + tierBadgeClass + '">' + escapeHtml(acc.benefit_tier || 'FREE') + '</span> <span style="font-size:11px; color:var(--muted);">' + escapeHtml(acc.source || 'cookie') + '</span></td>' +
       '<td style="font-weight:600;">' + (acc.models ? acc.models.length : 0) + escapeHtml(ctxText) + '</td>' +
+      '<td>' + renderUsageCell(acc.usage) + '</td>' +
       '<td>' + proxyCell + '</td>' +
       '<td>' + detailHtml + '</td>' +
       '<td><div style="display:flex; gap:6px; flex-wrap:nowrap; align-items:center;">' +
         clearCooldownBtn +
-        '<button class="sm" onclick="reloginAccount(\'' + escapeJs(acc.id) + '\', \'' + escapeJs(acc.proxy || '') + '\')">Relogin</button>' +
+        '<button class="sm" onclick="reloginAccount(\'' + escapeJs(acc.id) + '\')">Relogin</button>' +
         '<button class="secondary sm" onclick="refreshAccount(\'' + escapeJs(acc.id) + '\')">Refresh</button>' +
         '<button class="secondary sm" onclick="toggleAccount(\'' + escapeJs(acc.id) + '\', ' + (!acc.enabled) + ')">' + (acc.enabled ? 'Disable' : 'Enable') + '</button>' +
         '<button class="danger sm" onclick="deleteAccount(\'' + escapeJs(acc.id) + '\')">Delete</button>' +
@@ -1159,16 +1359,142 @@ async function loginWithChromeBrowser() {
   }
 }
 
-async function reloginAccount(id, proxy) {
+async function reloginAccount(id) {
   try {
-    showToast('Launched isolated local Chrome window for account ' + id + '. Complete sign-in with that Google account...', false);
-    const res = await apiCall('/v0/management/gemini-web2api/accounts/relogin', 'POST', { account_id: id, proxy: proxy || '' });
+    showToast('Launched isolated local Chrome window for account ' + id + '. Complete sign-in with that Google account (saved proxy/settings will be preserved)...', false);
+    const res = await apiCall('/v0/management/gemini-web2api/accounts/relogin', 'POST', { account_id: id });
     showToast('Account ' + (res.account ? res.account.id : id) + ' re-authenticated successfully!', false);
     await loadStatus();
     loadLogs();
   } catch (e) {
     showToast('Relogin failed: ' + e.message, true);
   }
+}
+
+async function refreshAllUsage(btn) {
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Refreshing...';
+  }
+  try {
+    await apiCall('/v0/management/gemini-web2api/accounts/usage-refresh', 'POST', {});
+    showToast('Refreshed 5h / weekly usage quotas across accounts', false);
+    await loadStatus();
+  } catch (e) {
+    showToast('Quota refresh failed: ' + e.message, true);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = 'Refresh Quotas';
+    }
+  }
+}
+
+async function probeAccountProxy(accountId, btn) {
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '...';
+  }
+  try {
+    const res = await apiCall('/v0/management/gemini-web2api/proxies/probe', 'POST', { account_id: accountId });
+    proxyProbeResults[accountId] = res;
+    if (res.ok) {
+      showToast('Proxy OK for ' + accountId + ' (' + res.latency_ms + 'ms' + (res.exit_ip ? ', IP ' + res.exit_ip : '') + ')', false);
+    } else if (res.captcha) {
+      showToast('Proxy for ' + accountId + ' hit Google /sorry CAPTCHA challenge', true);
+    } else {
+      showToast('Proxy probe failed for ' + accountId + ': ' + (res.error || 'unknown error'), true);
+    }
+    renderAccounts(latestAccounts, latestCooldowns);
+  } catch (e) {
+    showToast('Proxy probe failed: ' + e.message, true);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = 'Test';
+    }
+  }
+}
+
+async function probeGlobalProxy(btn) {
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Testing...';
+  }
+  try {
+    const res = await apiCall('/v0/management/gemini-web2api/proxies/probe', 'POST', {});
+    if (res.ok) {
+      showToast('Global egress (' + (res.proxy || 'direct') + ') OK · ' + res.latency_ms + 'ms' + (res.exit_ip ? ' · IP ' + res.exit_ip : ''), false);
+    } else if (res.captcha) {
+      showToast('Global egress (' + (res.proxy || 'direct') + ') hit Google /sorry CAPTCHA', true);
+    } else {
+      showToast('Global egress probe failed: ' + (res.error || 'unknown error'), true);
+    }
+  } catch (e) {
+    showToast('Proxy probe failed: ' + e.message, true);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = 'Test Global Proxy';
+    }
+  }
+}
+
+function formatCompactNumber(n) {
+  const v = Number(n || 0);
+  if (v >= 1000000) return (v / 1000000).toFixed(2) + 'M';
+  if (v >= 1000) return (v / 1000).toFixed(1) + 'K';
+  return String(Math.round(v));
+}
+
+async function loadStats() {
+  if (!getKey()) return;
+  try {
+    const data = await apiCall('/v0/management/gemini-web2api/stats');
+    const totals = data.totals || {};
+    const recent = data.recent || {};
+    const records = data.records || [];
+    const totalReq = totals.requests || 0;
+    const succeeded = totals.succeeded || 0;
+    const failed = totals.failed || 0;
+    const rateLimited = totals.rate_limited || 0;
+    const canceled = totals.canceled || 0;
+
+    document.getElementById('kpiTotalReq').textContent = formatCompactNumber(totalReq);
+    document.getElementById('kpiRecentReq').textContent = 'Last ' + (recent.minutes || 5) + 'm: ' + (recent.requests || 0) + ' req';
+    document.getElementById('kpiSuccessRate').textContent = totalReq > 0 ? (Math.round((succeeded / totalReq) * 1000) / 10 + '%') : '-';
+    document.getElementById('kpiSucceededCount').textContent = succeeded + ' succeeded';
+    document.getElementById('kpiErrors').textContent = failed + ' / ' + rateLimited;
+    document.getElementById('kpiCanceled').textContent = canceled + ' canceled';
+    const avgTTFT = totals.first_event && totals.first_event.avg_ms ? Math.round(totals.first_event.avg_ms) + 'ms' : '-';
+    document.getElementById('kpiAvgTTFT').textContent = avgTTFT;
+    document.getElementById('kpiTokens').textContent = formatCompactNumber(totals.total_tokens || 0) + ' tokens';
+
+    const tbody = document.getElementById('recentRequestsBody');
+    if (!tbody) return;
+    if (!records.length) {
+      tbody.innerHTML = '<tr><td colspan="7" style="color:var(--muted); text-align:center; padding:20px;">No recorded requests in the last 24h</td></tr>';
+      return;
+    }
+    tbody.innerHTML = records.map(r => {
+      const st = Number(r.status || 0);
+      const stCls = st >= 200 && st < 300 ? 'success' : (st === 429 ? 'warning' : 'danger');
+      const ttft = r.first_event_ms ? (r.first_event_ms + 'ms') : '-';
+      const dur = r.duration_ms ? (r.duration_ms + 'ms') : '-';
+      const detail = r.error
+        ? '<span style="color:#fca5a5;">' + escapeHtml(r.error) + '</span>'
+        : '<span style="color:var(--muted);">' + escapeHtml(r.continuation_mode || r.state || 'ok') + '</span>';
+      return '<tr>' +
+        '<td style="white-space:nowrap; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:11px; color:var(--muted);">' + escapeHtml(formatLogTime(r.time)) + '</td>' +
+        '<td><strong style="color:#fff;">' + escapeHtml(r.model || '-') + '</strong></td>' +
+        '<td style="font-size:12px; color:var(--text-secondary);">' + escapeHtml(r.account || '-') + '</td>' +
+        '<td><span class="badge ' + stCls + '">' + escapeHtml(st || r.state || '-') + '</span></td>' +
+        '<td style="white-space:nowrap; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px;">' + escapeHtml(ttft + ' / ' + dur) + '</td>' +
+        '<td style="font-size:12px;">' + escapeHtml(formatCompactNumber(r.total_tokens || 0)) + '</td>' +
+        '<td style="max-width:260px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px;" title="' + escapeHtml(r.error || r.continuation_mode || '') + '">' + detail + '</td>' +
+      '</tr>';
+    }).join('');
+  } catch (_) {}
 }
 
 async function importCookieAccount() {
@@ -1310,6 +1636,7 @@ function escapeJs(s) {
 
 getKey();
 loadStatus();
+loadStats();
 loadLogs();
 if (new URLSearchParams(window.location.search).get('autologin') === '1') {
   window.history.replaceState({}, '', window.location.pathname);
@@ -1325,6 +1652,7 @@ setInterval(() => {
   if (!editingProxyAccountId) {
     loadStatus();
   }
+  loadStats();
   loadLogs();
 }, 6000);
 </script>

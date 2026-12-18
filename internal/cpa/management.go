@@ -1,7 +1,9 @@
 package cpa
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -11,8 +13,10 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/app"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/auth"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/chromeauth"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/logging"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/pluginapi"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/requestdb"
 )
 
 type rpcManagementRequest struct {
@@ -115,7 +119,10 @@ func (p *Plugin) handleManagementRegister() (any, error) {
 			{Method: http.MethodPost, Path: "/v0/management/gemini-web2api/accounts/update", Description: "Update account settings (enabled, proxy)"},
 			{Method: http.MethodPost, Path: "/v0/management/gemini-web2api/accounts/delete", Description: "Delete an account"},
 			{Method: http.MethodPost, Path: "/v0/management/gemini-web2api/accounts/sync-auth", Description: "Sync all Gemini-Web2API accounts to CLIProxyAPI auths/ directory"},
+			{Method: http.MethodPost, Path: "/v0/management/gemini-web2api/accounts/usage-refresh", Description: "Refresh official 5h/weekly usage quotas across all ready accounts"},
+			{Method: http.MethodPost, Path: "/v0/management/gemini-web2api/proxies/probe", Description: "Probe connectivity, latency, exit IP, and /sorry status for a proxy or account"},
 			{Method: http.MethodPost, Path: "/v0/management/gemini-web2api/cooldowns/clear", Description: "Clear account cooldowns"},
+			{Method: http.MethodGet, Path: "/v0/management/gemini-web2api/stats", Description: "Get 24h request statistics and recent request records from SQLite store"},
 			{Method: http.MethodGet, Path: "/v0/management/gemini-web2api/models", Description: "List discovered Gemini Web models"},
 			{Method: http.MethodGet, Path: "/v0/management/gemini-web2api/logs", Description: "List recent Gemini-Web2API logs"},
 		},
@@ -143,6 +150,8 @@ type adminAccountView struct {
 	Models        []string                `json:"models"`
 	Pending       int                     `json:"pending"`
 	Message       string                  `json:"message,omitempty"`
+	Usage         *gemini.UsageInfo       `json:"usage,omitempty"`
+	AvoidedModels []string                `json:"avoided_models,omitempty"`
 	Cooldowns     []adminCooldownItemView `json:"cooldowns,omitempty"`
 }
 
@@ -288,17 +297,39 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		if len(req.Body) > 0 {
 			_ = json.Unmarshal(req.Body, &body)
 		}
-		proxy := strings.TrimSpace(body.Proxy)
-		if proxy == "" {
-			proxy = p.appCfg.ProxyURL
+		targetAccountID := strings.TrimSpace(body.AccountID)
+		explicitProxy := strings.TrimSpace(body.Proxy)
+		if strings.Contains(explicitProxy, "*****") {
+			explicitProxy = ""
+		}
+		loginProxy := explicitProxy
+		if loginProxy == "" && targetAccountID != "" {
+			if _, existingState, readErr := rt.ReadAccountStorageState(targetAccountID); readErr == nil && existingState != nil {
+				savedProxy := strings.TrimSpace(existingState.Metadata.Proxy)
+				if !strings.EqualFold(savedProxy, "direct") {
+					loginProxy = savedProxy
+				}
+			}
+		}
+		if loginProxy == "" {
+			loginProxy = p.appCfg.ProxyURL
+		}
+		if strings.EqualFold(loginProxy, "direct") {
+			loginProxy = ""
 		}
 		res, err := chromeauth.RunIncognitoLogin(p.ctx, chromeauth.IsolatedLoginRequest{
-			ProxyURL:  proxy,
-			AccountID: strings.TrimSpace(body.AccountID),
+			ProxyURL:  loginProxy,
+			AccountID: targetAccountID,
 			Timeout:   5 * time.Minute,
 		})
 		if err != nil {
 			return jsonManagementResponse(http.StatusBadRequest, map[string]any{"error": err.Error()}), nil
+		}
+		// Preserve existing account proxy/disabled metadata via auth.Inherit unless an explicit new proxy was provided.
+		if explicitProxy == "" {
+			res.StorageState.Metadata.Proxy = ""
+		} else {
+			res.StorageState.Metadata.Proxy = explicitProxy
 		}
 		stateBytes, err := json.MarshalIndent(res.StorageState, "", "  ")
 		if err != nil {
@@ -308,6 +339,8 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		if err != nil {
 			return jsonManagementResponse(http.StatusBadRequest, map[string]any{"error": err.Error()}), nil
 		}
+		_ = rt.Pool.ClearCooldown(importedID, "")
+		p.notifyHostCooldownReset(req.HostCallbackID, "", importedID, "")
 		p.serviceStopped.Store(false)
 		_ = p.SyncAccountIDToHostAuth(req.HostCallbackID, importedID)
 		return jsonManagementResponse(http.StatusOK, map[string]any{
@@ -358,6 +391,8 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		if err != nil {
 			return jsonManagementResponse(http.StatusBadRequest, map[string]any{"error": err.Error()}), nil
 		}
+		_ = rt.Pool.ClearCooldown(importedID, "")
+		p.notifyHostCooldownReset(req.HostCallbackID, "", importedID, "")
 		p.serviceStopped.Store(false)
 		_ = p.SyncAccountIDToHostAuth(req.HostCallbackID, importedID)
 		return jsonManagementResponse(http.StatusCreated, map[string]any{
@@ -465,6 +500,72 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		p.notifyHostCooldownReset(req.HostCallbackID, "", accountID, scope)
 		return jsonManagementResponse(http.StatusOK, map[string]any{"cleared": true, "account_id": accountID}), nil
 
+	case method == http.MethodPost && path == "/v0/management/gemini-web2api/accounts/usage-refresh":
+		refreshCtx, cancel := context.WithTimeout(p.ctx, 15*time.Second)
+		defer cancel()
+		usage := rt.Pool.Usage(refreshCtx, true)
+		return jsonManagementResponse(http.StatusOK, map[string]any{
+			"usage": usage,
+		}), nil
+
+	case method == http.MethodPost && path == "/v0/management/gemini-web2api/proxies/probe":
+		var body struct {
+			AccountID string `json:"account_id"`
+			Proxy     string `json:"proxy"`
+		}
+		if len(req.Body) > 0 {
+			_ = json.Unmarshal(req.Body, &body)
+		}
+		probeTarget := strings.TrimSpace(body.Proxy)
+		if strings.Contains(probeTarget, "*****") {
+			probeTarget = ""
+		}
+		accID := strings.TrimSpace(body.AccountID)
+		if probeTarget == "" && accID != "" {
+			if _, existingState, readErr := rt.ReadAccountStorageState(accID); readErr == nil && existingState != nil {
+				probeTarget = strings.TrimSpace(existingState.Metadata.Proxy)
+			}
+			if probeTarget == "" {
+				if st := findPoolAccountStatus(rt, accID); st != nil && st.FixedProxy != "" {
+					probeTarget = strings.TrimSpace(st.FixedProxy)
+				}
+			}
+		}
+		if probeTarget == "" {
+			probeTarget = strings.TrimSpace(p.appCfg.ProxyURL)
+			if idx := strings.IndexByte(probeTarget, ','); idx >= 0 {
+				probeTarget = strings.TrimSpace(probeTarget[:idx])
+			}
+		}
+		if strings.EqualFold(probeTarget, "direct") {
+			probeTarget = ""
+		}
+		probeCtx, cancel := context.WithTimeout(p.ctx, 15*time.Second)
+		defer cancel()
+		latency, exitIP, err := gemini.ProbeProxyWithIP(probeCtx, probeTarget)
+		displayProxy := redactProxyURLString(probeTarget)
+		if displayProxy == "" {
+			displayProxy = "direct"
+		}
+		if err != nil {
+			return jsonManagementResponse(http.StatusOK, map[string]any{
+				"ok":      false,
+				"proxy":   displayProxy,
+				"captcha": errors.Is(err, gemini.ErrCaptcha),
+				"error":   err.Error(),
+			}), nil
+		}
+		return jsonManagementResponse(http.StatusOK, map[string]any{
+			"ok":         true,
+			"proxy":      displayProxy,
+			"latency_ms": latency.Milliseconds(),
+			"exit_ip":    exitIP,
+			"captcha":    false,
+		}), nil
+
+	case method == http.MethodGet && path == "/v0/management/gemini-web2api/stats":
+		return p.buildStatsManagementResponse(rt), nil
+
 	case method == http.MethodGet && path == "/v0/management/gemini-web2api/models":
 		models := p.collectCatalogModelsForAccount("")
 		return jsonManagementResponse(http.StatusOK, map[string]any{"models": models}), nil
@@ -547,6 +648,8 @@ func (p *Plugin) buildAccountsAndCooldowns(rt *app.PluginRuntime) ([]adminAccoun
 			Models:        acc.Models,
 			Pending:       acc.Pending,
 			Message:       acc.LastError,
+			Usage:         acc.Usage,
+			AvoidedModels: acc.AvoidedModels,
 			Cooldowns:     accCooldowns,
 		})
 	}
@@ -574,6 +677,22 @@ func (p *Plugin) buildStatusManagementResponse(rt *app.PluginRuntime) pluginapi.
 		guestState = poolStatus.Guest.State
 	}
 
+	var reqSummary *requestdb.UsageStats
+	if rt.Store != nil {
+		now := time.Now()
+		statsCtx, cancel := context.WithTimeout(p.ctx, 2*time.Second)
+		if report, err := rt.Store.Usage(statsCtx, requestdb.UsageQuery{
+			From:     now.Add(-24 * time.Hour),
+			To:       now,
+			Bucket:   time.Hour,
+			Location: time.Local,
+		}); err == nil {
+			totals := report.Totals
+			reqSummary = &totals
+		}
+		cancel()
+	}
+
 	return jsonManagementResponse(http.StatusOK, map[string]any{
 		"status": map[string]any{
 			"state":            stateStr,
@@ -595,12 +714,52 @@ func (p *Plugin) buildStatusManagementResponse(rt *app.PluginRuntime) pluginapi.
 		"accounts":         accounts,
 		"guest":            poolStatus.Guest,
 		"cooldowns":        cooldowns,
+		"request_stats":    reqSummary,
 		"active_requests":  logging.ActiveRequests(),
 		"models_count":     len(models),
 		"data_dir":         p.pluginCfg.DataDir,
 		"accounts_dir":     p.pluginCfg.AccountsDir,
 		"chrome_available": chromeBin != "",
 		"chrome_binary":    chromeBin,
+	})
+}
+
+func (p *Plugin) buildStatsManagementResponse(rt *app.PluginRuntime) pluginapi.ManagementResponse {
+	if rt == nil || rt.Store == nil {
+		return jsonManagementResponse(http.StatusOK, map[string]any{
+			"window_hours": 24,
+			"totals":       requestdb.UsageStats{},
+			"recent":       requestdb.UsageRecent{Minutes: 5},
+			"records":      []requestdb.UsageRecord{},
+		})
+	}
+	now := time.Now()
+	from := now.Add(-24 * time.Hour)
+	ctx, cancel := context.WithTimeout(p.ctx, 3*time.Second)
+	defer cancel()
+
+	report, err := rt.Store.Usage(ctx, requestdb.UsageQuery{
+		From:     from,
+		To:       now,
+		Bucket:   time.Hour,
+		Location: time.Local,
+	})
+	if err != nil {
+		return jsonManagementResponse(http.StatusInternalServerError, map[string]any{"error": err.Error()})
+	}
+	page, err := rt.Store.Records(ctx, requestdb.UsageRecordQuery{
+		From:  from,
+		To:    now,
+		Limit: 25,
+	})
+	if err != nil {
+		return jsonManagementResponse(http.StatusInternalServerError, map[string]any{"error": err.Error()})
+	}
+	return jsonManagementResponse(http.StatusOK, map[string]any{
+		"window_hours": 24,
+		"totals":       report.Totals,
+		"recent":       report.Recent,
+		"records":      page.Items,
 	})
 }
 

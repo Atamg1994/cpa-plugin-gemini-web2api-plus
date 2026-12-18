@@ -57,6 +57,42 @@ type Manager struct {
 	proxyCheck chan struct{}
 	// guestMu serializes guest session restarts.
 	guestMu sync.Mutex
+	// onCredentialsUpdated runs after background cookie rotation persists updated credentials.
+	onCredentialsUpdated func(accountID string)
+	// onSessionExpired runs when an account transitions to auth_required due to expired session credentials.
+	onSessionExpired func(accountID string, err error)
+}
+
+// SetOnCredentialsUpdated registers a callback invoked after background cookie rotation succeeds.
+func (m *Manager) SetOnCredentialsUpdated(fn func(accountID string)) {
+	m.mu.Lock()
+	m.onCredentialsUpdated = fn
+	m.mu.Unlock()
+}
+
+// SetOnSessionExpired registers a callback invoked when an account's session expires and requires re-login.
+func (m *Manager) SetOnSessionExpired(fn func(accountID string, err error)) {
+	m.mu.Lock()
+	m.onSessionExpired = fn
+	m.mu.Unlock()
+}
+
+func (m *Manager) notifyCredentialsUpdated(accountID string) {
+	m.mu.Lock()
+	fn := m.onCredentialsUpdated
+	m.mu.Unlock()
+	if fn != nil {
+		go fn(accountID)
+	}
+}
+
+func (m *Manager) notifySessionExpired(accountID string, err error) {
+	m.mu.Lock()
+	fn := m.onSessionExpired
+	m.mu.Unlock()
+	if fn != nil {
+		go fn(accountID, err)
+	}
 }
 
 type managed struct {
@@ -404,6 +440,9 @@ func (m *Manager) run(ctx context.Context, account auth.LoadedAccount, client *g
 		}
 		if m.pool.MarkFailed(account.ID, err) {
 			logging.Error(account.ID, "account init failed", "duration", time.Since(started), "next_retry", retry, "error", err)
+			if gemini.IsAuthenticationError(err) {
+				m.notifySessionExpired(account.ID, err)
+			}
 		} else {
 			logging.Debug(account.ID, "account init failed", "error", err)
 		}
@@ -437,6 +476,7 @@ func (m *Manager) run(ctx context.Context, account auth.LoadedAccount, client *g
 				m.pool.ClearBackgroundError(account.ID)
 			}
 			logging.Debug(account.ID, "cookie rotation completed", "duration", time.Since(started), "next", next)
+			m.notifyCredentialsUpdated(account.ID)
 			if target := chromeVersionFor(account.ID); target != client.ChromeVersion() {
 				logging.Info(account.ID, "Chrome version pool advanced; replacing account client", "old_version", client.ChromeVersion(), "new_version", target)
 				go m.replaceClient(account.ID, client)
@@ -450,6 +490,7 @@ func (m *Manager) run(ctx context.Context, account auth.LoadedAccount, client *g
 			}
 			if m.pool.MarkFailed(account.ID, err) {
 				logging.Warn(account.ID, "account session expired", "next_check", next, "error", err)
+				m.notifySessionExpired(account.ID, err)
 			}
 		case errors.Is(err, gemini.ErrAccountRestricted):
 			if m.pool.MarkFailed(account.ID, err) {

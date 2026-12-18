@@ -929,6 +929,145 @@ func TestExecutorStreamInjectsChatIncludeUsage(t *testing.T) {
 	}
 }
 
+func TestGIFRoutingHighDemandSchedulingAndManagementStats(t *testing.T) {
+	tmpDir := t.TempDir()
+	p := cpa.NewPlugin(func(method string, payload []byte) ([]byte, error) {
+		return json.Marshal(pluginabi.Envelope{OK: true, Result: json.RawMessage(`{}`)})
+	})
+	defer func() {
+		_, _ = p.HandleMethod(pluginabi.MethodPluginShutdown, []byte(`{}`))
+	}()
+
+	cfgYAML := []byte("data_dir: " + filepath.ToSlash(tmpDir) + "\nauto_start: false\nguest_enabled: false\nrouting_strategy: fill-first\naccount_order: acc1@example.com,acc2@example.com\n")
+	regReq, _ := json.Marshal(map[string]any{
+		"config_yaml":    cfgYAML,
+		"schema_version": pluginabi.SchemaVersion,
+	})
+	if _, err := p.HandleMethod(pluginabi.MethodPluginRegister, regReq); err != nil {
+		t.Fatalf("plugin.register failed: %v", err)
+	}
+	rt, err := p.Runtime()
+	if err != nil {
+		t.Fatalf("Runtime() failed: %v", err)
+	}
+
+	// 1. Verify GIF and Video-GIF OpenAI-style prompt payloads route to image/video endpoints respectively.
+	var (
+		mu       sync.Mutex
+		lastPath string
+	)
+	rt.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		lastPath = r.URL.Path
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	routeCases := []struct {
+		model    string
+		payload  string
+		wantPath string
+	}{
+		{gemini.GIFModelID, `{"model":"gemini-gif","prompt":"a waving cat"}`, "/v1/images/generations"},
+		{gemini.VideoGIFModelID, `{"model":"gemini-video-gif","prompt":"ocean waves"}`, "/v1/videos"},
+	}
+	for _, tc := range routeCases {
+		execReq, _ := json.Marshal(map[string]any{
+			"model":   tc.model,
+			"format":  "openai",
+			"payload": []byte(tc.payload),
+		})
+		if _, err := p.HandleMethod(pluginabi.MethodExecutorExecute, execReq); err != nil {
+			t.Fatalf("executor.execute(%s) failed: %v", tc.model, err)
+		}
+		mu.Lock()
+		gotPath := lastPath
+		mu.Unlock()
+		if gotPath != tc.wantPath {
+			t.Fatalf("model %s routed to %s, want %s", tc.model, gotPath, tc.wantPath)
+		}
+	}
+
+	// 2. Verify scheduler.pick deprioritizes an account flagged with high-demand model mismatch (modelAvoidUntil).
+	for _, accID := range []string{"acc1@example.com", "acc2@example.com"} {
+		client, err := gemini.NewClient(gemini.AccountSource{ID: accID, Concurrency: 1}, "", false)
+		if err != nil {
+			t.Fatalf("NewClient(%s) failed: %v", accID, err)
+		}
+		rt.Pool.Add(client, accID)
+	}
+	pick := func(model string) string {
+		t.Helper()
+		schedReq, _ := json.Marshal(pluginapi.SchedulerPickRequest{
+			Provider: "gemini-web2api",
+			Model:    model,
+			Candidates: []pluginapi.SchedulerAuthCandidate{
+				{ID: "gemini-web2api-acc1.json", Provider: "gemini-web2api", Status: "active", Attributes: map[string]string{"provider": "gemini-web2api", "account_id": "acc1@example.com"}},
+				{ID: "gemini-web2api-acc2.json", Provider: "gemini-web2api", Status: "active", Attributes: map[string]string{"provider": "gemini-web2api", "account_id": "acc2@example.com"}},
+			},
+		})
+		res, err := p.HandleMethod(pluginabi.MethodSchedulerPick, schedReq)
+		if err != nil {
+			t.Fatalf("scheduler.pick(%s) failed: %v", model, err)
+		}
+		return res.(pluginapi.SchedulerPickResponse).AuthID
+	}
+	if got := pick("gemini-4-carbon"); got != "gemini-web2api-acc1.json" {
+		t.Fatalf("expected acc1 before high-demand mark, got %s", got)
+	}
+	rt.Pool.ReportFailure("acc1@example.com", "gemini-4-carbon", &gemini.ModelMismatchError{HighDemand: true})
+	if got := pick("gemini-4-carbon"); got != "gemini-web2api-acc2.json" {
+		t.Fatalf("expected scheduler.pick to avoid high-demand acc1 and pick acc2, got %s", got)
+	}
+	// Other models unaffected by acc1's gemini-4-carbon high-demand mark must still prefer acc1 under fill-first.
+	if got := pick("gemini-3.8-flash"); got != "gemini-web2api-acc1.json" {
+		t.Fatalf("expected acc1 to remain preferred for unaffected model, got %s", got)
+	}
+
+	// 3. Verify management stats, usage-refresh, status request_stats, and upgraded WebUI markers.
+	statsReq, _ := json.Marshal(pluginapi.ManagementRequest{
+		Method: http.MethodGet,
+		Path:   "/v0/management/gemini-web2api/stats",
+	})
+	statsRes, err := p.HandleMethod(pluginabi.MethodManagementHandle, statsReq)
+	if err != nil {
+		t.Fatalf("management stats failed: %v", err)
+	}
+	statsResp := statsRes.(pluginapi.ManagementResponse)
+	if statsResp.StatusCode != http.StatusOK || !strings.Contains(string(statsResp.Body), `"window_hours":24`) {
+		t.Fatalf("unexpected stats response: status=%d body=%s", statsResp.StatusCode, string(statsResp.Body))
+	}
+
+	statusReq, _ := json.Marshal(pluginapi.ManagementRequest{
+		Method: http.MethodGet,
+		Path:   "/v0/management/gemini-web2api/status",
+	})
+	statusRes, err := p.HandleMethod(pluginabi.MethodManagementHandle, statusReq)
+	if err != nil {
+		t.Fatalf("management status failed: %v", err)
+	}
+	statusBody := string(statusRes.(pluginapi.ManagementResponse).Body)
+	if !strings.Contains(statusBody, `"avoided_models":["gemini-4-carbon"]`) || !strings.Contains(statusBody, `"request_stats"`) {
+		t.Fatalf("expected avoided_models and request_stats in status response: %s", statusBody)
+	}
+
+	uiReq, _ := json.Marshal(pluginapi.ManagementRequest{
+		Method: http.MethodGet,
+		Path:   "/v0/resource/plugins/gemini-web2api/accounts",
+	})
+	uiRes, err := p.HandleMethod(pluginabi.MethodManagementHandle, uiReq)
+	if err != nil {
+		t.Fatalf("management UI failed: %v", err)
+	}
+	uiHTML := string(uiRes.(pluginapi.ManagementResponse).Body)
+	for _, needle := range []string{"Refresh Quotas", "Test Global Proxy", "Request Activity (Last 24h)", "Quota (5h / Weekly)"} {
+		if !strings.Contains(uiHTML, needle) {
+			t.Fatalf("expected WebUI to contain %q", needle)
+		}
+	}
+}
+
 func TestBuiltDynamicLibraryExists(t *testing.T) {
 	ext := ".so"
 	switch runtime.GOOS {

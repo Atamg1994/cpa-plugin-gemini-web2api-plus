@@ -29,9 +29,10 @@ type rpcQuotaResetRequest struct {
 }
 
 type eligibleCandidate struct {
-	idx    int
-	acc    balancer.AccountStatus
-	authID string
+	idx     int
+	acc     balancer.AccountStatus
+	authID  string
+	avoided bool
 }
 
 const schedulerLeastUsedBand = 0.05
@@ -106,7 +107,7 @@ func (p *Plugin) handleSchedulerPick(raw []byte) (any, error) {
 	accounts := poolStatus.Accounts
 	eligible := make([]eligibleCandidate, 0, len(accounts))
 	maxContextWindow := -1
-	hasIdleAtMaxWindow := false
+	hasPreferredAtMaxWindow := false
 
 	for idx, acc := range accounts {
 		if !acc.Enabled || acc.State != balancer.StateReady {
@@ -139,12 +140,21 @@ func (p *Plugin) handleSchedulerPick(raw []byte) (any, error) {
 		if !ok || authID == "" {
 			continue
 		}
-		eligible = append(eligible, eligibleCandidate{idx: idx, acc: acc, authID: authID})
+		avoided := false
+		if cleanModel != "" {
+			for _, am := range acc.AvoidedModels {
+				if strings.EqualFold(am, cleanModel) || gemini.CanonicalModelID(am) == cleanModel {
+					avoided = true
+					break
+				}
+			}
+		}
+		eligible = append(eligible, eligibleCandidate{idx: idx, acc: acc, authID: authID, avoided: avoided})
 		if acc.ContextWindow > maxContextWindow {
 			maxContextWindow = acc.ContextWindow
-			hasIdleAtMaxWindow = acc.Pending == 0
-		} else if acc.ContextWindow == maxContextWindow && acc.Pending == 0 {
-			hasIdleAtMaxWindow = true
+			hasPreferredAtMaxWindow = !avoided
+		} else if acc.ContextWindow == maxContextWindow && !avoided {
+			hasPreferredAtMaxWindow = true
 		}
 	}
 
@@ -155,12 +165,23 @@ func (p *Plugin) handleSchedulerPick(raw []byte) (any, error) {
 	}
 
 	if len(eligible) > 0 {
-		filtered := make([]eligibleCandidate, 0, len(eligible))
+		windowCandidates := make([]eligibleCandidate, 0, len(eligible))
+		hasIdle := false
 		for _, cand := range eligible {
 			if cand.acc.ContextWindow != maxContextWindow {
 				continue
 			}
-			if hasIdleAtMaxWindow && cand.acc.Pending > 0 {
+			if hasPreferredAtMaxWindow && cand.avoided {
+				continue
+			}
+			windowCandidates = append(windowCandidates, cand)
+			if cand.acc.Pending == 0 {
+				hasIdle = true
+			}
+		}
+		filtered := make([]eligibleCandidate, 0, len(windowCandidates))
+		for _, cand := range windowCandidates {
+			if hasIdle && cand.acc.Pending > 0 {
 				continue
 			}
 			filtered = append(filtered, cand)

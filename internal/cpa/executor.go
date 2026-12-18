@@ -185,10 +185,10 @@ func (p *Plugin) buildInternalHTTPRequest(
 			}
 		case gjson.GetBytes(body, "input").Exists() && gjson.GetBytes(body, "voice").Exists():
 			targetPath = "/v1/audio/speech"
-		case gjson.GetBytes(body, "prompt").Exists() && (strings.Contains(lowerModel, "imagen") || strings.Contains(lowerModel, "image") || strings.Contains(lowerModel, "banana")):
-			targetPath = "/v1/images/generations"
 		case gjson.GetBytes(body, "prompt").Exists() && (strings.Contains(lowerModel, "veo") || strings.Contains(lowerModel, "video")):
 			targetPath = "/v1/videos"
+		case gjson.GetBytes(body, "prompt").Exists() && (strings.Contains(lowerModel, "imagen") || strings.Contains(lowerModel, "image") || strings.Contains(lowerModel, "banana") || strings.Contains(lowerModel, "gif")):
+			targetPath = "/v1/images/generations"
 		default:
 			targetPath = "/v1/chat/completions"
 			if len(body) > 0 {
