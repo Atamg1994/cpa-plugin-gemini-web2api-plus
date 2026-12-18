@@ -46,8 +46,8 @@ func TestPluginLifecycleAndCapabilities(t *testing.T) {
 	if !strings.Contains(string(regJSON), `"Name":"gemini-web2api-plus"`) {
 		t.Fatalf("unexpected registration metadata: %s", string(regJSON))
 	}
-	if !strings.Contains(string(regJSON), `"Version":"1.1.0"`) || !strings.Contains(string(regJSON), `"continue_session"`) || !strings.Contains(string(regJSON), `"hidden_models"`) || !strings.Contains(string(regJSON), `"least-used"`) || !strings.Contains(string(regJSON), `"first_event_timeout"`) {
-		t.Fatalf("expected version 1.1.0, continue_session, hidden_models, least-used, and first_event_timeout config fields: %s", string(regJSON))
+	if !strings.Contains(string(regJSON), `"Version":"1.1.1"`) || !strings.Contains(string(regJSON), `"continue_session"`) || !strings.Contains(string(regJSON), `"hidden_models"`) || !strings.Contains(string(regJSON), `"least-used"`) || !strings.Contains(string(regJSON), `"first_event_timeout"`) {
+		t.Fatalf("expected version 1.1.1, continue_session, hidden_models, least-used, and first_event_timeout config fields: %s", string(regJSON))
 	}
 	if !strings.Contains(string(regJSON), `"executor":true`) || !strings.Contains(string(regJSON), `"auth_provider":true`) {
 		t.Fatalf("missing expected capabilities: %s", string(regJSON))
