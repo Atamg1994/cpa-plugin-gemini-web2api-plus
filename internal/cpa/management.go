@@ -1,11 +1,13 @@
 package cpa
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"time"
@@ -123,6 +125,9 @@ func (p *Plugin) handleManagementRegister() (any, error) {
 			{Method: http.MethodPost, Path: "/v0/management/gemini-web2api/proxies/probe", Description: "Probe connectivity, latency, exit IP, and /sorry status for a proxy or account"},
 			{Method: http.MethodPost, Path: "/v0/management/gemini-web2api/cooldowns/clear", Description: "Clear account cooldowns"},
 			{Method: http.MethodGet, Path: "/v0/management/gemini-web2api/stats", Description: "Get 24h request statistics and recent request records from SQLite store"},
+			{Method: http.MethodPost, Path: "/v0/management/gemini-web2api/mcp", Description: "Embedded Gemini-Web2API MCP Streamable HTTP endpoint (JSON-RPC POST)"},
+			{Method: http.MethodGet, Path: "/v0/management/gemini-web2api/mcp", Description: "Embedded Gemini-Web2API MCP Streamable HTTP endpoint (GET)"},
+			{Method: http.MethodDelete, Path: "/v0/management/gemini-web2api/mcp", Description: "Embedded Gemini-Web2API MCP Streamable HTTP endpoint (DELETE)"},
 			{Method: http.MethodGet, Path: "/v0/management/gemini-web2api/models", Description: "List discovered Gemini Web models"},
 			{Method: http.MethodGet, Path: "/v0/management/gemini-web2api/logs", Description: "List recent Gemini-Web2API logs"},
 		},
@@ -566,6 +571,38 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 	case method == http.MethodGet && path == "/v0/management/gemini-web2api/stats":
 		return p.buildStatsManagementResponse(rt), nil
 
+	case path == "/v0/management/gemini-web2api/mcp":
+		if p.serviceStopped.Load() {
+			return jsonManagementResponse(http.StatusServiceUnavailable, map[string]any{
+				"jsonrpc": "2.0",
+				"error":   map[string]any{"code": -32000, "message": "gemini-web2api service is stopped"},
+			}), nil
+		}
+		mcpReq, err := http.NewRequestWithContext(p.ctx, method, "http://gemini-web2api.local/mcp", bytes.NewReader(req.Body))
+		if err != nil {
+			return jsonManagementResponse(http.StatusInternalServerError, map[string]any{"error": err.Error()}), nil
+		}
+		mcpReq.RemoteAddr = "127.0.0.1:0"
+		for k, vals := range req.Headers {
+			for _, v := range vals {
+				mcpReq.Header.Add(k, v)
+			}
+		}
+		if mcpReq.Header.Get("Content-Type") == "" && len(req.Body) > 0 {
+			mcpReq.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		rt.Handler.ServeHTTP(rec, mcpReq)
+		respHeaders := make(http.Header, len(rec.Header()))
+		for k, vals := range rec.Header() {
+			respHeaders[k] = append([]string(nil), vals...)
+		}
+		return pluginapi.ManagementResponse{
+			StatusCode: rec.Code,
+			Headers:    respHeaders,
+			Body:       rec.Body.Bytes(),
+		}, nil
+
 	case method == http.MethodGet && path == "/v0/management/gemini-web2api/models":
 		models := p.collectCatalogModelsForAccount("")
 		return jsonManagementResponse(http.StatusOK, map[string]any{"models": models}), nil
@@ -693,6 +730,8 @@ func (p *Plugin) buildStatusManagementResponse(rt *app.PluginRuntime) pluginapi.
 		cancel()
 	}
 
+	mcpEndpoint, mcpListening, mcpErr := p.mcpSrv.Status()
+
 	return jsonManagementResponse(http.StatusOK, map[string]any{
 		"status": map[string]any{
 			"state":            stateStr,
@@ -700,6 +739,9 @@ func (p *Plugin) buildStatusManagementResponse(rt *app.PluginRuntime) pluginapi.
 			"ready":            poolStatus.Ready() && !isStopped,
 			"guest_state":      guestState,
 			"routing_strategy": p.appCfg.RoutingStrategy,
+			"mcp_endpoint":     mcpEndpoint,
+			"mcp_listening":    mcpListening,
+			"mcp_error":        mcpErr,
 			"accounts": map[string]any{
 				"total":         poolStatus.Total,
 				"ready":         poolStatus.Available,

@@ -52,6 +52,8 @@ type PluginConfig struct {
 	SyncAuthFiles         *bool             `json:"sync_auth_files" yaml:"sync_auth_files"`
 	FakeStream            *bool             `json:"fake_stream" yaml:"fake_stream"`
 	ModelPrefix           string            `json:"model_prefix" yaml:"model_prefix"`
+	MCPListen             string            `json:"mcp_listen" yaml:"mcp_listen"`
+	MCPToken              string            `json:"mcp_token" yaml:"mcp_token"`
 	Options               *PluginConfig     `json:"options,omitempty" yaml:"options,omitempty"`
 }
 
@@ -167,6 +169,12 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 			}
 			if pcfg.ModelPrefix == "" {
 				pcfg.ModelPrefix = opt.ModelPrefix
+			}
+			if pcfg.MCPListen == "" {
+				pcfg.MCPListen = opt.MCPListen
+			}
+			if pcfg.MCPToken == "" {
+				pcfg.MCPToken = opt.MCPToken
 			}
 		}
 	}
@@ -329,6 +337,8 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 	pcfg.DataDir = dataDir
 	pcfg.AccountsDir = accountsDir
 	pcfg.ModelPrefix = strings.TrimSpace(pcfg.ModelPrefix)
+	pcfg.MCPListen = strings.TrimSpace(pcfg.MCPListen)
+	pcfg.MCPToken = strings.TrimSpace(pcfg.MCPToken)
 	return pcfg, cfg, dataDir, nil
 }
 

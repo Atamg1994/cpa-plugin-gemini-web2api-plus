@@ -145,6 +145,8 @@ plugins:
 | `model_prefix` | `string` | `"gemini-web/"` | Model routing prefix (e.g. `gemini-web/gemini-4-carbon`) |
 | `route_unprefixed_models` | `bool` | `true` | Directly route unprefixed Gemini Web model names (e.g. `gemini-4-carbon`, `gemini-3.1-flash-image`) |
 | `sync_auth_files` | `bool` | `true` | Automatically sync/delete 1-to-1 `gemini-web2api-<id>.json` files under `~/.cli-proxy-api/` on account import/delete |
+| `mcp_listen` | `string` | `""` | Optional local address for the embedded MCP Streamable HTTP server (e.g. `127.0.0.1:8318` → `http://127.0.0.1:8318/mcp`) |
+| `mcp_token` | `string` | `""` | Optional bearer token required by the embedded MCP server when `mcp_listen` is set |
 
 ---
 

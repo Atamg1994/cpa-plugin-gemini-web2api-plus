@@ -583,6 +583,7 @@
         <h1>Gemini-Web2API Plugin Console</h1>
         <span id="stateBadge" class="badge"><span class="status-dot"></span>Loading</span>
         <span id="routingBadge" class="badge">Routing: -</span>
+        <span id="mcpBadge" class="badge" style="display:none; cursor:pointer;" onclick="copyMcpUrl()" title="Click to copy MCP Streamable HTTP endpoint">MCP: -</span>
         <span id="guestBadge" class="badge accent">Guest Session: Checking</span>
         <button id="guestRelaunchBtn" class="secondary sm" onclick="relaunchGuestSession()" style="padding:3px 9px; font-size:11px;">Relaunch Guest</button>
         <button id="guestStopBtn" class="secondary sm" onclick="stopGuestSession()" style="padding:3px 9px; font-size:11px;">Stop Guest</button>
@@ -989,6 +990,23 @@ async function loadStatus() {
       const strat = st.routing_strategy || 'round-robin';
       routingBadge.textContent = 'Routing: ' + strat;
       routingBadge.className = 'badge ' + (strat === 'least-used' ? 'accent' : '');
+    }
+    const mcpBadge = document.getElementById('mcpBadge');
+    if (mcpBadge) {
+      if (st.mcp_listening && st.mcp_endpoint) {
+        mcpBadge.style.display = 'inline-flex';
+        mcpBadge.dataset.url = st.mcp_endpoint;
+        mcpBadge.textContent = 'MCP: ' + st.mcp_endpoint;
+        mcpBadge.className = 'badge success';
+      } else if (st.mcp_error) {
+        mcpBadge.style.display = 'inline-flex';
+        mcpBadge.dataset.url = '';
+        mcpBadge.textContent = 'MCP Error';
+        mcpBadge.title = st.mcp_error;
+        mcpBadge.className = 'badge danger';
+      } else {
+        mcpBadge.style.display = 'none';
+      }
     }
 
     document.getElementById('statAccounts').textContent = (counts.ready || 0) + ' / ' + (counts.total || 0);
@@ -1561,6 +1579,18 @@ async function syncAuthFiles() {
     showToast('Synced ' + (res.synced || 0) + ' account(s) to CLIProxyAPI auth directory', false);
   } catch (e) {
     showToast('Sync failed: ' + e.message, true);
+  }
+}
+
+async function copyMcpUrl() {
+  const badge = document.getElementById('mcpBadge');
+  const url = badge && badge.dataset ? badge.dataset.url : '';
+  if (!url) return;
+  try {
+    await navigator.clipboard.writeText(url);
+    showToast('Copied MCP endpoint: ' + url, false);
+  } catch (_) {
+    showToast('MCP endpoint: ' + url, false);
   }
 }
 

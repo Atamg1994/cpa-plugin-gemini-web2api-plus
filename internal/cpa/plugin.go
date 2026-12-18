@@ -32,6 +32,7 @@ type Plugin struct {
 	serviceStopped atomic.Bool
 	lastRegisterNs atomic.Int64
 	rrCursor       atomic.Uint64
+	mcpSrv         mcpServer
 }
 
 type loginSessionState struct {
@@ -326,6 +327,18 @@ func (p *Plugin) handleRegister(raw []byte) (any, error) {
 					Default:     config.Defaults["HIDDEN_MODELS"],
 					Description: "Comma-separated model IDs (or predefined-gems) hidden from public API; set empty string to expose all",
 				},
+				{
+					Name:        "mcp_listen",
+					Type:        pluginapi.ConfigFieldTypeString,
+					Default:     "",
+					Description: "Optional local listen address for the embedded MCP Streamable HTTP server (e.g. 127.0.0.1:8318)",
+				},
+				{
+					Name:        "mcp_token",
+					Type:        pluginapi.ConfigFieldTypeString,
+					Default:     "",
+					Description: "Optional bearer token required by the embedded MCP server when mcp_listen is enabled",
+				},
 			},
 		},
 		Capabilities: rpcCapabilities{
@@ -409,6 +422,7 @@ func (p *Plugin) applyConfig(configYAML []byte) error {
 	if boolOrDefault(pcfg.SyncAuthFiles, true) && rt != nil {
 		p.setHostAuthFilesDisabled(rt, false)
 	}
+	p.mcpSrv.Configure(pcfg.MCPListen, pcfg.MCPToken, p.newMCPHTTPHandler())
 	return nil
 }
 
@@ -436,6 +450,7 @@ func (p *Plugin) handleShutdown() (any, error) {
 	p.loginStateMu.Lock()
 	clear(p.loginStates)
 	p.loginStateMu.Unlock()
+	p.mcpSrv.Close()
 	if syncAuth {
 		p.setHostAuthFilesDisabled(rt, true)
 	}

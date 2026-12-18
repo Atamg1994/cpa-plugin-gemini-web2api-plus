@@ -1068,6 +1068,109 @@ func TestGIFRoutingHighDemandSchedulingAndManagementStats(t *testing.T) {
 	}
 }
 
+func TestEmbeddedMCPListenerAndManagementRoute(t *testing.T) {
+	tmpDir := t.TempDir()
+	p := cpa.NewPlugin(func(method string, payload []byte) ([]byte, error) {
+		return json.Marshal(pluginabi.Envelope{OK: true, Result: json.RawMessage(`{}`)})
+	})
+	defer func() {
+		_, _ = p.HandleMethod(pluginabi.MethodPluginShutdown, []byte(`{}`))
+	}()
+
+	cfgYAML := []byte("data_dir: " + filepath.ToSlash(tmpDir) + "\nauto_start: false\nguest_enabled: false\nmcp_listen: 127.0.0.1:0\nmcp_token: secret-mcp-test\n")
+	regReq, _ := json.Marshal(map[string]any{
+		"config_yaml":    cfgYAML,
+		"schema_version": pluginabi.SchemaVersion,
+	})
+	if _, err := p.HandleMethod(pluginabi.MethodPluginRegister, regReq); err != nil {
+		t.Fatalf("plugin.register failed: %v", err)
+	}
+
+	// 1. Check status reports live MCP endpoint
+	statusReq, _ := json.Marshal(pluginapi.ManagementRequest{
+		Method: http.MethodGet,
+		Path:   "/v0/management/gemini-web2api/status",
+	})
+	statusRes, err := p.HandleMethod(pluginabi.MethodManagementHandle, statusReq)
+	if err != nil {
+		t.Fatalf("status failed: %v", err)
+	}
+	var statusDoc struct {
+		Status struct {
+			MCPEndpoint  string `json:"mcp_endpoint"`
+			MCPListening bool   `json:"mcp_listening"`
+		} `json:"status"`
+	}
+	if err := json.Unmarshal(statusRes.(pluginapi.ManagementResponse).Body, &statusDoc); err != nil {
+		t.Fatalf("decode status: %v", err)
+	}
+	if !statusDoc.Status.MCPListening || !strings.HasSuffix(statusDoc.Status.MCPEndpoint, "/mcp") {
+		t.Fatalf("expected active MCP listener in status, got: %+v", statusDoc.Status)
+	}
+
+	// 2. Unauthorized request to dedicated MCP listener must return 401 when mcp_token is set
+	initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`
+	respUnauth, err := http.Post(statusDoc.Status.MCPEndpoint, "application/json", strings.NewReader(initBody))
+	if err != nil {
+		t.Fatalf("POST unauth MCP failed: %v", err)
+	}
+	_ = respUnauth.Body.Close()
+	if respUnauth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got %d", respUnauth.StatusCode)
+	}
+
+	// 3. Authorized initialize + tools/list against dedicated MCP listener
+	for _, body := range []string{
+		initBody,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
+	} {
+		req, _ := http.NewRequest(http.MethodPost, statusDoc.Status.MCPEndpoint, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer secret-mcp-test")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST auth MCP failed: %v", err)
+		}
+		var buf strings.Builder
+		tmp := make([]byte, 4096)
+		for {
+			n, rerr := resp.Body.Read(tmp)
+			if n > 0 {
+				buf.Write(tmp[:n])
+			}
+			if rerr != nil {
+				break
+			}
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 from MCP listener, got %d: %s", resp.StatusCode, buf.String())
+		}
+		if strings.Contains(body, "tools/list") {
+			for _, toolName := range []string{"generate_image", "create_video_task", "get_video_status", "generate_music", "start_deep_research", "web_search"} {
+				if !strings.Contains(buf.String(), toolName) {
+					t.Fatalf("expected tool %q in MCP tools/list: %s", toolName, buf.String())
+				}
+			}
+		}
+	}
+
+	// 4. Management MCP route (/v0/management/gemini-web2api/mcp) must also respond cleanly
+	mgmtMCPReq, _ := json.Marshal(pluginapi.ManagementRequest{
+		Method: http.MethodPost,
+		Path:   "/v0/management/gemini-web2api/mcp",
+		Body:   []byte(`{"jsonrpc":"2.0","id":3,"method":"tools/list"}`),
+	})
+	mgmtMCPRes, err := p.HandleMethod(pluginabi.MethodManagementHandle, mgmtMCPReq)
+	if err != nil {
+		t.Fatalf("management MCP route failed: %v", err)
+	}
+	mgmtResp := mgmtMCPRes.(pluginapi.ManagementResponse)
+	if mgmtResp.StatusCode != http.StatusOK || !strings.Contains(string(mgmtResp.Body), "create_video_task") {
+		t.Fatalf("unexpected management MCP response: status=%d body=%s", mgmtResp.StatusCode, string(mgmtResp.Body))
+	}
+}
+
 func TestBuiltDynamicLibraryExists(t *testing.T) {
 	ext := ".so"
 	switch runtime.GOOS {
