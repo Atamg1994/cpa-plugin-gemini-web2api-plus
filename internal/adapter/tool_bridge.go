@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/Mag1cFall/Gemini-Web2API/internal/logging"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/tokencount"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
@@ -87,8 +88,8 @@ func (b ToolBridge) truncated(value bool) ToolBridge {
 	return b
 }
 
-// PromptSuffix returns the protocol constraints appended to the user prompt
-func (b ToolBridge) PromptSuffix() (string, error) {
+// toolProtocolSections returns the tool-protocol and structured-output sections emitted in PromptSuffix so token accounting can deduplicate redeclared definitions across continuation turns.
+func (b ToolBridge) toolProtocolSections() ([]string, error) {
 	var sections []string
 
 	if len(b.Definitions) > 0 && !strings.EqualFold(strings.TrimSpace(b.Choice), "none") {
@@ -100,7 +101,7 @@ func (b ToolBridge) PromptSuffix() (string, error) {
 		if !b.Declared {
 			definitions, err := json.Marshal(b.Definitions)
 			if err != nil {
-				return "", fmt.Errorf("failed to marshal tool definitions: %w", err)
+				return nil, fmt.Errorf("failed to marshal tool definitions: %w", err)
 			}
 			available = string(definitions)
 		}
@@ -132,6 +133,35 @@ func (b ToolBridge) PromptSuffix() (string, error) {
 			schema = "the JSON Schema from earlier in this session, with no Markdown code blocks or extra text"
 		}
 		sections = append(sections, "Structured Output Protocol: Output only a JSON value matching "+schema)
+	}
+
+	return sections, nil
+}
+
+// toolProtocolTokens returns the token count of the tool/schema protocol sections emitted by PromptSuffix.
+func (b ToolBridge) toolProtocolTokens() int {
+	sections, err := b.toolProtocolSections()
+	if err != nil || len(sections) == 0 {
+		return 0
+	}
+	return tokencount.Content(strings.Join(sections, "\n\n"))
+}
+
+// activeToolProtocolTokens returns the token count of the tool/schema protocol sections present in prompt.
+func (b ToolBridge) activeToolProtocolTokens(continuation bool, prompt string) int {
+	if !continuation {
+		return b.declared(false).toolProtocolTokens()
+	}
+	declared := (len(b.Definitions) > 0 && strings.Contains(prompt, "Use the tool definitions from earlier in this session (")) ||
+		(len(b.Definitions) == 0 && len(b.JSONSchema) > 0 && strings.Contains(prompt, "the JSON Schema from earlier in this session"))
+	return b.declared(declared).toolProtocolTokens()
+}
+
+// PromptSuffix returns the protocol constraints appended to the user prompt
+func (b ToolBridge) PromptSuffix() (string, error) {
+	sections, err := b.toolProtocolSections()
+	if err != nil {
+		return "", err
 	}
 
 	if !strings.EqualFold(strings.TrimSpace(b.Choice), "none") {

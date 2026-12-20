@@ -313,7 +313,7 @@ func compactClaude(c *gin.Context, pool *balancer.AccountPool, request *claude.C
 	bridge := ToolBridge{Choice: "auto"}
 	result, accountID, err := runGeneration(c.Request.Context(), pool, "", sessionCreate, request.Model, responseID+"_compaction", generationMedia{}, thinkingLevel, bridge,
 		func(client *gemini.Client, continuation bool) (string, []gemini.FileData, error) {
-			return buildClaudePrompt(c, client, summarize, false, bridge)
+			return buildClaudeCompactionPrompt(c, client, summarize, bridge)
 		}, nil, nil)
 	c.Set("account_id", accountID)
 	if err != nil {

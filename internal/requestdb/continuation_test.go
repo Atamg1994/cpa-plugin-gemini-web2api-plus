@@ -84,3 +84,36 @@ func TestContinuationMetadataAndRollups(t *testing.T) {
 		t.Fatalf("unexpected continuation totals: %+v", report.Totals)
 	}
 }
+
+func TestSessionToolTokensPersistence(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "sessions.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	now := time.Now().UTC()
+	store.SaveSessions([]StoredSession{{
+		Key:           "hist_tool_tokens",
+		CID:           "cid_1",
+		RID:           "rid_1",
+		RCID:          "rcid_1",
+		ModelMode:     1,
+		Turns:         3,
+		Account:       "acct-1",
+		ContextTokens: 240_000,
+		ToolTokens:    16_500,
+		ExpiresAt:     now.Add(time.Hour),
+	}})
+
+	sessions, err := store.Sessions(context.Background(), now)
+	if err != nil {
+		t.Fatalf("Sessions: %v", err)
+	}
+	if len(sessions) != 1 {
+		t.Fatalf("len(sessions) = %d, want 1", len(sessions))
+	}
+	if sessions[0].ContextTokens != 240_000 || sessions[0].ToolTokens != 16_500 {
+		t.Fatalf("unexpected restored token counts: %+v", sessions[0])
+	}
+}

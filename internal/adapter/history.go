@@ -398,10 +398,11 @@ func rememberHistory(ctx context.Context, pool *balancer.AccountPool, result gen
 	if len(turns) == 0 || !continueSession.Load() {
 		return
 	}
-	state, accountID, contextTokens, ok := conversations.get(result.ResponseID)
+	entry, ok := conversations.lookup(result.ResponseID, false)
 	if !ok {
 		return
 	}
+	state, accountID, contextTokens, toolTokens := gemini.NewConversationStateFrom(entry.snapshot), entry.accountID, entry.contextTokens, entry.toolTokens
 	primary := result.Accumulator.Primary()
 	content, calls, err := bridge.truncated(result.Truncated).Parse(primary.Text)
 	if err != nil {
@@ -435,7 +436,7 @@ func rememberHistory(ctx context.Context, pool *balancer.AccountPool, result gen
 	keys = append(keys, historyNormalizedKeys(principal, system, bridge, turns, replies...)...)
 	allKeys := append(keys, historyFlexibleKeys(principal, system, bridge, turns, replies...)...)
 	conversations.putEntry(conversationEntry{
-		snapshot: state.Snapshot(), accountID: accountID, contextTokens: contextTokens, hasTools: len(bridge.historyTools()) > 0,
+		snapshot: state.Snapshot(), accountID: accountID, contextTokens: contextTokens, toolTokens: toolTokens, hasTools: len(bridge.historyTools()) > 0,
 	}, nil, allKeys...)
 	for _, key := range allKeys {
 		pool.BindSession(key, accountID)

@@ -45,6 +45,7 @@ type generationResult struct {
 	Truncated bool
 	// FirstEventTokens is retained only for legacy admin log after_first_tokens, not for speed measurement.
 	FirstEventTokens int
+	ToolTokens       int
 	textSample       upstreamTextSample
 }
 
@@ -877,12 +878,11 @@ func runGenerationWithClient(
 	var conversation *gemini.ConversationState
 	continuation := false
 	contextTokens := 0
+	prevToolTokens := 0
 	existingCID := ""
 	if sessionKey != "" {
 		var boundAccountID string
-		var ok bool
-		conversation, boundAccountID, contextTokens, ok = conversations.get(sessionKey)
-		if !ok {
+		if entry, ok := conversations.lookup(sessionKey, false); !ok {
 			if !allowNewSession {
 				pool.ClearSession(sessionKey)
 				return generationResult{}, &gemini.ProtocolError{HTTPStatus: 400, Message: fmt.Sprintf("Unknown session key %q", sessionKey)}
@@ -890,6 +890,10 @@ func runGenerationWithClient(
 			conversation = gemini.NewConversationState()
 			boundAccountID = accountID
 		} else {
+			conversation = gemini.NewConversationStateFrom(entry.snapshot)
+			boundAccountID = entry.accountID
+			contextTokens = entry.contextTokens
+			prevToolTokens = entry.toolTokens
 			continuation = true
 			existingCID = conversation.Snapshot().CID
 		}
@@ -915,11 +919,18 @@ func runGenerationWithClient(
 	if bridge.correction != noToolCorrection {
 		prompt = correctedPrompt(prompt, bridge.toolCorrection())
 	}
-	promptTokens := contextTokens + tokencount.Content(prompt) + mediaTokens(files)
+	currentToolTokens := bridge.activeToolProtocolTokens(continuation, prompt)
+	overlapToolTokens := 0
+	savedToolTokens := currentToolTokens
+	if continuation {
+		overlapToolTokens = min(prevToolTokens, currentToolTokens)
+		savedToolTokens = max(prevToolTokens, currentToolTokens)
+	}
+	promptTokens := max(0, contextTokens-overlapToolTokens) + tokencount.Content(prompt) + mediaTokens(files)
 	if contextWindow := client.ContextWindow(); contextWindow > 0 && promptTokens > contextWindow {
 		contextErr := &accountContextError{err: &gemini.ProtocolError{
 			HTTPStatus: 413,
-			Message:    fmt.Sprintf("Account context window is %d tokens, but this request requires %d tokens", contextWindow, promptTokens),
+			Message:    fmt.Sprintf("prompt is too long: %d tokens > %d maximum (account context window)", promptTokens, contextWindow),
 		}}
 		if !continuation {
 			contextErr.tokens = promptTokens
@@ -1173,6 +1184,7 @@ func runGenerationWithClient(
 	}
 	result.Truncated = truncated
 	result.FirstEventTokens = firstEventTokens
+	result.ToolTokens = savedToolTokens
 	result.textSample = textSample
 	return result, nil
 }

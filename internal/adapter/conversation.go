@@ -43,6 +43,7 @@ type conversationEntry struct {
 	snapshot      gemini.ConversationSnapshot
 	accountID     string
 	contextTokens int
+	toolTokens    int
 	hasTools      bool // effective tools associated with the history key; only used to restrict tool-less v3 continuations
 	expiresAt     time.Time
 	pendingTip    *tipClaim // only for CID entries; nil means the web chat tip is confirmed
@@ -143,7 +144,12 @@ func (r *conversationRegistry) rememberWinner(pool *balancer.AccountPool, result
 		keys = append(keys, alias)
 	}
 	usage := result.Accumulator.Usage
-	r.putClaim(gemini.NewConversationStateFrom(result.Accumulator.Session), accountID, usage.PromptTokens+usage.CompletionTokens+1, result.claim, keys...)
+	r.putEntry(conversationEntry{
+		snapshot:      result.Accumulator.Session,
+		accountID:     accountID,
+		contextTokens: usage.PromptTokens + usage.CompletionTokens + 1,
+		toolTokens:    result.ToolTokens,
+	}, result.claim, keys...)
 	for _, key := range keys {
 		pool.BindSession(key, accountID)
 	}
@@ -190,7 +196,7 @@ func (r *conversationRegistry) putEntry(entry conversationEntry, claim *tipClaim
 		if key != "" {
 			sessions = append(sessions, requestdb.StoredSession{
 				Key: key, CID: entry.snapshot.CID, RID: entry.snapshot.RID, RCID: entry.snapshot.RCID, Token: entry.snapshot.Token,
-				ModelMode: entry.snapshot.ModelMode, Turns: entry.snapshot.Turns, Account: entry.accountID, ContextTokens: entry.contextTokens, ExpiresAt: entry.expiresAt,
+				ModelMode: entry.snapshot.ModelMode, Turns: entry.snapshot.Turns, Account: entry.accountID, ContextTokens: entry.contextTokens, ToolTokens: entry.toolTokens, ExpiresAt: entry.expiresAt,
 			})
 		}
 	}
@@ -375,7 +381,7 @@ func configureSessionStore(pool *balancer.AccountPool, store *requestdb.Store) {
 			snapshot: gemini.ConversationSnapshot{
 				CID: session.CID, RID: session.RID, RCID: session.RCID, Token: session.Token, ModelMode: session.ModelMode, Turns: session.Turns,
 			},
-			accountID: session.Account, contextTokens: session.ContextTokens, expiresAt: session.ExpiresAt,
+			accountID: session.Account, contextTokens: session.ContextTokens, toolTokens: session.ToolTokens, expiresAt: session.ExpiresAt,
 			// The ledger does not store tool info. After restart, tool-less requests must match v2/v4 rather than continuing via v3 alone.
 			hasTools:   isHistoryKey(session.Key),
 			pendingTip: uncertainTip, // For CID entries, disk state cannot prove upstream has no cancelled turns.

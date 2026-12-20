@@ -75,12 +75,12 @@ Open the CLIProxyAPI Management Center (or EasyCLIProxyAPI desktop app), go to *
 
 ### Option 2: Download Prebuilt Binary from GitHub Releases
 1. Download the archive for your platform from [Releases](https://github.com/rapro-lab/cpa-plugin-gemini-web2api-plus/releases):
-   - macOS Apple Silicon: `gemini-web2api-plus_1.1.1_darwin_arm64.zip`
-   - macOS Intel: `gemini-web2api-plus_1.1.1_darwin_amd64.zip`
-   - Linux x86_64: `gemini-web2api-plus_1.1.1_linux_amd64.zip`
-   - Linux ARM64: `gemini-web2api-plus_1.1.1_linux_arm64.zip`
-   - Windows x86_64: `gemini-web2api-plus_1.1.1_windows_amd64.zip`
-   - Windows ARM64: `gemini-web2api-plus_1.1.1_windows_arm64.zip`
+   - macOS Apple Silicon: `gemini-web2api-plus_1.1.2_darwin_arm64.zip`
+   - macOS Intel: `gemini-web2api-plus_1.1.2_darwin_amd64.zip`
+   - Linux x86_64: `gemini-web2api-plus_1.1.2_linux_amd64.zip`
+   - Linux ARM64: `gemini-web2api-plus_1.1.2_linux_arm64.zip`
+   - Windows x86_64: `gemini-web2api-plus_1.1.2_windows_amd64.zip`
+   - Windows ARM64: `gemini-web2api-plus_1.1.2_windows_arm64.zip`
 2. Extract `gemini-web2api-plus.{dylib,so,dll}` into CLIProxyAPI's plugin directory:
    ```text
    plugins/<goos>/<goarch>/gemini-web2api-plus.{dylib,so,dll}

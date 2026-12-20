@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
 
 	"github.com/Mag1cFall/Gemini-Web2API/internal/claude"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/tokencount"
 	"github.com/gin-gonic/gin"
 )
 
@@ -311,5 +313,70 @@ func TestHistoryContinuationRedeclaresToolsAtHighContextAndOnToolChanges(t *test
 	}
 	if historyToolsDeclared(true, key, changed) {
 		t.Fatalf("expected declared=false when contextTokens >= redeclareToolsThreshold")
+	}
+}
+
+func TestContinuationDeduplicatesRedeclaredToolTokens(t *testing.T) {
+	baseBridge := ToolBridge{
+		Definitions: []ToolDefinition{
+			{Name: "Read", Description: strings.Repeat("read file content ", 40), Parameters: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}}}`)},
+			{Name: "Edit", Description: strings.Repeat("edit file content ", 40), Parameters: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}}}`)},
+		},
+	}
+	expandedBridge := ToolBridge{
+		Definitions: append(slices.Clone(baseBridge.Definitions),
+			ToolDefinition{Name: "Grep", Description: strings.Repeat("search files ", 40), Parameters: json.RawMessage(`{"type":"object","properties":{"pattern":{"type":"string"}}}`)},
+		),
+	}
+
+	fullTools := baseBridge.declared(false).toolProtocolTokens()
+	shortTools := baseBridge.declared(true).toolProtocolTokens()
+	expandedTools := expandedBridge.declared(false).toolProtocolTokens()
+	if fullTools <= shortTools || expandedTools <= fullTools {
+		t.Fatalf("unexpected tool protocol sizes: short=%d full=%d expanded=%d", shortTools, fullTools, expandedTools)
+	}
+
+	// Simulate a new session followed by high-context delta turns where tool definitions are redeclared.
+	deltaPrompt := "user: next turn"
+	suffixFull, err := baseBridge.declared(false).PromptSuffix()
+	if err != nil {
+		t.Fatal(err)
+	}
+	promptWithFull := deltaPrompt + suffixFull
+	if got := baseBridge.activeToolProtocolTokens(true, promptWithFull); got != fullTools {
+		t.Fatalf("activeToolProtocolTokens(redeclared) = %d, want %d", got, fullTools)
+	}
+
+	suffixShort, err := baseBridge.declared(true).PromptSuffix()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := baseBridge.activeToolProtocolTokens(true, deltaPrompt+suffixShort); got != shortTools {
+		t.Fatalf("activeToolProtocolTokens(declared) = %d, want %d", got, shortTools)
+	}
+
+	// Verify overlap subtraction prevents phantom growth when redeclaring unchanged tools.
+	contextTokens := 250_000
+	prevToolTokens := fullTools
+	overlap := min(prevToolTokens, baseBridge.activeToolProtocolTokens(true, promptWithFull))
+	effective := max(0, contextTokens-overlap) + tokencount.Content(promptWithFull)
+	want := contextTokens + tokencount.Content(promptWithFull) - fullTools
+	if effective != want {
+		t.Fatalf("effective promptTokens = %d, want %d (delta only)", effective, want)
+	}
+
+	// Expanding tools adds only the new tool definition delta, not double-counting previous tools.
+	suffixExpanded, err := expandedBridge.declared(false).PromptSuffix()
+	if err != nil {
+		t.Fatal(err)
+	}
+	promptWithExpanded := deltaPrompt + suffixExpanded
+	curExpanded := expandedBridge.activeToolProtocolTokens(true, promptWithExpanded)
+	overlapExpanded := min(prevToolTokens, curExpanded)
+	effectiveExpanded := max(0, contextTokens-overlapExpanded) + tokencount.Content(promptWithExpanded)
+	wantExpanded := contextTokens + tokencount.Content(deltaPrompt) + (expandedTools - fullTools)
+	// Allow tiny tokenization boundary variance between concatenated vs separate suffix counting.
+	if diff := effectiveExpanded - wantExpanded; diff < -5 || diff > 5 {
+		t.Fatalf("effectiveExpanded = %d, want ~%d (diff=%d)", effectiveExpanded, wantExpanded, diff)
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/balancer"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/claude"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/tokencount"
 	"github.com/gin-gonic/gin"
 )
 
@@ -107,5 +108,76 @@ func TestClaudeCompactionRebindsOnlySuccessfulAlias(t *testing.T) {
 	}
 	if state, _, _, ok := r.get("msg_before"); !ok || state.Snapshot().CID != "old" {
 		t.Fatal("previous response snapshot changed")
+	}
+}
+
+func TestIsClaudeCompactionPrompt(t *testing.T) {
+	normal := claude.ClaudeRequest{
+		Messages: []claude.Message{{Role: "user", Content: json.RawMessage(`"fix the bug in stream.go"`)}},
+	}
+	if isClaudeCompactionPrompt(normal) {
+		t.Fatal("normal prompt must not be detected as compaction")
+	}
+	compact := claude.ClaudeRequest{
+		Messages: []claude.Message{
+			{Role: "user", Content: json.RawMessage(`"hello"`)},
+			{Role: "assistant", Content: json.RawMessage(`"hi"`)},
+			{Role: "user", Content: json.RawMessage(`[{"type":"tool_result","tool_use_id":"1","content":"ok"},{"type":"text","text":"Your task is to create a detailed summary of the conversation so far."}]`)},
+		},
+	}
+	if !isClaudeCompactionPrompt(compact) {
+		t.Fatal("expected Claude Code compaction prompt to be detected")
+	}
+}
+
+func TestBuildClaudeCompactionPromptFitsContextWindow(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("POST", "/v1/messages", nil)
+
+	client := &gemini.Client{}
+	client.SetCachedUsage(&gemini.UsageInfo{Tier: "free"}) // 32768-token window
+	limit := client.ContextWindow()
+	if limit != 32*1024 {
+		t.Fatalf("limit = %d, want 32768", limit)
+	}
+
+	var msgs []claude.Message
+	for i := 0; i < 80; i++ {
+		msgs = append(msgs,
+			claude.Message{Role: "user", Content: json.RawMessage(fmt.Sprintf(`"turn %d %s"`, i, strings.Repeat("alpha beta gamma delta ", 60)))},
+			claude.Message{Role: "assistant", Content: json.RawMessage(fmt.Sprintf(`"reply %d %s"`, i, strings.Repeat("epsilon zeta eta theta ", 60)))},
+		)
+	}
+	msgs = append(msgs, claude.Message{
+		Role:    "user",
+		Content: json.RawMessage(`"Your task is to create a detailed summary of the conversation so far."`),
+	})
+
+	req := claude.ClaudeRequest{
+		System:   json.RawMessage(`"system instructions"`),
+		Messages: msgs,
+	}
+	rawPrompt, rawFiles, err := buildClaudePrompt(c, client, req, false, ToolBridge{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawTokens := tokencount.Content(rawPrompt) + mediaTokens(rawFiles)
+	if rawTokens <= limit {
+		t.Fatalf("fixture should exceed %d tokens, got %d", limit, rawTokens)
+	}
+
+	compPrompt, compFiles, err := buildClaudeCompactionPrompt(c, client, req, ToolBridge{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	compTokens := tokencount.Content(compPrompt) + mediaTokens(compFiles)
+	if compTokens > limit {
+		t.Fatalf("compaction prompt tokens = %d exceeds context window %d", compTokens, limit)
+	}
+	if !strings.Contains(compPrompt, "Your task is to create a detailed summary of the conversation so far.") {
+		t.Fatal("compaction prompt lost final summary instruction")
+	}
+	if !strings.Contains(compPrompt, "system instructions") {
+		t.Fatal("compaction prompt lost system instructions")
 	}
 }

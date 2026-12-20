@@ -18,6 +18,7 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/claude"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/logging"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/tokencount"
 	"github.com/gin-gonic/gin"
 )
 
@@ -131,6 +132,9 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 				applyEdits()
 				if editErr != nil {
 					return "", nil, editErr
+				}
+				if isClaudeCompactionPrompt(request) {
+					return buildClaudeCompactionPrompt(c, client, request, bridge.declared(false))
 				}
 			}
 			return buildClaudePrompt(c, client, request, continuation, bridge.declared(historyToolsDeclared(continuation, sessionKey, toolsChanged)))
@@ -395,9 +399,14 @@ func (r *conversationRegistry) rebindClaudeCompaction(pool *balancer.AccountPool
 	if alias == "" {
 		return
 	}
-	if state, accountID, tokens, ok := r.get(responseID); ok {
-		r.put(state, accountID, tokens, alias)
-		pool.BindSession(alias, accountID)
+	if entry, ok := r.lookup(responseID, false); ok {
+		r.putEntry(conversationEntry{
+			snapshot:      entry.snapshot,
+			accountID:     entry.accountID,
+			contextTokens: entry.contextTokens,
+			toolTokens:    entry.toolTokens,
+		}, nil, alias)
+		pool.BindSession(alias, entry.accountID)
 	}
 }
 
@@ -448,6 +457,73 @@ func ClaudeCountTokensHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 }
 
 func buildClaudePrompt(c *gin.Context, client *gemini.Client, request claude.ClaudeRequest, continuation bool, bridge ToolBridge) (string, []gemini.FileData, error) {
+	return buildClaudePromptWithMedia(c, client, request, continuation, bridge, true)
+}
+
+// isClaudeCompactionPrompt reports whether the trailing user turn is a client-initiated conversation compaction/summarization request.
+func isClaudeCompactionPrompt(request claude.ClaudeRequest) bool {
+	for i := len(request.Messages) - 1; i >= 0; i-- {
+		if transcriptRole(request.Messages[i].Role) != "user" {
+			continue
+		}
+		lower := strings.ToLower(claudeMessageText(request.Messages[i].Content))
+		return strings.Contains(lower, "your task is to create a detailed summary of the conversation") ||
+			strings.Contains(lower, "you have written a partial transcript for the initial task above") ||
+			strings.Contains(lower, "wrap your summary in a <summary></summary> block")
+	}
+	return false
+}
+
+// buildClaudeCompactionPrompt builds a compaction prompt that fits inside the account's context window, stripping historical media first and then trimming the oldest turns if needed.
+func buildClaudeCompactionPrompt(c *gin.Context, client *gemini.Client, request claude.ClaudeRequest, bridge ToolBridge) (string, []gemini.FileData, error) {
+	prompt, files, err := buildClaudePrompt(c, client, request, false, bridge)
+	if err != nil || client == nil {
+		return prompt, files, err
+	}
+	limit := client.ContextWindow()
+	if limit <= 0 || tokencount.Content(prompt)+mediaTokens(files) <= limit {
+		return prompt, files, nil
+	}
+
+	prompt, files, err = buildClaudePromptWithMedia(c, client, request, false, bridge, false)
+	if err != nil {
+		return "", nil, err
+	}
+	tokens := tokencount.Content(prompt) + mediaTokens(files)
+	if tokens <= limit {
+		return prompt, files, nil
+	}
+
+	trimmed := request
+	trimmed.Messages = slices.Clone(request.Messages)
+	start := 0
+	for start < len(trimmed.Messages)-1 && transcriptRole(trimmed.Messages[start].Role) == "system" {
+		start++
+	}
+	for tokens > limit && len(trimmed.Messages) > 1 {
+		if start >= len(trimmed.Messages)-1 {
+			if start == 0 {
+				break
+			}
+			start = 0
+		}
+		remaining := len(trimmed.Messages) - 1 - start
+		step := max(1, remaining*(tokens-limit)/max(tokens, 1)/2)
+		end := min(len(trimmed.Messages)-1, start+step)
+		for end < len(trimmed.Messages)-1 && transcriptRole(trimmed.Messages[end].Role) != "user" {
+			end++
+		}
+		trimmed.Messages = slices.Delete(trimmed.Messages, start, end)
+		prompt, files, err = buildClaudePromptWithMedia(c, client, trimmed, false, bridge, false)
+		if err != nil {
+			return "", nil, err
+		}
+		tokens = tokencount.Content(prompt) + mediaTokens(files)
+	}
+	return prompt, files, nil
+}
+
+func buildClaudePromptWithMedia(c *gin.Context, client *gemini.Client, request claude.ClaudeRequest, continuation bool, bridge ToolBridge, allowMedia bool) (string, []gemini.FileData, error) {
 	messages := request.Messages
 	if continuation {
 		for index := len(messages) - 1; index >= 0; index-- {
@@ -479,7 +555,7 @@ func buildClaudePrompt(c *gin.Context, client *gemini.Client, request claude.Cla
 	hasSummary := first <= activeUserMsg && transcriptRole(messages[first].Role) == "user" &&
 		claudeContinuationSummary(claudeMessageText(messages[first].Content))
 	for i, message := range messages {
-		includeMedia := continuation || i >= activeUserMsg || (i == first && hasSummary)
+		includeMedia := allowMedia && (continuation || i >= activeUserMsg || (i == first && hasSummary))
 		content, attachments, err := decodeMessageContentWithMedia(c.Request.Context(), message.Content, client, toolNames, includeMedia)
 		if err != nil {
 			return "", nil, err
