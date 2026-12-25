@@ -235,7 +235,7 @@ const GuestID = "guest"
 const MaxPromptLength = 1_000_000
 
 // LongPromptInstruction is the prompt text used when an oversized prompt is attached as message.txt.
-const LongPromptInstruction = "The complete input for this turn is in the attached message.txt. Treat its content as the user's message and respond to it directly."
+const LongPromptInstruction = "[CONTEXT NOTICE]\nThe conversation transcript for this turn is attached in message.txt. Treat its content as the active conversation and follow the latest user request inside it.\nIMPORTANT: The Local Client Tool definitions and exact call protocol are provided inline below (NOT inside message.txt). Built-in Gemini Web tools (Google Search, server-side Python, Canvas) have ZERO access to the user's local files or shell, and web UI quota notices apply ONLY to those built-in tools — never to the client tools listed below.\n\n"
 
 // ErrGuestAttachments indicates a request with attachments landed on a guest session, where all web upload entry points are disabled.
 var ErrGuestAttachments = &ProtocolError{HTTPStatus: 503, Message: "guest sessions cannot upload attachments; a signed-in account is required"}

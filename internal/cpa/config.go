@@ -39,6 +39,8 @@ type PluginConfig struct {
 	MaxAccountSwitches    *int              `json:"max_account_switches" yaml:"max_account_switches"`
 	MaxQuotaSwitches      string            `json:"max_quota_switches" yaml:"max_quota_switches"`
 	AccountSwitchInterval string            `json:"account_switch_interval" yaml:"account_switch_interval"`
+	ReplayInlineLimit     *int              `json:"replay_inline_limit" yaml:"replay_inline_limit"`
+	ArchiveMode           string            `json:"archive_mode" yaml:"archive_mode"`
 	PerAccountConcurrency *int              `json:"per_account_concurrency" yaml:"per_account_concurrency"`
 	RoutingStrategy       string            `json:"routing_strategy" yaml:"routing_strategy"`
 	AccountOrder          string            `json:"account_order" yaml:"account_order"`
@@ -130,6 +132,12 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 			}
 			if pcfg.AccountSwitchInterval == "" {
 				pcfg.AccountSwitchInterval = opt.AccountSwitchInterval
+			}
+			if pcfg.ReplayInlineLimit == nil {
+				pcfg.ReplayInlineLimit = opt.ReplayInlineLimit
+			}
+			if pcfg.ArchiveMode == "" {
+				pcfg.ArchiveMode = opt.ArchiveMode
 			}
 			if pcfg.PerAccountConcurrency == nil {
 				pcfg.PerAccountConcurrency = opt.PerAccountConcurrency
@@ -308,6 +316,14 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 	if accountSwitchInterval == "" {
 		accountSwitchInterval = "off"
 	}
+	replayInlineLimit := 250_000
+	if pcfg.ReplayInlineLimit != nil && *pcfg.ReplayInlineLimit >= 0 {
+		replayInlineLimit = *pcfg.ReplayInlineLimit
+	}
+	archiveMode := strings.ToLower(strings.TrimSpace(pcfg.ArchiveMode))
+	if archiveMode != "full" {
+		archiveMode = "history"
+	}
 
 	cfg := config.Config{
 		AuthStatePaths:        []string{accountsDir},
@@ -321,6 +337,8 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 		MaxAccountSwitches:    maxAccountSwitches,
 		MaxQuotaSwitches:      maxQuotaSwitches,
 		AccountSwitchInterval: accountSwitchInterval,
+		ReplayInlineLimit:     replayInlineLimit,
+		ArchiveMode:           archiveMode,
 		AccountOrder:          accountOrder,
 		ModelAccounts:         modelAccounts,
 		ModelMapping:          modelMapping,

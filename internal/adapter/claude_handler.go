@@ -637,13 +637,16 @@ func claudeReplayPrompt(turns []transcriptTurn, activeUserTurn int, hasSummary b
 		turns[activeUserTurn].Text = "[Current user request]\n" + turns[activeUserTurn].Text
 	}
 	prompt := renderTranscript(turns, suffix)
-	if utf8.RuneCountInString(prompt) <= replayInlineLimit {
+	if utf8.RuneCountInString(prompt) <= archiveInlineLimit() {
 		return prompt, files
 	}
 	archive := func(body string) []gemini.FileData {
 		file := gemini.FileData{FileName: "message.txt", MimeType: "text/plain"}
 		file.Data = []byte(body)
 		return append(files, file)
+	}
+	if archiveAllMode() && strings.TrimSpace(suffix) != "" {
+		return gemini.LongPromptInstruction + suffix, archive(renderTranscript(turns, ""))
 	}
 	archiveStart := systemEnd
 	if hasSummary {

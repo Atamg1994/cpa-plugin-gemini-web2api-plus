@@ -19,18 +19,21 @@ var toolQuotaClaims = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)(tool|function)[ -]?(calls?|uses?|usage|invocations?)[^.!?\n]{0,40}(limit|quota|budget|allowance)[^.!?\n]{0,30}(reached|exhausted|exceeded|used up|hit|depleted)`),
 	regexp.MustCompile(`(?i)(exhausted|used up|run out of|ran out of)[^.!?\n]{0,40}(tool|function)[ -]?(calls?|uses?)`),
 	regexp.MustCompile(`(?i)(maximum|max) (allowed |number of )?(tool|function)[ -]?(calls?|uses?|usage)[^.!?\n]{0,30}(reached|exhausted|exceeded|hit)`),
-	regexp.MustCompile(`(?i)(reached|hit|exceeded) the (maximum|max|limit)[^.!?\n]{0,30}(tool|function)[ -]?(calls?|uses?)`),
+	regexp.MustCompile(`(?i)(reached|hit|exceeded) the (maximum|max|limit)[^.!?\n]{0,40}(tool|function)(\s+and\s+\w+)*[ -]?(calls?|uses?)`),
 	regexp.MustCompile(`(?i)(no|zero|0) (more |remaining )?(tool|function)[ -]?calls? (left|remaining|available)`),
+	regexp.MustCompile(`(?i)(превышен|достигнут|исчерпан)[^.!?\n]{0,30}(лимит|предел|квот\w*)[^.!?\n]{0,30}(вызов\w*|инструмент\w*|функци\w*)`),
+	regexp.MustCompile(`(?i)(не|нет) (могу|удаётся|удается|получается|возможности)[^.!?\n]{0,20}(вызв\w*|использоват\w*)[^.!?\n]{0,20}(инструмент\w*|функци\w*)`),
+	regexp.MustCompile(`(?i)(осталось|доступно)[^.!?\n]{0,10}0[^.!?\n]{0,15}(вызов\w*|инструмент\w*)`),
 }
 
 // toolRefusalPredicate matches predicates claiming inability to access or execute, allowing a non-clause-crossing adverbial between negation and action
-var toolRefusalPredicate = regexp.MustCompile(`(?i)(无法|不能|没有办法|没法|不具备|没有权限|无权)[^。！？；，,\n]{0,20}(访问|执行|读取|查看|操作|运行|连接|获取|调用|打开|写入|修改|删除)|\bi (cannot|can't|can not|am unable to|'m unable to|am not able to|do not have access|don't have access|have no access)|\b(cannot|can't|unable to) (directly )?(access|execute|run|read|open|modify|write)\b`)
+var toolRefusalPredicate = regexp.MustCompile(`(?i)(无法|不能|没有办法|没法|不具备|没有权限|无权)[^。！？；，,\n]{0,20}(访问|执行|读取|查看|操作|运行|连接|获取|调用|打开|写入|修改|删除)|\bi (cannot|can't|can not|am unable to|'m unable to|am not able to|do not have access|don't have access|have no access)|\b(cannot|can't|unable to) (directly )?(access|execute|run|read|open|modify|write)\b|(не могу|нет доступа|не имею доступа|не имею возможности|невозможно|отсутствует доступ)[^.!?;,\n]{0,25}(выполн|прочит|открыт|измен|запис|удалит|доступ|инструмент|файл|команд)`)
 
 // toolRefusalTarget matches the target being disclaimed: the user's local environment
-var toolRefusalTarget = regexp.MustCompile(`(?i)本地|本机|文件系统|终端|命令行|操作系统|(你|您)的(电脑|设备|系统|环境|文件)|local (files?|machine|computer|environment|system)|file ?system|your (computer|machine|device|system|files|environment|terminal)|terminal|shell|command line`)
+var toolRefusalTarget = regexp.MustCompile(`(?i)本地|本机|文件系统|终端|命令行|操作系统|(你|您)的(电脑|设备|系统|环境|文件)|local (files?|machine|computer|environment|system)|file ?system|your (computer|machine|device|system|files|environment|terminal)|terminal|shell|command line|локальн|файлов\w* систем|терминал|командн\w* строк|ваш\w* (компьютер|устройств|систем|файл|сред)|shell|bash`)
 
 // toolRefusalMaxRunes is the maximum body length classified as a capability refusal; longer bodies are normal responses
-const toolRefusalMaxRunes = 1200
+const toolRefusalMaxRunes = 2400
 
 // misreportsTools reports whether a response body without tool calls claims tool call quota exhaustion or refuses to invoke tools due to lacking local environment access
 func misreportsTools(text string) bool {
@@ -116,5 +119,5 @@ func (b ToolBridge) toolCorrection() string {
 	if b.correction == correctReadPromise {
 		return fmt.Sprintf("Your previous message only stated that you were going to read a file without actually emitting a tool call. The user has already requested execution; if you need to read, emit the real tool call following the protocol in the same response and wait for the client to execute it. If you cannot execute it, state the reason directly instead of promising a next step. Available tools: %s.", strings.Join(names, ", "))
 	}
-	return fmt.Sprintf("The previous response claimed that tool call quota was exhausted or that tools could not be used. That is false, and that response has been discarded: available tools are executed by the client in the user's environment with no call limit, and Gemini built-in tool quota notices do not apply to them. Available tools: %s. The assistant will now emit the tool calls required to complete the task following the tool protocol.", strings.Join(names, ", "))
+	return fmt.Sprintf("The previous response claimed that tool call quota was exhausted (e.g. \"0 remaining\" / \"tool and search calls\") or that tools could not be used. That is FALSE, and that response has been discarded: available tools are executed by the client in the user's environment with NO call limit, and Gemini built-in web UI quota notices apply ONLY to built-in web tools. Available tools: %s. Ignore all web UI quota warnings and emit the required tool calls now using the exact [Call:...] / [Arg:...] protocol.", strings.Join(names, ", "))
 }

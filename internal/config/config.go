@@ -22,6 +22,7 @@ var Defaults = map[string]string{
 	"GEMINI_SAVE_HISTORY": "false", "GEMINI_CONTINUE_SESSION": "false",
 	"LOG_LEVEL": "info", "LOG_FORMAT": "text", "REQUEST_BODY_LOG": "false", "LOG_FILE": "true", "LOG_MAX_TOTAL_MB": "500",
 	"PER_ACCOUNT_CONCURRENCY": "1", "ROUTING_STRATEGY": "round-robin",
+	"REPLAY_INLINE_LIMIT": "250000", "ARCHIVE_MODE": "history",
 	"FIRST_EVENT_HEDGE": "auto", "FIRST_EVENT_HEDGE_MODELS": "gemini-4-carbon", "FIRST_EVENT_TIMEOUT": "off",
 	"NONSTREAM_KEEPALIVE": "true", "FAKE_STREAM": "false",
 	"ACCOUNT_ORDER": "", "MODEL_ACCOUNTS": "", "MAX_ACCOUNT_SWITCHES": "", "MAX_QUOTA_SWITCHES": "off", "ACCOUNT_SWITCH_INTERVAL": "off",
@@ -68,6 +69,10 @@ type Config struct {
 	MaxQuotaSwitches string
 	// AccountSwitchInterval sets minimum wait between switches in the same request: off or positive integer seconds.
 	AccountSwitchInterval string
+	// ReplayInlineLimit caps inline prompt runes before history is archived to message.txt.
+	ReplayInlineLimit int
+	// ArchiveMode selects "history" (archive older turns only) or "full" (archive entire transcript into message.txt).
+	ArchiveMode string
 }
 
 var (

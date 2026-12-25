@@ -75,12 +75,12 @@ Open the CLIProxyAPI Management Center (or EasyCLIProxyAPI desktop app), go to *
 
 ### Option 2: Download Prebuilt Binary from GitHub Releases
 1. Download the archive for your platform from [Releases](https://github.com/rapro-lab/cpa-plugin-gemini-web2api-plus/releases):
-   - macOS Apple Silicon: `gemini-web2api-plus_1.1.2_darwin_arm64.zip`
-   - macOS Intel: `gemini-web2api-plus_1.1.2_darwin_amd64.zip`
-   - Linux x86_64: `gemini-web2api-plus_1.1.2_linux_amd64.zip`
-   - Linux ARM64: `gemini-web2api-plus_1.1.2_linux_arm64.zip`
-   - Windows x86_64: `gemini-web2api-plus_1.1.2_windows_amd64.zip`
-   - Windows ARM64: `gemini-web2api-plus_1.1.2_windows_arm64.zip`
+   - macOS Apple Silicon: `gemini-web2api-plus_1.1.3_darwin_arm64.zip`
+   - macOS Intel: `gemini-web2api-plus_1.1.3_darwin_amd64.zip`
+   - Linux x86_64: `gemini-web2api-plus_1.1.3_linux_amd64.zip`
+   - Linux ARM64: `gemini-web2api-plus_1.1.3_linux_arm64.zip`
+   - Windows x86_64: `gemini-web2api-plus_1.1.3_windows_amd64.zip`
+   - Windows ARM64: `gemini-web2api-plus_1.1.3_windows_arm64.zip`
 2. Extract `gemini-web2api-plus.{dylib,so,dll}` into CLIProxyAPI's plugin directory:
    ```text
    plugins/<goos>/<goarch>/gemini-web2api-plus.{dylib,so,dll}
@@ -129,6 +129,8 @@ plugins:
       max_account_switches: -1
       max_quota_switches: "auto"
       account_switch_interval: "off"
+      replay_inline_limit: 250000
+      archive_mode: "history"
       account_cooldown: "2m"
       session_ttl: "30m"
       init_timeout: "20s"
@@ -157,6 +159,8 @@ plugins:
 | `max_account_switches` | `int` | `-1` | Max non-quota failovers per request (`-1` automatic, `0` disabled) |
 | `max_quota_switches` | `string` | `"off"` | Max failovers on quota exhaustion (`off`, `auto`, or non-negative integer) |
 | `account_switch_interval` | `string` | `"off"` | Delay before retrying on a switched account (`off`, `2`, or `2s`) |
+| `replay_inline_limit` | `int` | `250000` | Max inline prompt runes before conversation history is archived into `message.txt` (lower = faster web UI, higher = fewer uploads) |
+| `archive_mode` | `string` | `"history"` | Archive mode when the limit is exceeded: `history` (older turns only, latest user turn stays inline) or `full` (entire conversation goes to `message.txt`) |
 | `account_cooldown` | `string` | `"2m"` | Default cooldown duration on transient failures or rate limits |
 | `session_ttl` | `string` | `"30m"` | Multi-turn conversation affinity duration |
 | `init_timeout` | `string` | `"20s"` | Timeout for initializing and probing a single account |

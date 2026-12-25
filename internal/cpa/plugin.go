@@ -210,7 +210,7 @@ func (p *Plugin) handleRegister(raw []byte) (any, error) {
 			Name:             PluginID,
 			Version:          app.Version(),
 			Author:           "rapro-lab (Upstream: Mag1cFall & jianli9158)",
-			GitHubRepository: "https://github.com/rapro-lab/cpa-plugin-gemini-web2api-plus",
+			GitHubRepository: "https://github.com/Atamg1994/cpa-plugin-gemini-web2api-plus",
 			Logo:             "https://raw.githubusercontent.com/rapro-lab/cpa-plugin-gemini-web2api-plus/main/logo.png",
 			ConfigFields: []pluginapi.ConfigField{
 				{
@@ -321,6 +321,19 @@ func (p *Plugin) handleRegister(raw []byte) (any, error) {
 					Type:        pluginapi.ConfigFieldTypeString,
 					Default:     "off",
 					Description: "Delay before retrying on a switched account (off or positive duration/seconds)",
+				},
+				{
+					Name:        "replay_inline_limit",
+					Type:        pluginapi.ConfigFieldTypeInteger,
+					Default:     250000,
+					Description: "Maximum inline prompt runes before conversation history is archived into message.txt",
+				},
+				{
+					Name:        "archive_mode",
+					Type:        pluginapi.ConfigFieldTypeEnum,
+					Default:     "history",
+					EnumValues:  []string{"history", "full"},
+					Description: "Archive mode when threshold exceeded: 'history' (older turns only) or 'full' (entire conversation)",
 				},
 				{
 					Name:        "hidden_models",

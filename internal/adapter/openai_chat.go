@@ -469,11 +469,14 @@ func chatReplayPrompt(turns []transcriptTurn, turnFiles [][]gemini.FileData, suf
 		first += len(group)
 	}
 	prompt := renderTranscript(turns, suffix)
-	if utf8.RuneCountInString(prompt) <= replayInlineLimit {
+	if utf8.RuneCountInString(prompt) <= archiveInlineLimit() {
 		return prompt, files
 	}
 	archive := func(body string) []gemini.FileData {
 		return append(files, gemini.FileData{Data: []byte(body), FileName: "message.txt", MimeType: "text/plain"})
+	}
+	if archiveAllMode() && strings.TrimSpace(suffix) != "" {
+		return gemini.LongPromptInstruction + suffix, archive(renderTranscript(turns, ""))
 	}
 	systemEnd := 0
 	for systemEnd < len(turns) && turns[systemEnd].Role == "system" {

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -414,8 +415,34 @@ func renderTranscript(turns []transcriptTurn, suffix string) string {
 	return builder.String()
 }
 
-// replayInlineLimit caps inline prompt runes during full history replay; older history beyond this is archived into message.txt so oversized single-turn prompts do not lose the trailing active task and tool protocol in Gemini Web Task mode.
+// replayInlineLimit is the default inline prompt rune cap during full history replay.
 const replayInlineLimit = 250_000
+
+var (
+	configuredReplayInlineLimit atomic.Int64
+	configuredArchiveFull       atomic.Bool
+)
+
+func init() {
+	configuredReplayInlineLimit.Store(replayInlineLimit)
+}
+
+// SetArchivePolicy configures the inline prompt rune threshold and archive mode ("history" or "full").
+func SetArchivePolicy(limit int, mode string) {
+	if limit < 0 {
+		limit = replayInlineLimit
+	}
+	configuredReplayInlineLimit.Store(int64(limit))
+	configuredArchiveFull.Store(strings.EqualFold(strings.TrimSpace(mode), "full"))
+}
+
+func archiveInlineLimit() int {
+	return int(configuredReplayInlineLimit.Load())
+}
+
+func archiveAllMode() bool {
+	return configuredArchiveFull.Load()
+}
 
 // transcriptPrompt formats the transcript and protocol suffix into a prompt; when exceeding the web input limit, moves the transcript body into a message.txt attachment while keeping tool and output-format instructions inline.
 func transcriptPrompt(turns []transcriptTurn, suffix string, files []gemini.FileData) (string, []gemini.FileData) {

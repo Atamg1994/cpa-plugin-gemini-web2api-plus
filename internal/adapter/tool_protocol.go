@@ -303,19 +303,47 @@ func typedValue(root, schema json.RawMessage, raw string) (json.RawMessage, erro
 		return marshalJSON(raw)
 	}
 	trimmed := strings.TrimSpace(raw)
-	decoder := json.NewDecoder(strings.NewReader(trimmed))
-	decoder.UseNumber()
-	var value any
-	if trimmed != "" && decoder.Decode(&value) == nil && ensureJSONEnd(decoder) == nil {
-		kind := jsonKind(value)
-		if kind != "string" && (len(types) == 0 || types[kind] || kind == "integer" && types["number"]) {
-			return json.RawMessage(trimmed), nil
+	if normalized, ok := decodeTypedJSON(trimmed, types); ok {
+		return normalized, nil
+	}
+	if unescaped := unescapeMarkdownJSON(trimmed); unescaped != trimmed {
+		if normalized, ok := decodeTypedJSON(unescaped, types); ok {
+			return normalized, nil
 		}
 	}
 	if len(types) == 0 || types["string"] {
 		return marshalJSON(raw)
 	}
 	return nil, fmt.Errorf("raw value is not JSON of type %s", strings.Join(slices.Sorted(maps.Keys(types)), ", "))
+}
+
+func decodeTypedJSON(trimmed string, types map[string]bool) (json.RawMessage, bool) {
+	if trimmed == "" {
+		return nil, false
+	}
+	decoder := json.NewDecoder(strings.NewReader(trimmed))
+	decoder.UseNumber()
+	var value any
+	if decoder.Decode(&value) != nil || ensureJSONEnd(decoder) != nil {
+		return nil, false
+	}
+	kind := jsonKind(value)
+	if kind != "string" && (len(types) == 0 || types[kind] || kind == "integer" && types["number"]) {
+		return json.RawMessage(trimmed), true
+	}
+	return nil, false
+}
+
+// unescapeMarkdownJSON strips backslash escapes that upstream Markdown rendering occasionally inserts before structural JSON brackets or underscores.
+func unescapeMarkdownJSON(text string) string {
+	var replacer = strings.NewReplacer(
+		`\[`, `[`,
+		`\]`, `]`,
+		`\{`, `{`,
+		`\}`, `}`,
+		`\_`, `_`,
+	)
+	return replacer.Replace(text)
 }
 
 // schemaTypes collects JSON types declared via type, anyOf, oneOf, allOf, enum, const, and local $ref; seen tracks visited refs
