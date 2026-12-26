@@ -319,7 +319,7 @@ func yieldingRelease(client *gemini.Client, release func()) (func(), func(), gem
 }
 
 // startAttempt runs a generation attempt asynchronously on client, releasing the slot and reporting account status on completion; superseded, first-event-timed-out, or panicked attempts do not report account failures
-func startAttempt(ctx context.Context, pool *balancer.AccountPool, gate *outputGate, client *gemini.Client, accountID string, release func(), hedge bool, run attemptRunner, onEvent func(gemini.Event) error, model string) *generationAttempt {
+func startAttempt(ctx context.Context, pool *balancer.AccountPool, gate *outputGate, client *gemini.Client, accountID string, release func(), hedge bool, allowYield bool, run attemptRunner, onEvent func(gemini.Event) error, model string) *generationAttempt {
 	attemptCtx, cancelCause := context.WithCancelCause(ctx)
 	cancel := func() { cancelCause(context.Canceled) }
 	attempt := &generationAttempt{
@@ -347,7 +347,13 @@ func startAttempt(ctx context.Context, pool *balancer.AccountPool, gate *outputG
 		}
 	}
 	emit := gate.emitter(attempt, onEvent)
-	finish, firstContent, suspend := yieldingRelease(client, release)
+	finish := release
+	firstContent := func() {}
+	// When slot yielding is disabled, return alreadyReleased=true so awaitTurn keeps the slot until attempt completion.
+	var suspend gemini.SlotYieldController = func() (func(), bool) { return func() {}, true }
+	if allowYield {
+		finish, firstContent, suspend = yieldingRelease(client, release)
+	}
 	attemptCtx = gemini.WithSlotYieldController(attemptCtx, suspend)
 	go func() {
 		defer close(attempt.done)
@@ -361,7 +367,7 @@ func startAttempt(ctx context.Context, pool *balancer.AccountPool, gate *outputG
 		}()
 		firstContentSeen := false
 		attempt.result, attempt.err = run(attemptCtx, client, accountID, func(event gemini.Event) error {
-			if contentEvent(event) {
+			if contentEvent(event) || event.Kind == gemini.EventMCPTool {
 				firstContentSeen = true
 				firstContent()
 				stopTimeout()
@@ -402,10 +408,10 @@ type hedgeTarget struct {
 }
 
 // raceFirstEvent runs the primary request on client; when target is non-nil and the first-event wait exceeds target.delay, it starts a hedge on an idle account; whichever emits the first content event continues outputting while the other is cancelled; returns the winning or last-failing result and accountID
-func raceFirstEvent(ctx context.Context, pool *balancer.AccountPool, model string, client *gemini.Client, accountID string, release func(), run attemptRunner, onEvent func(gemini.Event) error, target *hedgeTarget) (generationResult, string, error) {
+func raceFirstEvent(ctx context.Context, pool *balancer.AccountPool, model string, client *gemini.Client, accountID string, release func(), allowYield bool, run attemptRunner, onEvent func(gemini.Event) error, target *hedgeTarget) (generationResult, string, error) {
 	trace := logging.FromContext(ctx)
 	gate := &outputGate{}
-	primary := startAttempt(ctx, pool, gate, client, accountID, release, false, run, onEvent, model)
+	primary := startAttempt(ctx, pool, gate, client, accountID, release, false, allowYield, run, onEvent, model)
 	var hedge *generationAttempt
 	var check <-chan time.Time
 	if target != nil {
@@ -494,7 +500,7 @@ func raceFirstEvent(ctx context.Context, pool *balancer.AccountPool, model strin
 			gate.racing = true
 			gate.mu.Unlock()
 			trace.Progress("WARN", hedgeAccountID, "Launching hedge request", "primary_waited", time.Since(primary.started).Round(time.Millisecond), "threshold", target.delay.Round(time.Millisecond), "primary_account", accountID)
-			hedge = startAttempt(logging.WithRequest(ctx, trace.Hedge()), pool, gate, hedgeClient, hedgeAccountID, hedgeRelease, true, target.run, onEvent, model)
+			hedge = startAttempt(logging.WithRequest(ctx, trace.Hedge()), pool, gate, hedgeClient, hedgeAccountID, hedgeRelease, true, true, target.run, onEvent, model)
 			hedgeClaimed, hedgeDone = hedge.claimed, hedge.done
 		}
 	}

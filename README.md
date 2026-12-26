@@ -5,37 +5,33 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Mag1cFall/Gemini-Web2API"><img src="https://img.shields.io/badge/Upstream-Mag1cFall%2FGemini--Web2API%20v0.2.3%2B-blue?style=flat-square" alt="Upstream Gemini-Web2API" /></a>
+  <a href="https://github.com/Mag1cFall/Gemini-Web2API"><img src="https://img.shields.io/badge/Upstream-Mag1cFall%2FGemini--Web2API%20v0.2.4%2B-blue?style=flat-square" alt="Upstream Gemini-Web2API" /></a>
   <a href="https://github.com/router-for-me/CLIProxyAPI"><img src="https://img.shields.io/badge/Host-CLIProxyAPI%20C%20ABI%20v1-emerald?style=flat-square" alt="CLIProxyAPI C ABI v1" /></a>
   <a href="https://github.com/rapro-lab/cpa-plugin-gemini-web2api-plus/releases"><img src="https://img.shields.io/github/v/release/rapro-lab/cpa-plugin-gemini-web2api-plus?style=flat-square" alt="Latest Release" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="MIT License" /></a>
 </p>
 
 > **Upstream Attribution & Acknowledgements**  
-> **Gemini-Web2API Plus** (`gemini-web2api-plus`) is an actively maintained, English-first native **[CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI)** dynamic-library plugin (C ABI v1 / Schema v10) built on **[Mag1cFall/Gemini-Web2API](https://github.com/Mag1cFall/Gemini-Web2API)** (`v0.2.3` + PRs `#45` & `#48`) and the original CLIProxyAPI plugin port by **[jianli9158/cpa-plugin-gemini-web2api](https://github.com/jianli9158/cpa-plugin-gemini-web2api)** under the [MIT License](./LICENSE).
+> **Gemini-Web2API Plus** (`gemini-web2api-plus`) is an actively maintained, English-first native **[CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI)** dynamic-library plugin (C ABI v1 / Schema v10) built on **[Mag1cFall/Gemini-Web2API](https://github.com/Mag1cFall/Gemini-Web2API)** (`v0.2.4`) and the original CLIProxyAPI plugin port by **[jianli9158/cpa-plugin-gemini-web2api](https://github.com/jianli9158/cpa-plugin-gemini-web2api)** (`v1.1.0`) under the [MIT License](./LICENSE).
 >
 > It uses an isolated plugin ID (`gemini-web2api-plus`), isolated data directory (`~/.gemini-web2api-plus`), isolated auth prefix (`gemini-web2api-plus-*.json`), and isolated management routes (`/v0/management/gemini-web2api-plus/*`) so it can safely coexist with other Gemini Web plugins without conflicts.
 
 ---
 
-## What's New in Gemini-Web2API Plus (`v1.1.0`)
+## What's New in Gemini-Web2API Plus (`v1.2.0`)
 
-- **Synced to Upstream `v0.2.3` + PRs `#45` & `#48`**:
-  - Chrome 142–158 TLS/HTTP2 fingerprint emulation (`Mag1cFall/fhttp` + `bogdanfinn/tls-client`) with automatic IPv6-to-IPv4 `/sorry` redirect fallback.
-  - Latest Gemini Web models, persistent upstream model-rename tracking, `least-used` quota-aware routing, `first_event_timeout`, `max_account_switches`, `max_quota_switches`, and `account_switch_interval`.
-  - Flexible duration parsing (`"45"` or `"45s"`) in `first_event_timeout` and `account_switch_interval`.
+- **Synced to Upstream `Mag1cFall/Gemini-Web2API` `v0.2.4` & `jianli9158` `v1.1.0`**:
+  - **Camoufox Per-Account Fingerprint Isolation + Chrome Fallback**: `login_browser: auto` automatically prefers a locally installed **Camoufox** executable (persisting independent hardware, Canvas, WebGL, Audio, Font, and timezone fingerprints per account in `camoufox-fingerprint.json`, strictly read-only with zero auto-downloads), falling back cleanly to an isolated local Chrome temporary-profile window if Camoufox is absent or fails to launch.
+  - **Upgraded Protocol, Tool Bridge & Scheduling**: Chrome 142–159 TLS/HTTP2 profiles, IPv6-to-IPv4 `/sorry` CAPTCHA fallback, `SameModelIDs` / `ModelGroup` multi-tier model identity tracking, `<prohibit_tool_calling>` stripping, required parameter summaries on delta tool-continuation turns (`declaredSummary`), `task_thinking` flag for explicit thinking levels on `-task` models, `pending_chats` cleanup persistence, rotating proxy CAPTCHA exit probing (`ReleaseExit`), and per-egress initialization rate limiting.
+  - **Multi-Client Context Accuracy (Plus Exclusive)**: Tool-definition overlap deduplication across delta continuation turns (`toolTokens`) and near-1M Claude compaction support preserved cleanly.
 - **100% English Localization**: Console UI, CLI flags, API errors, logs, comments, and documentation fully localized in English.
 - **Embedded MCP Streamable HTTP Server**:
   - Expose Gemini Web media & research tools (`generate_image`, `create_video_task`, `get_video_status`, `generate_music`, `start_deep_research`, `get_deep_research`, `web_search`) to any MCP client (Claude Code, Cursor, Antigravity, etc.) via optional `mcp_listen` (e.g. `127.0.0.1:8318` → `http://127.0.0.1:8318/mcp`) + optional `mcp_token` bearer auth, as well as `/v0/management/gemini-web2api-plus/mcp`.
 - **Upgraded Embedded Web Console** (`/v0/resource/plugins/gemini-web2api-plus/accounts`):
+  - Live Camoufox / Chrome detection badges, per-login browser engine selector (`auto` / `camoufox` / `chrome`), and `🦊 Camoufox Isolated` account badges.
   - Official **5-hour and 7-day quota bars** with countdowns and one-click **Refresh Quotas**.
   - **Per-account & global proxy probing** (latency, exit IP, Google `/sorry` CAPTCHA detection).
   - **24h Request Activity** table backed by SQLite `requestdb` (TTFT, total latency, tokens, status codes, errors).
-  - Clickable **MCP endpoint badge** (one-click copy), preserved per-account proxy on relogin, and real-time cooldown/high-demand indicators.
-- **Smarter Scheduling & Sync**:
-  - Dedicated routing for `gemini-gif` and `gemini-video-gif`.
-  - Automatic CPA host auth sync after background cookie rotation and session-expiry warnings.
-  - Deprioritizes accounts flagged for high-demand model mismatch (`avoided_models`) in `scheduler.pick`.
 
 ---
 
@@ -75,12 +71,12 @@ Open the CLIProxyAPI Management Center (or EasyCLIProxyAPI desktop app), go to *
 
 ### Option 2: Download Prebuilt Binary from GitHub Releases
 1. Download the archive for your platform from [Releases](https://github.com/rapro-lab/cpa-plugin-gemini-web2api-plus/releases):
-   - macOS Apple Silicon: `gemini-web2api-plus_1.1.2_darwin_arm64.zip`
-   - macOS Intel: `gemini-web2api-plus_1.1.2_darwin_amd64.zip`
-   - Linux x86_64: `gemini-web2api-plus_1.1.2_linux_amd64.zip`
-   - Linux ARM64: `gemini-web2api-plus_1.1.2_linux_arm64.zip`
-   - Windows x86_64: `gemini-web2api-plus_1.1.2_windows_amd64.zip`
-   - Windows ARM64: `gemini-web2api-plus_1.1.2_windows_arm64.zip`
+   - macOS Apple Silicon: `gemini-web2api-plus_1.2.0_darwin_arm64.zip`
+   - macOS Intel: `gemini-web2api-plus_1.2.0_darwin_amd64.zip`
+   - Linux x86_64: `gemini-web2api-plus_1.2.0_linux_amd64.zip`
+   - Linux ARM64: `gemini-web2api-plus_1.2.0_linux_arm64.zip`
+   - Windows x86_64: `gemini-web2api-plus_1.2.0_windows_amd64.zip`
+   - Windows ARM64: `gemini-web2api-plus_1.2.0_windows_arm64.zip`
 2. Extract `gemini-web2api-plus.{dylib,so,dll}` into CLIProxyAPI's plugin directory:
    ```text
    plugins/<goos>/<goarch>/gemini-web2api-plus.{dylib,so,dll}
@@ -135,6 +131,10 @@ plugins:
       model_prefix: "gemini-web-plus/"
       route_unprefixed_models: true
       sync_auth_files: true
+      task_thinking: false
+      login_browser: "auto"      # auto (Camoufox if installed, else Chrome) | camoufox | chrome
+      camoufox_path: ""          # optional path to local Camoufox executable or .app
+      chrome_path: ""            # optional path to local Chrome / Edge / Brave
       # Optional embedded MCP Streamable HTTP server:
       mcp_listen: "127.0.0.1:8318"
       mcp_token: ""
@@ -167,6 +167,10 @@ plugins:
 | `sync_auth_files` | `bool` | `true` | Automatically sync `gemini-web2api-plus-<id>.json` files under `~/.cli-proxy-api/` |
 | `mcp_listen` | `string` | `""` | Optional local address for the embedded MCP Streamable HTTP server (e.g. `127.0.0.1:8318`) |
 | `mcp_token` | `string` | `""` | Optional bearer token for the embedded MCP server |
+| `task_thinking` | `bool` | `false` | Allow explicit Chat thinking levels on `-task` models when supported by the chat policy |
+| `login_browser` | `enum` | `"auto"` | Isolated login browser strategy: `auto` (Camoufox first, Chrome fallback), `camoufox`, or `chrome` |
+| `camoufox_path` | `string` | `""` | Optional path to a locally installed Camoufox binary or macOS `.app` bundle |
+| `chrome_path` | `string` | `""` | Optional path to a locally installed Chrome / Chromium / Edge / Brave executable |
 
 ---
 
@@ -174,7 +178,7 @@ plugins:
 
 ### Sign In to Google Gemini Web
 1. Open the embedded console at `http://127.0.0.1:8317/v0/resource/plugins/gemini-web2api-plus/accounts` (or click **Gemini Web Plus** in EasyCLIProxyAPI / CPA Management Center).
-2. Click **"Launch Local Chrome Incognito Login"** (auto-captures credentials and closes) or paste a `Cookie` header / Cookie-Editor JSON / Netscape `cookies.txt` / Playwright `storage-state.json`.
+2. Click **"Launch Isolated Browser Login"** (uses locally installed Camoufox for per-account fingerprint isolation when present, falling back to an isolated local Chrome window; auto-captures credentials and closes) or paste a `Cookie` header / Cookie-Editor JSON / Netscape `cookies.txt` / Playwright `storage-state.json`.
 
 ### Connect an MCP Client (Image, Video, Music, Deep Research, Web Search)
 Set `mcp_listen: "127.0.0.1:8318"` in `config.yaml`, restart CPA, and point your MCP client to:

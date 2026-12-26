@@ -250,7 +250,7 @@ func (p *Plugin) collectCatalogModelsForAccount(accountID string) []pluginapi.Mo
 					for _, old := range olds {
 						rename := renames[old]
 						target, ok := byID[rename.Current]
-						if _, exists := byID[old]; !ok || exists || target.Hash != rename.Hash || config.IsModelHidden(old, false) {
+						if _, exists := byID[old]; !ok || exists || config.IsModelHidden(old, false) {
 							continue
 						}
 						target.ID, target.AliasOf, target.Default = old, rename.Current, false

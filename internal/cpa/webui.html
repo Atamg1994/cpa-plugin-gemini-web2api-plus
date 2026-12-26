@@ -641,27 +641,40 @@
   <div class="glass-card">
     <div class="section-header">
       <h2 class="section-title">Add / Sign In Google Gemini Web Account</h2>
-      <span style="font-size:12px; color:var(--muted);">Launch an isolated local Chrome window (auto-closes &amp; saves) or paste Cookie / StorageState</span>
+      <span style="font-size:12px; color:var(--muted);">Prefers locally installed Camoufox for hardware/fingerprint isolation (never auto-downloads), falling back to an isolated Chrome window</span>
     </div>
 
     <div class="login-grid">
       <div class="method-panel recommended">
         <div>
           <div class="method-title">
-            <span>Method 1: One-Click Local Chrome Login</span>
-            <span class="badge success">Recommended · Auto Capture</span>
+            <span>Method 1: One-Click Isolated Browser Login</span>
+            <span id="browserEngineBadge" class="badge accent">Detecting browser environment...</span>
           </div>
           <div id="chromeLoginHint" class="method-desc">
-            Launches an isolated local Chrome incognito window (using a separate temporary profile without touching your existing browser data). After you sign in to Google, credentials are captured automatically and the window closes.
+            Automatically prefers locally installed <strong>Camoufox</strong> (persisting independent hardware, Canvas, WebGL, Audio, Font, and timezone fingerprints per account), falling back to an isolated local Chrome temporary-profile window if unavailable. Strictly follows CPA rules and never auto-downloads browser binaries.
           </div>
-          <div style="margin-bottom: 12px;">
-            <label class="field-label" for="chromeLoginProxy">Dedicated Per-Account Login Proxy (optional; leave blank for global/direct)</label>
-            <input type="text" id="chromeLoginProxy" placeholder="e.g. http://127.0.0.1:7890 or socks5://127.0.0.1:1080" style="width:100%;" />
+          <div id="browserDetectionDetail" style="font-size:11px; color:var(--muted); background:rgba(9,14,26,0.45); border:1px solid var(--glass-border); border-radius:8px; padding:8px 10px; margin-bottom:10px; line-height:1.55;">
+            Checking local Camoufox / Chrome status...
+          </div>
+          <div class="row" style="margin-bottom: 12px;">
+            <div style="flex:1; min-width:210px;">
+              <label class="field-label" for="chromeLoginProxy">Dedicated Per-Account Login Proxy (optional; leave blank for global/direct)</label>
+              <input type="text" id="chromeLoginProxy" placeholder="e.g. http://127.0.0.1:7890 or socks5://127.0.0.1:1080" style="width:100%;" />
+            </div>
+            <div style="width:185px;">
+              <label class="field-label" for="loginBrowserMode">Browser Engine</label>
+              <select id="loginBrowserMode" style="width:100%;" onchange="updateLoginBrowserControls()">
+                <option value="auto">Auto (Camoufox first)</option>
+                <option value="camoufox">Camoufox only</option>
+                <option value="chrome">Local Chrome only</option>
+              </select>
+            </div>
           </div>
         </div>
         <div class="row" style="margin-top:4px;">
           <button id="chromeLoginBtn" class="success" onclick="loginWithChromeBrowser()" style="width:100%; padding:10px 16px; font-weight:600;">
-            🌐 Launch Local Chrome Incognito Login
+            🌐 Launch Isolated Browser Login
           </button>
         </div>
       </div>
@@ -803,6 +816,7 @@
 let lastRejectedKey = null;
 let latestAccounts = [];
 let latestCooldowns = [];
+let latestBrowserStatus = null;
 let proxyProbeResults = {};
 let editingProxyAccountId = null;
 let editingProxyDraft = '';
@@ -1011,6 +1025,21 @@ async function loadStatus() {
 
     document.getElementById('statAccounts').textContent = (counts.ready || 0) + ' / ' + (counts.total || 0);
     document.getElementById('statModels').textContent = data.models_count || 0;
+    latestBrowserStatus = data.browser || {
+      preferred: 'auto',
+      selected_engine: data.camoufox_available ? 'camoufox' : (data.chrome_available ? 'chrome' : ''),
+      camoufox_available: Boolean(data.camoufox_available),
+      camoufox_binary: data.camoufox_binary || '',
+      camoufox_version: data.camoufox_version || '',
+      chrome_available: Boolean(data.chrome_available),
+      chrome_binary: data.chrome_binary || '',
+      isolation_level: data.camoufox_available ? 'camoufox-fingerprint' : (data.chrome_available ? 'chrome-profile-only' : 'none')
+    };
+    const modeSel = document.getElementById('loginBrowserMode');
+    if (modeSel && !modeSel.dataset.userEdited && latestBrowserStatus.preferred) {
+      modeSel.value = latestBrowserStatus.preferred;
+    }
+    updateLoginBrowserControls();
 
     latestAccounts = data.accounts || [];
     latestCooldowns = deduplicateCooldowns(data.cooldowns || []);
@@ -1099,10 +1128,68 @@ function renderUsageCell(usage) {
   return '<div class="usage-stack">' + renderBar('5h', usage.current) + renderBar('7d', usage.weekly) + '</div>';
 }
 
+function updateLoginBrowserControls() {
+  const badge = document.getElementById('browserEngineBadge');
+  const detail = document.getElementById('browserDetectionDetail');
+  const btn = document.getElementById('chromeLoginBtn');
+  const sel = document.getElementById('loginBrowserMode');
+  const st = latestBrowserStatus;
+  if (!st) return;
+
+  const mode = sel ? sel.value : (st.preferred || 'auto');
+  let active = '';
+  if (mode === 'camoufox') {
+    active = st.camoufox_available ? 'camoufox' : '';
+  } else if (mode === 'chrome') {
+    active = st.chrome_available ? 'chrome' : '';
+  } else {
+    active = st.camoufox_available ? 'camoufox' : (st.chrome_available ? 'chrome' : '');
+  }
+
+  if (badge) {
+    if (active === 'camoufox') {
+      badge.textContent = '🦊 Camoufox Fingerprint Isolation' + (st.camoufox_version ? (' · v' + st.camoufox_version) : '');
+      badge.className = 'badge success';
+    } else if (active === 'chrome') {
+      badge.textContent = st.camoufox_available ? '🌐 Chrome Isolated Window' : '🌐 Chrome Fallback (Camoufox not found)';
+      badge.className = 'badge warning';
+    } else {
+      badge.textContent = 'No Local Browser Found';
+      badge.className = 'badge danger';
+    }
+  }
+
+  if (detail) {
+    const camouLine = st.camoufox_available
+      ? '<span style="color:#34d399;">✓ Camoufox ready</span>' + (st.camoufox_version ? (' (' + escapeHtml(st.camoufox_version) + ')') : '') + ' · <code>' + escapeHtml(st.camoufox_binary) + '</code>'
+      : '<span style="color:var(--muted);">○ Camoufox not found (install manually to /Applications, ~/runtime/camoufox, or set CAMOUFOX_PATH; never auto-downloaded)</span>';
+    const chromeLine = st.chrome_available
+      ? '<span style="color:#93c5fd;">✓ Chrome fallback ready</span> · <code>' + escapeHtml(st.chrome_binary) + '</code>'
+      : '<span style="color:var(--muted);">○ Chrome / Edge / Brave not found</span>';
+    detail.innerHTML = '<div>' + camouLine + '</div><div>' + chromeLine + '</div>';
+  }
+
+  if (btn && !btn.dataset.busy) {
+    if (active === 'camoufox') {
+      btn.textContent = '🦊 Launch Isolated Camoufox Login';
+      btn.className = 'success';
+      btn.disabled = false;
+    } else if (active === 'chrome') {
+      btn.textContent = '🌐 Launch Isolated Chrome Login';
+      btn.className = 'success';
+      btn.disabled = false;
+    } else {
+      btn.textContent = 'No Browser Available (Use Cookie Import)';
+      btn.className = 'secondary';
+      btn.disabled = true;
+    }
+  }
+}
+
 function renderAccounts(accounts, cooldowns) {
   const tbody = document.getElementById('accountsBody');
   if (!accounts.length) {
-    tbody.innerHTML = '<tr><td colspan="8" style="color:var(--muted); text-align:center; padding:26px;">No imported accounts yet (Guest session can still be used automatically). Use "Launch Local Chrome Incognito Login" or paste a Cookie above.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="8" style="color:var(--muted); text-align:center; padding:26px;">No imported accounts yet (Guest session can still be used automatically). Use "Launch Isolated Browser Login" or paste a Cookie above.</td></tr>';
     return;
   }
   const cdByAccount = new Map();
@@ -1191,10 +1278,14 @@ function renderAccounts(accounts, cooldowns) {
     const ctxText = acc.context_window ? (' (' + Math.round(acc.context_window / 1024) + 'K)') : '';
     const emailSub = (acc.email && acc.email !== acc.id) ? ('<div style="font-size:11px; color:var(--muted);">' + escapeHtml(acc.email) + '</div>') : '';
 
+    const sourceBadge = acc.fingerprint_isolated
+      ? '<span class="badge success" style="font-size:10px; padding:1px 7px;" title="Independent hardware/environment Camoufox fingerprint persisted for this account and reused on relogin">🦊 Camoufox Isolated</span>'
+      : '<span style="font-size:11px; color:var(--muted);">' + escapeHtml(acc.source || 'cookie') + '</span>';
+
     return '<tr>' +
       '<td><strong style="color:#fff;">' + escapeHtml(acc.id) + '</strong>' + emailSub + '</td>' +
       '<td><span class="badge ' + badgeClass + '"><span class="status-dot"></span>' + escapeHtml(acc.state) + '</span></td>' +
-      '<td><span class="badge ' + tierBadgeClass + '">' + escapeHtml(acc.benefit_tier || 'FREE') + '</span> <span style="font-size:11px; color:var(--muted);">' + escapeHtml(acc.source || 'cookie') + '</span></td>' +
+      '<td><span class="badge ' + tierBadgeClass + '">' + escapeHtml(acc.benefit_tier || 'FREE') + '</span> ' + sourceBadge + '</td>' +
       '<td style="font-weight:600;">' + (acc.models ? acc.models.length : 0) + escapeHtml(ctxText) + '</td>' +
       '<td>' + renderUsageCell(acc.usage) + '</td>' +
       '<td>' + proxyCell + '</td>' +
@@ -1355,33 +1446,43 @@ async function stopGuestSession() {
 async function loginWithChromeBrowser() {
   const btn = document.getElementById('chromeLoginBtn');
   const proxyInput = document.getElementById('chromeLoginProxy');
+  const modeSel = document.getElementById('loginBrowserMode');
   const proxy = proxyInput ? proxyInput.value.trim() : '';
+  const browser = modeSel ? modeSel.value : 'auto';
+  if (modeSel) modeSel.dataset.userEdited = '1';
   if (btn) {
+    btn.dataset.busy = '1';
     btn.disabled = true;
-    btn.textContent = 'Waiting for Chrome login window...';
+    btn.textContent = 'Waiting for isolated browser login...';
   }
   try {
-    showToast('Isolated local Chrome window launched. Sign in to Google and open Gemini Web; it will close automatically when done...', false);
-    const res = await apiCall('/v0/management/gemini-web2api-plus/accounts/login-browser', 'POST', { proxy });
+    showToast('Launching isolated local browser (Camoufox preferred, Chrome fallback). Sign in to Google and open Gemini Web...', false);
+    const res = await apiCall('/v0/management/gemini-web2api-plus/accounts/login-browser', 'POST', { proxy, browser });
     const accId = res.account ? res.account.id : '';
-    showToast('Chrome login succeeded; imported account: ' + accId, false);
+    const engine = (res.browser && res.browser.engine === 'camoufox') ? 'Camoufox (isolated fingerprint)' : 'Chrome isolated window';
+    const fallbackNote = (res.browser && res.browser.fallback_from) ? ' (auto-fallback from Camoufox)' : '';
+    showToast(engine + ' login succeeded' + fallbackNote + '; imported account: ' + accId, false);
     await loadStatus();
     loadLogs();
   } catch (e) {
-    showToast('Chrome login incomplete: ' + e.message, true);
+    showToast('Browser login incomplete: ' + e.message, true);
   } finally {
     if (btn) {
+      delete btn.dataset.busy;
       btn.disabled = false;
-      btn.textContent = '🌐 Launch Local Chrome Incognito Login';
     }
+    updateLoginBrowserControls();
   }
 }
 
 async function reloginAccount(id) {
+  const modeSel = document.getElementById('loginBrowserMode');
+  const browser = modeSel ? modeSel.value : 'auto';
   try {
-    showToast('Launched isolated local Chrome window for account ' + id + '. Complete sign-in with that Google account (saved proxy/settings will be preserved)...', false);
-    const res = await apiCall('/v0/management/gemini-web2api-plus/accounts/relogin', 'POST', { account_id: id });
-    showToast('Account ' + (res.account ? res.account.id : id) + ' re-authenticated successfully!', false);
+    showToast('Launching isolated local browser for account ' + id + ' (reusing saved Camoufox hardware fingerprint and proxy settings when available)...', false);
+    const res = await apiCall('/v0/management/gemini-web2api-plus/accounts/relogin', 'POST', { account_id: id, browser });
+    const engine = (res.browser && res.browser.engine === 'camoufox') ? 'Camoufox' : 'Chrome';
+    showToast('Account ' + (res.account ? res.account.id : id) + ' re-authenticated via ' + engine + '!', false);
     await loadStatus();
     loadLogs();
   } catch (e) {

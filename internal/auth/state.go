@@ -72,6 +72,8 @@ type LoadedAccount struct {
 	Source       gemini.AccountSource
 	OAuth        *OAuthMaterial
 	BoundSession *BoundSession
+	// Browser identifies the import source browser (e.g. camoufox, chrome-incognito, cookie-header).
+	Browser string
 	// Profile is the Chrome profile directory name when imported from Chrome, or empty for cookie-header imports.
 	Profile  string
 	Disabled bool
@@ -231,7 +233,8 @@ func (f *File) Account() LoadedAccount {
 	return LoadedAccount{
 		ID: source.ID, ProxyURL: proxyURL, Source: source,
 		OAuth: f.state.Metadata.OAuth, BoundSession: f.state.Metadata.BoundSession,
-		Profile: f.state.Metadata.Source.Profile, Disabled: f.state.Metadata.Disabled, File: f,
+		Browser: f.state.Metadata.Source.Browser, Profile: f.state.Metadata.Source.Profile,
+		Disabled: f.state.Metadata.Disabled, File: f,
 	}
 }
 

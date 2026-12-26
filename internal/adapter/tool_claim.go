@@ -21,6 +21,12 @@ var toolQuotaClaims = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)(maximum|max) (allowed |number of )?(tool|function)[ -]?(calls?|uses?|usage)[^.!?\n]{0,30}(reached|exhausted|exceeded|hit)`),
 	regexp.MustCompile(`(?i)(reached|hit|exceeded) the (maximum|max|limit)[^.!?\n]{0,30}(tool|function)[ -]?(calls?|uses?)`),
 	regexp.MustCompile(`(?i)(no|zero|0) (more |remaining )?(tool|function)[ -]?calls? (left|remaining|available)`),
+	// Ukrainian
+	regexp.MustCompile(`(?i)(вичерпа[\p{L}]*|досягн[\p{L}]*|закінчи[\p{L}]*|використа[\p{L}]*)[^.!?\n]{0,20}(ліміт[\p{L}]*|кількіст[\p{L}]*|квот[\p{L}]*)[^.!?\n]{0,30}(виклик[\p{L}]*|інструмент[\p{L}]*|функці[\p{L}]*)`),
+	regexp.MustCompile(`(?i)(ліміт[\p{L}]*|квот[\p{L}]*)[^.!?\n]{0,30}(виклик[\p{L}]*|інструмент[\p{L}]*|функці[\p{L}]*)[^.!?\n]{0,30}(вичерпа[\p{L}]*|досягн[\p{L}]*|закінчи[\p{L}]*|використа[\p{L}]*|скінчи[\p{L}]*)`),
+	// Russian
+	regexp.MustCompile(`(?i)(исчерпа[\p{L}]*|достигн[\p{L}]*|законч[\p{L}]*|израсходова[\p{L}]*)[^.!?\n]{0,20}(лимит[\p{L}]*|квот[\p{L}]*)[^.!?\n]{0,30}(вызов[\p{L}]*|инструмент[\p{L}]*|функци[\p{L}]*)`),
+	regexp.MustCompile(`(?i)(лимит[\p{L}]*|квот[\p{L}]*)[^.!?\n]{0,30}(вызов[\p{L}]*|инструмент[\p{L}]*|функци[\p{L}]*)[^.!?\n]{0,30}(исчерпа[\p{L}]*|достигн[\p{L}]*|законч[\p{L}]*|израсходова[\p{L}]*)`),
 }
 
 // toolRefusalPredicate matches predicates claiming inability to access or execute, allowing a non-clause-crossing adverbial between negation and action

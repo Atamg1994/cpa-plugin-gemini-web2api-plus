@@ -208,13 +208,17 @@ func (r *conversationRegistry) markTemporary(snapshot gemini.ConversationSnapsho
 	r.markTemporaryChat(snapshot, accountID, "", 0)
 }
 
-// markTemporaryChat registers a chat to be deleted from web history once generation finishes, preserving non-zero model info on re-registration of the same CID
+// MarkTemporaryChat registers a chat to be deleted from web history and persists it to the pending_chats table, preserving non-zero model info on re-registration.
+func MarkTemporaryChat(snapshot gemini.ConversationSnapshot, accountID string, variant string, level gemini.ThinkingLevel) {
+	conversations.markTemporaryChat(snapshot, accountID, variant, level)
+}
+
+// markTemporaryChat registers a chat to be deleted from web history and persists it to the pending_chats table, preserving non-zero model info on re-registration.
 func (r *conversationRegistry) markTemporaryChat(snapshot gemini.ConversationSnapshot, accountID string, variant string, level gemini.ThinkingLevel) {
 	if snapshot.CID == "" {
 		return
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	existing := r.temporary[snapshot.CID]
 	mode := snapshot.ModelMode
 	if mode == 0 {
@@ -232,6 +236,14 @@ func (r *conversationRegistry) markTemporaryChat(snapshot gemini.ConversationSna
 		variant:   variant,
 		level:     level,
 		touched:   time.Now(),
+	}
+	store := r.store
+	r.mu.Unlock()
+	if store == nil {
+		return
+	}
+	if err := store.SavePendingChat(context.Background(), requestdb.PendingChat{CID: snapshot.CID, Account: accountID, Mode: mode, Variant: variant, Level: int(level)}); err != nil {
+		logging.Warn(accountID, "Failed to save pending temporary chat deletion", "conversation", snapshot.CID, "error", err)
 	}
 }
 
@@ -288,27 +300,55 @@ func (r *conversationRegistry) takeTemporary(now time.Time, all bool) map[string
 	return taken
 }
 
-// deleteChats deletes chats from their owning accounts' web history following the web sidebar flow (GzXR5e, qWymEb, and Q4Gw3c for associated async tasks), retrying up to three times on transient errors unless shutting down
+// deleteChats deletes chats from their owning accounts' web history following the web sidebar flow (GzXR5e, qWymEb, and Q4Gw3c for associated async tasks) and removes succeeded records from pending_chats; on non-shutdown errors or unready accounts, retries up to three times before keeping the record for next startup.
 func deleteChats(ctx context.Context, pool *balancer.AccountPool, chats map[string]temporaryChat, retryOnFailure bool) {
+	conversations.mu.Lock()
+	store := conversations.store
+	conversations.mu.Unlock()
 	for cid, chat := range chats {
-		client := pool.Client(chat.accountID)
-		if client == nil {
-			continue
+		err := errAccountNotReady
+		if client := pool.Client(chat.accountID); client != nil {
+			err = client.DeleteConversation(ctx, cid, chat.mode, chat.variant, chat.level)
 		}
-		if err := client.DeleteConversation(ctx, cid, chat.mode, chat.variant, chat.level); err != nil {
+		if err != nil {
 			logging.Warn(chat.accountID, "Failed to delete web chat", "conversation", cid, "error", err)
 			if retryOnFailure && ctx.Err() == nil && chat.retries < 3 {
 				conversations.mu.Lock()
 				if _, exists := conversations.temporary[cid]; !exists {
 					chat.retries++
-					chat.touched = time.Now()
 					conversations.temporary[cid] = chat
 				}
 				conversations.mu.Unlock()
 			}
 			continue
 		}
+		if store != nil {
+			if err := store.RemovePendingChat(ctx, cid); err != nil {
+				logging.Warn(chat.accountID, "Failed to remove pending temporary chat record", "conversation", cid, "error", err)
+			}
+		}
 		logging.Info(chat.accountID, "Deleted web chat", "conversation", cid)
+	}
+}
+
+var errAccountNotReady = fmt.Errorf("account not ready")
+
+// restorePendingChats reloads un-deleted temporary chats persisted in store so cleanup removes them once accounts are ready.
+func restorePendingChats(store *requestdb.Store) {
+	chats, err := store.PendingChats(context.Background())
+	if err != nil {
+		logging.Warn(logging.SourceService, "Failed to load pending temporary chat deletions", "error", err)
+		return
+	}
+	conversations.mu.Lock()
+	defer conversations.mu.Unlock()
+	for _, chat := range chats {
+		if _, exists := conversations.temporary[chat.CID]; !exists {
+			conversations.temporary[chat.CID] = temporaryChat{accountID: chat.Account, mode: chat.Mode, variant: chat.Variant, level: gemini.ThinkingLevel(chat.Level)}
+		}
+	}
+	if len(chats) > 0 {
+		logging.Info(logging.SourceService, "Restored pending temporary chat deletions", "count", len(chats))
 	}
 }
 

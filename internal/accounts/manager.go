@@ -57,11 +57,16 @@ type Manager struct {
 	proxyCheck chan struct{}
 	// guestMu serializes guest session restarts.
 	guestMu sync.Mutex
+	// initSlots limits concurrent account initializations per egress (proxy URL, or empty for direct), guarded by mu.
+	initSlots map[string]chan struct{}
 	// onCredentialsUpdated runs after background cookie rotation persists updated credentials.
 	onCredentialsUpdated func(accountID string)
 	// onSessionExpired runs when an account transitions to auth_required due to expired session credentials.
 	onSessionExpired func(accountID string, err error)
 }
+
+// initsPerExit caps concurrent account initializations sharing the same egress.
+const initsPerExit = 2
 
 // SetOnCredentialsUpdated registers a callback invoked after background cookie rotation succeeds.
 func (m *Manager) SetOnCredentialsUpdated(fn func(accountID string)) {
@@ -341,45 +346,14 @@ func (m *Manager) launch(account auth.LoadedAccount, previous *managed, firstDon
 		account = account.File.Account()
 	}
 	account.Source.Chrome = chromeVersionFor(account.ID)
-	proxy, source := m.accountProxy(account)
-	account.ProxyURL = proxy
-	info := balancer.AccountInfo{Source: "cookie", Profile: account.Profile, Proxy: proxy, ProxySource: source}
-	if account.OAuth != nil {
-		info.Source = "chrome"
-	}
-	if account.File != nil {
-		info.Path = account.File.Path()
-	}
-	if previous == nil {
-		m.pool.Register(account.ID, info, account.Disabled)
-	} else {
-		m.pool.SetInfo(account.ID, info)
-	}
-	m.mu.Lock()
-	if _, exists := m.accounts[account.ID]; !exists {
-		m.order = append(m.order, account.ID)
-	}
-	if firstDoneCh == nil {
-		firstDoneCh = make(chan struct{})
-		orig := firstDone
-		var once sync.Once
-		firstDone = func() {
-			once.Do(func() { close(firstDoneCh) })
-			if orig != nil {
-				orig()
-			}
-		}
-	}
-	entry := &managed{account: account, firstDone: firstDoneCh}
-	m.accounts[account.ID] = entry
-	settings := m.settings
-	m.mu.Unlock()
+	account, entry := m.register(account, previous, firstDoneCh, &firstDone)
 	if account.Disabled {
 		m.handover(account.ID, nil, previous)
 		firstDone()
 		return
 	}
 
+	settings := m.Settings()
 	account.Source.Concurrency = settings.Concurrency
 	client, err := gemini.NewClient(account.Source, account.ProxyURL, settings.SaveHistory)
 	if err != nil {
@@ -392,12 +366,76 @@ func (m *Manager) launch(account auth.LoadedAccount, previous *managed, firstDon
 	if previous == nil {
 		m.pool.SetClient(account.ID, client)
 	}
+	m.start(entry, func(ctx context.Context) {
+		m.run(ctx, account, client, previous, firstDone)
+	})
+}
+
+// register assigns a proxy for account, registers or updates it in the pool, and records its entry in m.accounts.
+func (m *Manager) register(account auth.LoadedAccount, previous *managed, firstDoneCh chan struct{}, firstDone *func()) (auth.LoadedAccount, *managed) {
+	proxy, source := m.accountProxy(account)
+	account.ProxyURL = proxy
+	info := balancer.AccountInfo{Source: "cookie", Profile: account.Profile, Proxy: proxy, ProxySource: source}
+	switch {
+	case account.OAuth != nil:
+		info.Source = "chrome"
+	case strings.EqualFold(account.Browser, chromeauth.BrowserSourceCamoufox):
+		info.Source = chromeauth.BrowserSourceCamoufox
+	case strings.EqualFold(account.Browser, chromeauth.BrowserSourceChromeIncognito):
+		info.Source = chromeauth.BrowserSourceChromeIncognito
+	}
+	if account.File != nil {
+		info.Path = account.File.Path()
+	}
+	if previous == nil {
+		m.pool.Register(account.ID, info, account.Disabled)
+	} else {
+		m.pool.SetInfo(account.ID, info)
+	}
+	if firstDoneCh == nil {
+		firstDoneCh = make(chan struct{})
+		orig := *firstDone
+		var once sync.Once
+		*firstDone = func() {
+			once.Do(func() { close(firstDoneCh) })
+			if orig != nil {
+				orig()
+			}
+		}
+	}
+	entry := &managed{account: account, firstDone: firstDoneCh}
+	m.mu.Lock()
+	if _, exists := m.accounts[account.ID]; !exists {
+		m.order = append(m.order, account.ID)
+	}
+	m.accounts[account.ID] = entry
+	m.mu.Unlock()
+	return account, entry
+}
+
+// start launches run under m.ctx and stores cancel and done channels on entry.
+func (m *Manager) start(entry *managed, run func(ctx context.Context)) {
 	ctx, cancel := context.WithCancel(m.ctx)
 	entry.cancel, entry.done = cancel, make(chan struct{})
 	go func() {
 		defer close(entry.done)
-		m.run(ctx, account, client, previous, firstDone)
+		run(ctx)
 	}()
+}
+
+// initSlot returns the initialization slot semaphore channel for egress proxy.
+func (m *Manager) initSlot(proxy string) chan struct{} {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.initSlots == nil {
+		m.initSlots = make(map[string]chan struct{})
+	}
+	slot := m.initSlots[proxy]
+	if slot == nil {
+		slot = make(chan struct{}, initsPerExit)
+		m.initSlots[proxy] = slot
+	}
+	return slot
 }
 
 // networkRetryInterval caps the retry delay after connection failures or init timeouts.
@@ -421,7 +459,7 @@ func (m *Manager) run(ctx context.Context, account auth.LoadedAccount, client *g
 	for {
 		settings := m.Settings()
 		started := time.Now()
-		err := initialize(ctx, client, settings.InitTimeout)
+		err := m.initialize(ctx, client, account.ProxyURL, settings.InitTimeout)
 		if ctx.Err() != nil {
 			return
 		}
@@ -452,6 +490,11 @@ func (m *Manager) run(ctx context.Context, account auth.LoadedAccount, client *g
 		}
 	}
 	first()
+	m.runRotation(ctx, account, client)
+}
+
+// runRotation periodically rotates cookies after initial account readiness until ctx is cancelled or Chrome major version advances.
+func (m *Manager) runRotation(ctx context.Context, account auth.LoadedAccount, client *gemini.Client) {
 
 	rotator := gemini.NewCookieRotator(client)
 	for {
@@ -557,6 +600,18 @@ func (m *Manager) waitCaptchaCooldown(ctx context.Context, accountID string) boo
 		case <-timer.C:
 		}
 	}
+}
+
+// initialize acquires an initialization slot for egress proxy and runs client init/usage setup within timeout.
+func (m *Manager) initialize(ctx context.Context, client *gemini.Client, proxy string, timeout time.Duration) error {
+	slot := m.initSlot(proxy)
+	select {
+	case slot <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-slot }()
+	return initialize(ctx, client, timeout)
 }
 
 // initialize fetches home page parameters, model catalog, preferences, and usage; accounts without usage data (e.g. Google Workspace) still become ready.
@@ -684,6 +739,7 @@ func (m *Manager) Remove(accountID string) error {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("delete auth state %s: %w", path, err)
 		}
+		_ = os.Remove(filepath.Join(filepath.Dir(path), chromeauth.CamoufoxFingerprintFileName))
 		_ = os.Remove(filepath.Dir(path))
 	}
 	logging.Info(accountID, "account removed")
@@ -767,7 +823,7 @@ func (m *Manager) TemporaryClient(ctx context.Context, accountID string) (*gemin
 	if err != nil {
 		return nil, err
 	}
-	if err := initialize(ctx, client, settings.InitTimeout); err != nil {
+	if err := m.initialize(ctx, client, proxy, settings.InitTimeout); err != nil {
 		client.CloseIdleConnections()
 		return nil, withAccountProxyHint(proxy, err)
 	}

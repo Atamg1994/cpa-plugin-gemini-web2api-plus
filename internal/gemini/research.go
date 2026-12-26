@@ -110,6 +110,14 @@ func (r *researchThoughts) progress(candidate []any) error {
 	return nil
 }
 
+// turnDecodedError indicates hNvQHb retrieved the turn's reply, but decoding or model verification returned an explicit error.
+type turnDecodedError struct {
+	err error
+}
+
+func (e *turnDecodedError) Error() string { return e.err.Error() }
+func (e *turnDecodedError) Unwrap() error { return e.err }
+
 // awaitTurn polls the conversation's turn via hNvQHb and decodes it through the stream decoder: yields the account request slot during polling when still held by the caller (reacquiring and invoking restore before returning) or keeps it yielded if already released while waiting for the first event; returns a retryable error after turnMissingPolls consecutive missing polls; decoder may be nil to emit from the start; progress receives in-progress candidates and researchConfirm receives the plan card confirmation button label if non-nil.
 func (c *Client) awaitTurn(ctx context.Context, state *ConversationState, decoder *FrameDecoder, model Model, level ThinkingLevel, progress func([]any) error, researchConfirm *string, emit func(Event) error) error {
 	trace := logging.FromContext(ctx)
@@ -215,7 +223,10 @@ func (c *Client) awaitTurn(ctx context.Context, state *ConversationState, decode
 			if researchConfirm != nil {
 				*researchConfirm = decoder.researchConfirm
 			}
-			return err
+			if err != nil {
+				return &turnDecodedError{err: err}
+			}
+			return nil
 		}
 	}
 }

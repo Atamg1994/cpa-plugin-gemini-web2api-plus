@@ -77,6 +77,9 @@ type cooldown struct {
 	reason string
 	// cause is the upstream error that triggered the cooldown.
 	cause string
+	// exit marks a collateral captcha cooldown inherited from another account or proxy probe on the same egress; prior stores the account's own superseded cooldown.
+	exit  bool
+	prior *cooldown
 }
 
 type accountEntry struct {
@@ -95,6 +98,8 @@ type accountEntry struct {
 	// modelAvoidUntil only guides new-session account selection and does not affect existing sessions or persistent cooldowns.
 	modelAvoidUntil  map[string]time.Time
 	ConsecutiveFails int
+	// localBusy tracks whether an exclusive local Custom MCP request is currently in flight for this account, preserved across client replacements.
+	localBusy bool
 	// registered is the account's registration sequence number.
 	registered int
 	// usageFetchedAt and dispatches track dispatches since the last usage refresh so least-used spreads traffic between refresh intervals.
@@ -200,6 +205,10 @@ type AccountPool struct {
 	lastSessionGC time.Time
 	mu            sync.Mutex
 	transport     func()
+	// onReady is invoked asynchronously after a non-guest account becomes ready.
+	onReady func(accountID string)
+	// onDetach is invoked before an account is disabled or removed.
+	onDetach func(accountID string, client *gemini.Client)
 	// captcha is invoked when an account hits a captcha challenge page.
 	captcha func(accountID string, proxy string, pooled bool)
 	// changed is closed and replaced whenever account state, cooldowns, or request slots change to wake waiting requests.
@@ -283,10 +292,8 @@ func (p *AccountPool) cooldownsLocked(now time.Time) []Cooldown {
 		if now.Before(entry.Cooldown.until) {
 			cooldowns = append(cooldowns, Cooldown{Account: entry.AccountID, Until: entry.Cooldown.until, Reason: entry.Cooldown.reason})
 		}
-		for model, value := range entry.ModelCooldowns {
-			if now.Before(value.until) {
-				cooldowns = append(cooldowns, Cooldown{Account: entry.AccountID, Model: model, Until: value.until, Reason: value.reason})
-			}
+		for model, value := range entry.activeModelCooldowns(now) {
+			cooldowns = append(cooldowns, Cooldown{Account: entry.AccountID, Model: model, Until: value.until, Reason: value.reason})
 		}
 	}
 	return cooldowns
@@ -316,7 +323,9 @@ func (p *AccountPool) restoreLocked(entry *accountEntry, value Cooldown) {
 		entry.Cooldown = cd
 		return
 	}
-	entry.ModelCooldowns[value.Model] = cd
+	if existing, ok := entry.modelCooldown(value.Model); !ok || value.Until.After(existing.until) {
+		entry.setModelCooldown(value.Model, cd)
+	}
 }
 
 // SetStrategy updates the routing strategy for sessionless requests.
@@ -386,6 +395,24 @@ func (p *AccountPool) MarkReady(accountID string) {
 	}
 	delete(p.restored, accountID)
 	p.notifyLocked()
+	onReady := p.onReady
+	if onReady != nil && !entry.guest() {
+		go onReady(accountID)
+	}
+}
+
+// OnReady registers a callback invoked asynchronously when a non-guest account becomes ready.
+func (p *AccountPool) OnReady(fn func(accountID string)) {
+	p.mu.Lock()
+	p.onReady = fn
+	p.mu.Unlock()
+}
+
+// OnDetach registers a callback invoked before an account is disabled or removed.
+func (p *AccountPool) OnDetach(fn func(accountID string, client *gemini.Client)) {
+	p.mu.Lock()
+	p.onDetach = fn
+	p.mu.Unlock()
 }
 
 // MarkFailed marks an account unavailable or auth-required, records the error, and reports whether state changed.
@@ -409,7 +436,7 @@ func (p *AccountPool) MarkFailed(accountID string, err error) bool {
 	p.reportTransport(err)
 	if errors.Is(err, gemini.ErrCaptcha) {
 		if p.captcha != nil {
-			cooled = p.coolExitLocked(entry.Info.Proxy, time.Now().Add(CaptchaCooldown))
+			cooled = p.coolExitLocked(entry.Info.Proxy, time.Now().Add(CaptchaCooldown), entry.AccountID)
 		}
 		p.reportCaptcha(entry)
 	}
@@ -457,18 +484,23 @@ func (p *AccountPool) reportTransport(err error) {
 // SetDisabled disables or enables an account; enabling returns it to initializing.
 func (p *AccountPool) SetDisabled(accountID string, disabled bool) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	entry := p.entry(accountID)
 	if entry == nil {
+		p.mu.Unlock()
 		return
 	}
-	defer p.notifyLocked()
+	var detach func(string, *gemini.Client)
+	var client *gemini.Client
 	if disabled {
 		entry.State = StateDisabled
-		return
-	}
-	if entry.State == StateDisabled {
+		detach, client = p.onDetach, entry.Client
+	} else if entry.State == StateDisabled {
 		entry.State = StateInitializing
+	}
+	p.notifyLocked()
+	p.mu.Unlock()
+	if detach != nil {
+		detach(accountID, client)
 	}
 }
 
@@ -484,9 +516,11 @@ func (p *AccountPool) SetInfo(accountID string, info AccountInfo) {
 // Remove deletes an account and clears any session bindings pointing to it.
 func (p *AccountPool) Remove(accountID string) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	var detach func(string, *gemini.Client)
+	var client *gemini.Client
 	for index, entry := range p.entries {
 		if entry.AccountID == accountID {
+			detach, client = p.onDetach, entry.Client
 			p.entries = append(p.entries[:index], p.entries[index+1:]...)
 			break
 		}
@@ -497,6 +531,10 @@ func (p *AccountPool) Remove(accountID string) {
 		}
 	}
 	p.notifyLocked()
+	p.mu.Unlock()
+	if detach != nil {
+		detach(accountID, client)
+	}
 }
 
 // Client returns the protocol client for an account.
@@ -509,8 +547,22 @@ func (p *AccountPool) Client(accountID string) *gemini.Client {
 	return nil
 }
 
+// LocalBusy reports whether accountID currently has an in-flight exclusive local Custom MCP request.
+func (p *AccountPool) LocalBusy(accountID string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	entry := p.entry(accountID)
+	return entry != nil && entry.localBusy
+}
+
 // AcquireForModel selects an account eligible for modelID and acquires a request slot.
 func (p *AccountPool) AcquireForModel(ctx context.Context, sessionKey string, modelID string, excludedAccountIDs map[string]struct{}) (*gemini.Client, string, func(), error) {
+	client, accountID, release, _, err := p.acquireForModel(ctx, sessionKey, "", modelID, excludedAccountIDs)
+	return client, accountID, release, err
+}
+
+// AcquireForGeneration behaves like AcquireForModel and additionally reserves exclusive local-tool execution for -local models, returning localExclusive=true when applicable.
+func (p *AccountPool) AcquireForGeneration(ctx context.Context, sessionKey string, modelID string, excludedAccountIDs map[string]struct{}) (*gemini.Client, string, func(), bool, error) {
 	return p.acquireForModel(ctx, sessionKey, "", modelID, excludedAccountIDs)
 }
 
@@ -521,10 +573,11 @@ func (p *AccountPool) AcquireForConversation(ctx context.Context, accountID stri
 	if accountID == "" {
 		return nil, "", nil, nil
 	}
-	return p.acquireForModel(ctx, "", accountID, modelID, excludedAccountIDs)
+	client, resolvedID, release, _, err := p.acquireForModel(ctx, "", accountID, modelID, excludedAccountIDs)
+	return client, resolvedID, release, err
 }
 
-func (p *AccountPool) acquireForModel(ctx context.Context, sessionKey string, requiredAccount string, modelID string, excludedAccountIDs map[string]struct{}) (*gemini.Client, string, func(), error) {
+func (p *AccountPool) acquireForModel(ctx context.Context, sessionKey string, requiredAccount string, modelID string, excludedAccountIDs map[string]struct{}) (*gemini.Client, string, func(), bool, error) {
 	baseExclusions := excludedAccountIDs
 	excludedAccountIDs = p.scopeExcluded(ctx, modelID, baseExclusions)
 	pinnedID := ""
@@ -540,25 +593,13 @@ func (p *AccountPool) acquireForModel(ctx context.Context, sessionKey string, re
 	accountID := requiredAccount
 	for {
 		if err := ctx.Err(); err != nil {
-			return nil, accountID, nil, err
+			return nil, accountID, nil, false, err
 		}
 		if p.queueHead(key, wake) {
-			var client *gemini.Client
-			switch {
-			case requiredAccount != "":
-				// The account can be revoked or its routing permissions changed while queued.
-				excludedAccountIDs = p.scopeExcluded(ctx, modelID, baseExclusions)
-				client = p.nextRequiredAccount(accountID, modelID, excludedAccountIDs)
-			case pinnedID != "":
-				client, accountID = p.nextForPinned(pinnedID, sessionKey, modelID, excludedAccountIDs)
-			default:
-				client, accountID = p.NextForModelExcluding(sessionKey, modelID, excludedAccountIDs)
-			}
-			if client == nil {
-				return nil, accountID, nil, nil
-			}
-			if release, ok := client.TryAcquireRequest(); ok {
-				return client, accountID, release, nil
+			client, id, release, localExclusive, busy := p.tryAcquireForGeneration(ctx, sessionKey, requiredAccount, pinnedID, modelID, baseExclusions)
+			accountID = id
+			if !busy {
+				return client, accountID, release, localExclusive, nil
 			}
 		}
 		var recovered <-chan time.Time
@@ -567,11 +608,95 @@ func (p *AccountPool) acquireForModel(ctx context.Context, sessionKey string, re
 		}
 		select {
 		case <-ctx.Done():
-			return nil, accountID, nil, ctx.Err()
+			return nil, accountID, nil, false, ctx.Err()
 		case <-wake:
 		case <-recovered:
 		}
 	}
+}
+
+// tryAcquireForGeneration atomically selects an account under the pool lock and acquires its request slot (plus exclusive localBusy lock for -local models).
+func (p *AccountPool) tryAcquireForGeneration(ctx context.Context, sessionKey string, requiredAccount string, pinnedID string, modelID string, baseExclusions map[string]struct{}) (*gemini.Client, string, func(), bool, bool) {
+	excludedAccountIDs := p.scopeExcluded(ctx, modelID, baseExclusions)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	now := time.Now()
+	p.cleanupSessions(now)
+
+	var entry *accountEntry
+	switch {
+	case requiredAccount != "":
+		if _, excluded := excludedAccountIDs[requiredAccount]; !excluded {
+			if req := p.entry(requiredAccount); req != nil && p.schedulable(req, now, modelID) {
+				entry = req
+			}
+		}
+		if entry == nil {
+			return nil, requiredAccount, nil, false, false
+		}
+	case sessionKey != "":
+		if binding, ok := p.sessions[sessionKey]; ok && now.Before(binding.ExpiresAt) {
+			bound := p.entry(binding.AccountID)
+			_, excluded := excludedAccountIDs[binding.AccountID]
+			if bound == nil || excluded || !p.schedulable(bound, now, modelID) {
+				return nil, binding.AccountID, nil, false, false
+			}
+			entry = bound
+		}
+	}
+	if entry == nil && pinnedID != "" {
+		if _, excluded := excludedAccountIDs[pinnedID]; !excluded {
+			if pinned := p.entry(pinnedID); pinned != nil && p.schedulable(pinned, now, modelID) {
+				entry = pinned
+			}
+		}
+	}
+	if entry == nil {
+		entry = p.nextAvailable(now, modelID, excludedAccountIDs)
+		if entry == nil {
+			return nil, "", nil, false, false
+		}
+	}
+
+	client := entry.Client
+	if client.HasCustomAppModel(modelID) {
+		if entry.localBusy {
+			return nil, entry.AccountID, nil, false, true
+		}
+		releaseReq, ok := client.TryAcquireRequest()
+		if !ok {
+			return nil, entry.AccountID, nil, false, true
+		}
+		entry.localBusy = true
+		entry.LastUsed = now
+		noteDispatch(entry)
+		if sessionKey != "" && requiredAccount == "" {
+			p.sessions[sessionKey] = sessionBinding{AccountID: entry.AccountID, ExpiresAt: now.Add(p.sessionTTL)}
+		}
+		accountID := entry.AccountID
+		release := func() {
+			p.mu.Lock()
+			if cur := p.entry(accountID); cur != nil {
+				cur.localBusy = false
+			}
+			p.mu.Unlock()
+			// Release request slot outside the pool lock so notifyRelease wakes queued waiters with localBusy already cleared.
+			releaseReq()
+		}
+		return client, accountID, release, true, false
+	}
+
+	releaseReq, ok := client.TryAcquireRequest()
+	if !ok {
+		return nil, entry.AccountID, nil, false, true
+	}
+	entry.LastUsed = now
+	noteDispatch(entry)
+	if sessionKey != "" && requiredAccount == "" {
+		p.sessions[sessionKey] = sessionBinding{AccountID: entry.AccountID, ExpiresAt: now.Add(p.sessionTTL)}
+	}
+	return client, entry.AccountID, releaseReq, false, false
 }
 
 // nextForPinned prefers pinnedID (or guest) when eligible and not excluded, otherwise falls back to standard selection.
@@ -813,10 +938,11 @@ func (p *AccountPool) ReportSuccessAt(accountID string, modelID string, startedA
 			entry.Cooldown = cooldown{}
 			cleared = true
 		}
+		targetKey := entry.cooldownModelKey(modelID)
 		for model, cd := range entry.ModelCooldowns {
 			if startedAt.Before(cd.setAt) {
 				newer = true
-			} else if model == modelID {
+			} else if model == modelID || entry.cooldownModelKey(model) == targetKey {
 				delete(entry.ModelCooldowns, model)
 				cleared = true
 			}
@@ -889,12 +1015,15 @@ func (p *AccountPool) ReportFailureContext(ctx context.Context, accountID string
 		return
 	}
 	modelScope, reason := failureScope(err)
+	if modelScope && modelID != "" {
+		modelID = entry.cooldownModelKey(modelID)
+	}
 	if errors.Is(err, gemini.ErrImageQuota) && modelID != gemini.ImageModelID && modelID != gemini.GIFModelID {
 		modelID = gemini.ImageModelID
 	}
 	existing := entry.Cooldown
 	if modelScope && modelID != "" {
-		existing = entry.ModelCooldowns[modelID]
+		existing, _ = entry.modelCooldown(modelID)
 	}
 	cooling := now.Before(existing.until)
 	if !cooling {
@@ -920,15 +1049,15 @@ func (p *AccountPool) ReportFailureContext(ctx context.Context, accountID string
 	value := p.newCooldownLocked(now, until, reason, entry.LastError)
 	cooled = true
 	if modelScope && modelID != "" {
-		entry.ModelCooldowns[modelID] = value
-		warn("model cooldown", "model", modelID, "until", until, "reason", reasonTexts[reason])
+		key := entry.setModelCooldown(modelID, value)
+		warn("model cooldown", "model", key, "until", until, "reason", reasonTexts[reason])
 		return
 	}
 	entry.Cooldown = value
 	warn("account cooldown", "until", until, "reason", reasonTexts[reason])
 	if reason == "captcha" {
 		if p.captcha != nil {
-			p.coolExitLocked(entry.Info.Proxy, until)
+			p.coolExitLocked(entry.Info.Proxy, until, entry.AccountID)
 		}
 		p.reportCaptcha(entry)
 	}
@@ -960,10 +1089,10 @@ func (p *AccountPool) reportCaptcha(entry *accountEntry) {
 	}
 }
 
-// CoolExit cools down all accounts and guest sessions sharing the same egress proxy until until due to a captcha challenge; proxy is empty for direct egress.
-func (p *AccountPool) CoolExit(proxy string, until time.Time) {
+// CoolExit cools down all accounts and guest sessions sharing the same egress proxy until until due to a captcha challenge; proxy is empty for direct egress, and accountID is the challenged account (empty for proxy probe).
+func (p *AccountPool) CoolExit(proxy string, until time.Time, accountID string) {
 	p.mu.Lock()
-	cooled := p.coolExitLocked(proxy, until)
+	cooled := p.coolExitLocked(proxy, until, accountID)
 	p.notifyLocked()
 	p.mu.Unlock()
 	if cooled {
@@ -971,8 +1100,30 @@ func (p *AccountPool) CoolExit(proxy string, until time.Time) {
 	}
 }
 
-// coolExitLocked cools down accounts and guest sessions on proxy until until without duplicating an active captcha cooldown window; caller holds p.mu.
-func (p *AccountPool) coolExitLocked(proxy string, until time.Time) bool {
+// ReleaseExit clears collateral exit captcha cooldowns on proxy for accounts other than accountID, restoring any unexpired account-specific cooldown that had been superseded.
+func (p *AccountPool) ReleaseExit(proxy string, accountID string) {
+	p.mu.Lock()
+	released := false
+	now := time.Now()
+	for _, entry := range p.entries {
+		if entry.Info.Proxy == proxy && entry.AccountID != accountID && entry.Cooldown.exit {
+			prior := entry.Cooldown.prior
+			entry.Cooldown = cooldown{}
+			if prior != nil && now.Before(prior.until) {
+				entry.Cooldown = *prior
+			}
+			released = true
+		}
+	}
+	p.notifyLocked()
+	p.mu.Unlock()
+	if released {
+		p.persistCooldowns()
+	}
+}
+
+// coolExitLocked cools down accounts and guest sessions on proxy until until without duplicating an active captcha cooldown window; accounts other than accountID are marked collateral exit cooldowns keeping any prior unexpired cooldown; caller holds p.mu.
+func (p *AccountPool) coolExitLocked(proxy string, until time.Time, accountID string) bool {
 	cooled := false
 	now := time.Now()
 	until = until.Round(0)
@@ -983,7 +1134,21 @@ func (p *AccountPool) coolExitLocked(proxy string, until time.Time) bool {
 		if entry.Cooldown.reason == "captcha" && until.Sub(entry.Cooldown.until) < time.Minute {
 			continue
 		}
-		entry.Cooldown = p.newCooldownLocked(now, until, "captcha", "")
+		next := p.newCooldownLocked(now, until, "captcha", "")
+		next.exit = entry.AccountID != accountID
+		if next.exit && now.Before(entry.Cooldown.until) {
+			prior := entry.Cooldown
+			if prior.exit {
+				prior = cooldown{}
+				if entry.Cooldown.prior != nil {
+					prior = *entry.Cooldown.prior
+				}
+			}
+			if now.Before(prior.until) {
+				next.prior = &prior
+			}
+		}
+		entry.Cooldown = next
 		cooled = true
 		logging.Warn(entry.AccountID, "account cooldown", "until", until, "reason", reasonTexts["captcha"])
 	}
@@ -1062,6 +1227,9 @@ func usageReset(client *gemini.Client, err error) time.Time {
 		return reset
 	}
 	if reset := gemini.ImageQuotaReset(err); reset.After(time.Now()) {
+		return reset
+	}
+	if reset := gemini.ModelMismatchReset(err); reset.After(time.Now()) {
 		return reset
 	}
 	if reset := gemini.ModelMismatchReset(err); reset.After(time.Now()) {
@@ -1266,7 +1434,7 @@ var publicStateTexts = map[string]string{
 func (p *AccountPool) publicReason(e *accountEntry, now time.Time, modelID string) string {
 	if until := p.blockedUntil(e, now, modelID); e.State == StateReady && !until.IsZero() {
 		value := e.Cooldown
-		if model, ok := e.ModelCooldowns[modelID]; ok && !model.until.Before(value.until) {
+		if model, ok := e.modelCooldown(modelID); ok && !model.until.Before(value.until) {
 			value = model
 		}
 		if until.After(value.until) {
@@ -1319,7 +1487,7 @@ func (p *AccountPool) PublicAccountReason(ctx context.Context, accountID string,
 func (p *AccountPool) unavailableReason(e *accountEntry, now time.Time, modelID string) string {
 	if until := p.blockedUntil(e, now, modelID); e.State == StateReady && !until.IsZero() {
 		value := e.Cooldown
-		if model, ok := e.ModelCooldowns[modelID]; ok && !model.until.Before(value.until) {
+		if model, ok := e.modelCooldown(modelID); ok && !model.until.Before(value.until) {
 			value = model
 		}
 		if until.After(value.until) {
@@ -1437,10 +1605,8 @@ func (e *accountEntry) status(now time.Time) AccountStatus {
 		status.State = StateCooldown
 		status.CooldownUntil, status.CooldownReason = timePointer(e.Cooldown.until), e.Cooldown.reason
 	}
-	for model, value := range e.ModelCooldowns {
-		if now.Before(value.until) {
-			status.ModelCooldowns = append(status.ModelCooldowns, ModelCooldown{Model: model, Until: value.until, Reason: value.reason})
-		}
+	for model, value := range e.activeModelCooldowns(now) {
+		status.ModelCooldowns = append(status.ModelCooldowns, ModelCooldown{Model: model, Until: value.until, Reason: value.reason})
 	}
 	sort.Slice(status.ModelCooldowns, func(i, j int) bool { return status.ModelCooldowns[i].Model < status.ModelCooldowns[j].Model })
 	for model, until := range e.modelAvoidUntil {
@@ -1476,13 +1642,87 @@ func (p *AccountPool) blockedUntil(e *accountEntry, now time.Time, modelID strin
 	if now.Before(e.Cooldown.until) {
 		until = e.Cooldown.until
 	}
-	if value, ok := e.ModelCooldowns[modelID]; ok && now.Before(value.until) && value.until.After(until) {
+	if value, ok := e.modelCooldown(modelID); ok && now.Before(value.until) && value.until.After(until) {
 		until = value.until
 	}
 	if reset := usageExhausted(e.Client, now); reset.After(until) && !e.guest() && !p.quotaFree(e, modelID) {
 		until = reset
 	}
 	return until
+}
+
+// cooldownModelKey returns the current catalog ID for modelID, or normalizes it via rename records if unavailable.
+func (e *accountEntry) cooldownModelKey(modelID string) string {
+	if modelID == "" {
+		return ""
+	}
+	if e.Client != nil {
+		if model, err := e.Client.ResolveModel(modelID); err == nil {
+			return model.ID
+		}
+	}
+	return gemini.CanonicalModelID(modelID)
+}
+
+// modelCooldown returns the cooldown matching modelID (including entries recorded under old IDs), taking the latest deadline if multiple match.
+func (e *accountEntry) modelCooldown(modelID string) (cooldown, bool) {
+	if modelID == "" || len(e.ModelCooldowns) == 0 {
+		return cooldown{}, false
+	}
+	key := e.cooldownModelKey(modelID)
+	var latest cooldown
+	found := false
+	for stored, value := range e.ModelCooldowns {
+		if stored != key && e.cooldownModelKey(stored) != key {
+			continue
+		}
+		if !found || value.until.After(latest.until) {
+			latest, found = value, true
+		}
+	}
+	return latest, found
+}
+
+// deleteModelCooldown deletes all cooldown entries matching modelID (including old IDs) and reports whether any existed.
+func (e *accountEntry) deleteModelCooldown(modelID string) bool {
+	if modelID == "" || len(e.ModelCooldowns) == 0 {
+		return false
+	}
+	key := e.cooldownModelKey(modelID)
+	deleted := false
+	for stored := range e.ModelCooldowns {
+		if stored == key || e.cooldownModelKey(stored) == key {
+			delete(e.ModelCooldowns, stored)
+			deleted = true
+		}
+	}
+	return deleted
+}
+
+// setModelCooldown writes cooldown under modelID's current ID and removes any stale old-ID entries for the same model.
+func (e *accountEntry) setModelCooldown(modelID string, value cooldown) string {
+	key := e.cooldownModelKey(modelID)
+	e.deleteModelCooldown(key)
+	e.ModelCooldowns[key] = value
+	return key
+}
+
+// activeModelCooldowns returns unexpired model cooldowns merged under each model's current catalog ID, retaining the latest deadline.
+func (e *accountEntry) activeModelCooldowns(now time.Time) map[string]cooldown {
+	if len(e.ModelCooldowns) == 0 {
+		return nil
+	}
+	merged := make(map[string]cooldown, len(e.ModelCooldowns))
+	for model, value := range e.ModelCooldowns {
+		if !now.Before(value.until) {
+			continue
+		}
+		key := e.cooldownModelKey(model)
+		if existing, ok := merged[key]; !ok || value.until.After(existing.until) {
+			merged[key] = value
+		}
+	}
+	return merged
 }
 
 // quotaFree reports whether the resolved model matches the guest session's model, which the web client falls back to when quota is exhausted; caller holds p.mu.
@@ -1555,9 +1795,20 @@ func (p *AccountPool) nextFrom(now time.Time, modelID string, excludedAccountIDs
 	if p.strategy == FillFirst {
 		start = 0
 	}
-	for _, idleOnly := range []bool{true, false} {
+	for _, pass := range []int{0, 1, 2} {
 		available := func(entry *accountEntry) bool {
-			return eligible(entry) && (!idleOnly || !entry.Client.Busy())
+			if !eligible(entry) {
+				return false
+			}
+			isLocal := entry.Client.HasCustomAppModel(modelID)
+			switch pass {
+			case 0:
+				return !entry.Client.Busy() && (!isLocal || !entry.localBusy)
+			case 1:
+				return isLocal && !entry.localBusy
+			default:
+				return true
+			}
 		}
 		maxContextWindow := -1
 		preferredWindow := -1
