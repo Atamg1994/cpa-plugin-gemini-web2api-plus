@@ -264,3 +264,37 @@ func TestResponsesToolSearch(t *testing.T) {
 		t.Fatalf("unexpected tool output message: %+v", msgs[1])
 	}
 }
+
+func TestToolBridgeAcceptsMissingCallEndAndTranscriptMarkers(t *testing.T) {
+	bridge := ToolBridge{Choice: "auto", Definitions: []ToolDefinition{{Name: "bash", Parameters: json.RawMessage(`{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}`)}}}
+	cases := []struct {
+		name    string
+		reply   string
+		command string
+	}{
+		{"missing call end after arg end", "[Call:bash]\n[Arg:command]\n```\nls\n```\n[/Arg]", "ls"},
+		{"missing arg and call end after fence", "[Call:bash]\n[Arg:command]\n```\nls\n```", "ls"},
+		{"im_end after arg end", "[Call:bash]\n[Arg:command]\n```\nls\n```\n[/Arg]\n<|im_end|>\n<|model|>\nnext", "ls"},
+		{"im_end after closing fence", "[Call:bash]\n[Arg:command]\n```\nls\n```\n<|im_end|>", "ls"},
+		{"model tag after closing fence", "[Call:bash]\n[Arg:command]\n```\nls\n```\n<|model|>", "ls"},
+	}
+	for _, tc := range cases {
+		_, calls, err := bridge.Parse(tc.reply)
+		if err != nil || len(calls) != 1 || calls[0].Name != "bash" {
+			t.Fatalf("%s: calls %+v err %v", tc.name, calls, err)
+		}
+		var args struct{ Command string }
+		if err := json.Unmarshal(calls[0].Arguments, &args); err != nil || args.Command != tc.command {
+			t.Fatalf("%s: args %s err %v", tc.name, calls[0].Arguments, err)
+		}
+	}
+	for _, tc := range []struct{ name, reply string }{
+		{"unclosed fence", "[Call:bash]\n[Arg:command]\n```\nls"},
+		{"unclosed unfenced", "[Call:bash]\n[Arg:command]\nls"},
+		{"trailing garbage after arg end", "[Call:bash]\n[Arg:command]\n```\nls\n```\n[/Arg]\nextra text"},
+	} {
+		if _, _, err := bridge.Parse(tc.reply); err == nil {
+			t.Fatalf("%s: expected error for incomplete call block", tc.name)
+		}
+	}
+}

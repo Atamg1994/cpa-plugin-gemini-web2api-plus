@@ -27,6 +27,9 @@ var argEndPattern = regexp.MustCompile(`^\\?\[\s*\\?/\s*Arg\s*\\?\]`)
 // callEndPattern matches a call block end at position 0
 var callEndPattern = regexp.MustCompile(`^\\?\[\s*\\?/\s*Call\s*\\?\]`)
 
+// transcriptEndAtPattern matches echoed transcript turn-end markers at position 0
+var transcriptEndAtPattern = regexp.MustCompile(`^<\|(?:im_end|model)\|>`)
+
 // callEndAnywherePattern matches a call block end at any position
 var callEndAnywherePattern = regexp.MustCompile(`\\?\[\s*\\?/\s*Call\s*\\?\]`)
 
@@ -133,6 +136,7 @@ func splitCallBlocks(text string) (before string, blocks []callBlock, found bool
 		}
 		block := callBlock{Name: strings.TrimSpace(rest[start[2]:start[3]])}
 		rest = rest[start[1]:]
+		argClosed := false
 		for {
 			rest = strings.TrimLeftFunc(rest, unicode.IsSpace)
 			if end := callEndPattern.FindStringIndex(rest); end != nil {
@@ -144,14 +148,22 @@ func splitCallBlocks(text string) (before string, blocks []callBlock, found bool
 			}
 			arg := argStartPattern.FindStringSubmatchIndex(rest)
 			if arg == nil {
+				// Models occasionally omit [/Call] at turn end or emit <|im_end|> / <|model|> instead;
+				// accept the block when the last argument was cleanly closed by [/Arg] or a closing fence.
+				if argClosed && (rest == "" || transcriptEndAtPattern.MatchString(rest)) {
+					rest = ""
+					break
+				}
 				head := []rune(rest)
 				return before, nil, true, fmt.Errorf("incomplete call block for tool %q; remaining prefix: %q", block.Name, string(head[:min(len(head), 200)]))
 			}
-			value, remaining := argValue(rest[arg[1]:])
+			value, remaining, closed := argValue(rest[arg[1]:])
 			block.Args = append(block.Args, callArg{Name: strings.TrimSpace(rest[arg[2]:arg[3]]), Value: restoreMarkers(value)})
+			argClosed = closed
 			rest = strings.TrimLeftFunc(remaining, unicode.IsSpace)
 			if end := argEndPattern.FindStringIndex(rest); end != nil {
 				rest = rest[end[1]:]
+				argClosed = true
 			}
 		}
 		blocks = append(blocks, block)
@@ -159,8 +171,8 @@ func splitCallBlocks(text string) (before string, blocks []callBlock, found bool
 	}
 }
 
-// argValue extracts an argument value and remaining text: for fenced code blocks, takes raw content up to the first closing fence immediately followed by a structural marker or end of reply; for unfenced values, reads up to the next structural marker and strips a standalone trailing closing fence if the opening fence was omitted
-func argValue(text string) (string, string) {
+// argValue extracts an argument value, remaining text, and whether the argument was cleanly terminated: for fenced code blocks, takes raw content up to the first closing fence immediately followed by a structural marker, echoed turn-end marker, or end of reply; for unfenced values, reads up to the next structural marker and strips a standalone trailing closing fence if the opening fence was omitted
+func argValue(text string) (string, string, bool) {
 	body := strings.TrimLeft(text, " \t")
 	if newline := strings.IndexByte(body, '\n'); newline >= 0 && strings.TrimSpace(body[:newline]) == "" {
 		body = strings.TrimLeft(body[newline+1:], " \t")
@@ -168,8 +180,10 @@ func argValue(text string) (string, string) {
 	fence := len(body) - len(strings.TrimLeft(body, "`"))
 	if fence < 3 {
 		end := len(body)
+		closed := false
 		if location := structureAnywherePattern.FindStringIndex(body); location != nil {
 			end = location[0]
+			closed = true
 		}
 		value := strings.TrimSpace(body[:end])
 		if newline := strings.LastIndexByte(value, '\n'); newline >= 0 {
@@ -177,11 +191,11 @@ func argValue(text string) (string, string) {
 				value = strings.TrimRight(value[:newline], " \t\r")
 			}
 		}
-		return value, body[end:]
+		return value, body[end:], closed
 	}
 	newline := strings.IndexByte(body, '\n')
 	if newline < 0 {
-		return "", ""
+		return "", "", false
 	}
 	content := body[newline+1:]
 	for offset := 0; ; {
@@ -192,19 +206,19 @@ func argValue(text string) (string, string) {
 		}
 		trimmed := strings.TrimSpace(current)
 		if len(trimmed) >= fence && strings.Trim(trimmed, "`") == "" && structureFollows(content[next:]) {
-			return strings.TrimSuffix(content[:max(offset-1, 0)], "\r"), content[next:]
+			return strings.TrimSuffix(content[:max(offset-1, 0)], "\r"), content[next:], true
 		}
 		if line < 0 {
-			return strings.TrimRight(content, "\r\n"), ""
+			return strings.TrimRight(content, "\r\n"), "", false
 		}
 		offset = next
 	}
 }
 
-// structureFollows reports whether a closing code fence is immediately followed by an arg end, next arg, call end, next call, or end of reply
+// structureFollows reports whether a closing code fence is immediately followed by an arg end, next arg, call end, next call, echoed turn-end marker, or end of reply
 func structureFollows(after string) bool {
 	rest := strings.TrimLeftFunc(after, unicode.IsSpace)
-	if rest == "" || argEndPattern.MatchString(rest) || argStartPattern.MatchString(rest) || callEndPattern.MatchString(rest) {
+	if rest == "" || argEndPattern.MatchString(rest) || argStartPattern.MatchString(rest) || callEndPattern.MatchString(rest) || transcriptEndAtPattern.MatchString(rest) {
 		return true
 	}
 	location := callStartPattern.FindStringIndex(rest)

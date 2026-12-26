@@ -459,12 +459,31 @@ func (d *FrameDecoder) decodeContent(candidate []any, candidateIndex int, emit f
 // transcriptEnd is the prompt transcript turn-end marker that models sometimes echo at the end of a reply.
 const transcriptEnd = "<|im_end|>"
 
-// trimTranscriptEnd strips the turn-end marker and any incomplete prefix of it from the end of a reply.
+// transcriptModel is the role tag models sometimes echo after <|im_end|> at the end of a reply.
+const transcriptModel = "<|model|>"
+
+// transcriptEndMarkers matches echoed transcript turn-end markers (and trailing <|model|> role tags) with trailing whitespace at the end of a reply.
+var transcriptEndMarkers = regexp.MustCompile(`(?:<\|im_end\|>|<\|model\|>)\s*$`)
+
+// trimTranscriptEnd strips echoed turn-end markers and any incomplete prefix of them from the end of a reply.
 func trimTranscriptEnd(text string) string {
-	for size := len(transcriptEnd); size > 1; size-- {
-		if strings.HasSuffix(text, transcriptEnd[:size]) {
-			return text[:len(text)-size]
+	if !strings.Contains(text, "<|") {
+		return text
+	}
+	for _, marker := range []string{transcriptEnd, transcriptModel} {
+		for size := len(marker) - 1; size > 1; size-- {
+			if strings.HasSuffix(text, marker[:size]) {
+				text = text[:len(text)-size]
+				break
+			}
 		}
+	}
+	for {
+		loc := transcriptEndMarkers.FindStringIndex(text)
+		if loc == nil {
+			break
+		}
+		text = text[:loc[0]]
 	}
 	return text
 }

@@ -101,3 +101,25 @@ func TestRenderWidgetsFastPathAndPendingPrefix(t *testing.T) {
 		t.Fatalf("expected trailing incomplete widget prefix to be held, got %q", got)
 	}
 }
+
+func TestTrimTranscriptEndStripsEndAndModelMarkers(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"plain", "hello world", "hello world"},
+		{"im_end", "hello<|im_end|>", "hello"},
+		{"model", "hello<|model|>", "hello"},
+		{"chained", "hello\n<|im_end|>\n<|model|>\n", "hello\n"},
+		{"partial im_end", "hello<|im_e", "hello"},
+		{"partial model", "hello<|mod", "hello"},
+		{"marker then partial", "hello<|im_end|>\n<|mod", "hello"},
+		{"middle preserved", "a <|im_end|> b", "a <|im_end|> b"},
+	}
+	for _, tc := range cases {
+		if got := trimTranscriptEnd(tc.in); got != tc.want {
+			t.Fatalf("%s: trimTranscriptEnd(%q) = %q, want %q", tc.name, tc.in, got, tc.want)
+		}
+	}
+}
