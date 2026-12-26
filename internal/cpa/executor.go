@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -275,7 +276,8 @@ func (p *Plugin) handleExecutorExecuteStream(raw []byte) (any, error) {
 		return nil, err
 	}
 
-	streamCtx, cancelStream := context.WithCancel(reqCtx)
+	streamCtx, cancelStreamCause := context.WithCancelCause(reqCtx)
+	cancelStream := func() { cancelStreamCause(nil) }
 	httpReq, err := p.buildInternalHTTPRequest(streamCtx, req.ExecutorRequest, true)
 	if err != nil {
 		cancelStream()
@@ -314,7 +316,7 @@ func (p *Plugin) handleExecutorExecuteStream(raw []byte) (any, error) {
 				}
 			}
 			sw.finishHandler(panicErr)
-			cancelStream()
+			cancelStreamCause(errStreamHandlerDone)
 		}()
 		rt.Handler.ServeHTTP(sw, httpReq)
 	}()
@@ -326,7 +328,9 @@ func (p *Plugin) handleExecutorExecuteStream(raw []byte) (any, error) {
 	case <-sw.headerReady:
 	case <-streamCtx.Done():
 		<-sw.done
-		return nil, pluginabi.NewError("request_canceled", "stream canceled before response headers", 499)
+		if !errors.Is(context.Cause(streamCtx), errStreamHandlerDone) {
+			return nil, pluginabi.NewError("request_canceled", "stream canceled before response headers", 499)
+		}
 	case <-p.ctx.Done():
 		cancelStream()
 		<-sw.done
@@ -359,6 +363,8 @@ type liveStreamResponseWriter struct {
 	done        chan struct{}
 	errBuf      bytes.Buffer
 }
+
+var errStreamHandlerDone = errors.New("stream handler finished")
 
 func newLiveStreamResponseWriter(plugin *Plugin, ctx context.Context, streamID string, cancel context.CancelFunc) *liveStreamResponseWriter {
 	return &liveStreamResponseWriter{
