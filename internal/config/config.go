@@ -43,6 +43,8 @@ type Config struct {
 	ContinueSession bool
 	// TaskThinking allows -task models to expose and accept chat thinking levels from the same underlying model.
 	TaskThinking bool
+	// AdaptiveResponseBudget enables incremental response budget hints and per-session escalation on canned upstream failure replies.
+	AdaptiveResponseBudget bool
 	// NonstreamKeepalive writes a periodic newline while non-streaming requests wait for upstream completion.
 	NonstreamKeepalive bool
 	// FakeStream buffers a streaming request until completion and emits SSE chunks afterward.

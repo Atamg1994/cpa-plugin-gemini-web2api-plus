@@ -666,12 +666,17 @@ func runGenerationAttempts(
 		result, winnerID, err := raceFirstEvent(ctx, pool, requestedModel, client, accountID, releaseRequest, !localExclusive, run, onEvent, target)
 		accountID = winnerID
 		if err == nil {
+			recordBudgetGuardOutcome(sessionKey, requestedModel, nil)
 			conversations.rememberWinner(pool, result, accountID, alias)
 			result.Model = cmp.Or(result.Model, requestedModel)
 			if projection != nil {
 				projection.keepSentText(result.Accumulator.candidate(0))
 			}
 			return result, accountID, nil
+		}
+		if isBudgetFailureError(err) {
+			nextLevel := recordBudgetGuardOutcome(sessionKey, requestedModel, err)
+			trace.Progress("WARN", accountID, "Escalating adaptive response budget guard after upstream generation failure", "budget_guard_level", nextLevel)
 		}
 		if lastErr == nil || !isAccountContextError(err) {
 			lastErr, lastAccountID = err, accountID
@@ -979,6 +984,13 @@ func runGenerationWithClient(
 	}
 	if bridge.correction != noToolCorrection {
 		prompt = correctedPrompt(prompt, bridge.toolCorrection())
+	}
+	if len(bridge.Definitions) > 0 && AdaptiveResponseBudgetEnabled() {
+		level := budgetGuardLevel(sessionKey, requestedModel)
+		prompt = applyBudgetGuardToPrompt(prompt, level)
+		if level > 0 {
+			trace.Progress("INFO", accountID, "Applied adaptive response budget recovery hint", "budget_guard_level", level)
+		}
 	}
 	currentToolTokens := bridge.activeToolProtocolTokens(continuation, prompt)
 	overlapToolTokens := 0

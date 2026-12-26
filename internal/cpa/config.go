@@ -58,6 +58,7 @@ type PluginConfig struct {
 	MCPListen             string            `json:"mcp_listen" yaml:"mcp_listen"`
 	MCPToken              string            `json:"mcp_token" yaml:"mcp_token"`
 	TaskThinking          *bool             `json:"task_thinking" yaml:"task_thinking"`
+	AdaptiveBudget        *bool             `json:"adaptive_response_budget" yaml:"adaptive_response_budget"`
 	LoginBrowser          string            `json:"login_browser" yaml:"login_browser"`
 	CamoufoxPath          string            `json:"camoufox_path" yaml:"camoufox_path"`
 	ChromePath            string            `json:"chrome_path" yaml:"chrome_path"`
@@ -191,6 +192,9 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 			}
 			if pcfg.TaskThinking == nil {
 				pcfg.TaskThinking = opt.TaskThinking
+			}
+			if pcfg.AdaptiveBudget == nil {
+				pcfg.AdaptiveBudget = opt.AdaptiveBudget
 			}
 			if pcfg.LoginBrowser == "" {
 				pcfg.LoginBrowser = opt.LoginBrowser
@@ -362,7 +366,8 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 		HiddenModels:          hiddenModels,
 		SaveHistory:           boolOrDefault(pcfg.SaveHistory, false),
 		ContinueSession:       boolOrDefault(pcfg.ContinueSession, false),
-		TaskThinking:          boolOrDefault(pcfg.TaskThinking, false),
+		TaskThinking:           boolOrDefault(pcfg.TaskThinking, false),
+		AdaptiveResponseBudget: boolOrDefault(pcfg.AdaptiveBudget, true),
 		NonstreamKeepalive:    true,
 		FakeStream:            boolOrDefault(pcfg.FakeStream, false),
 		LogLevel:              logLevel,

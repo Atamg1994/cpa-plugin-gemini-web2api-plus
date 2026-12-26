@@ -25,7 +25,7 @@ import (
 
 const dataDir = "data"
 
-var pluginVersion = "1.2.5"
+var pluginVersion = "1.2.6"
 
 // Version returns the plugin runtime version.
 func Version() string {
@@ -144,6 +144,7 @@ func NewPluginRuntime(ctx context.Context, cfg config.Config, runtimeDataDir str
 	adapter.SetContinueSession(cfg.ContinueSession)
 	adapter.SetArchivePolicy(cfg.ReplayInlineLimit, cfg.ArchiveMode)
 	adapter.SetTaskThinking(cfg.TaskThinking)
+	adapter.SetAdaptiveResponseBudget(cfg.AdaptiveResponseBudget)
 	manager := accounts.New(runtimeCtx, pool, accounts.Settings{
 		InitTimeout:   cfg.InitTimeout,
 		RetryInterval: cfg.AccountCooldown,
@@ -239,6 +240,7 @@ func (rt *PluginRuntime) ApplyConfig(next config.Config, guestEnabled bool) {
 	adapter.SetContinueSession(next.ContinueSession)
 	adapter.SetArchivePolicy(next.ReplayInlineLimit, next.ArchiveMode)
 	adapter.SetTaskThinking(next.TaskThinking)
+	adapter.SetAdaptiveResponseBudget(next.AdaptiveResponseBudget)
 	rt.Accounts.SetSettings(accounts.Settings{
 		InitTimeout:   next.InitTimeout,
 		RetryInterval: next.AccountCooldown,

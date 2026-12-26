@@ -362,6 +362,12 @@ func (p *Plugin) handleRegister(raw []byte) (any, error) {
 					Description: "Allow explicit Chat thinking levels on -task models when supported by the corresponding chat model policy",
 				},
 				{
+					Name:        "adaptive_response_budget",
+					Type:        pluginapi.ConfigFieldTypeBoolean,
+					Default:     true,
+					Description: "Add incremental response-budget guidance on tool requests and escalate recovery hints (levels 1-3) for a session after canned Gemini Web failure replies",
+				},
+				{
 					Name:        "login_browser",
 					Type:        pluginapi.ConfigFieldTypeEnum,
 					Default:     "auto",
