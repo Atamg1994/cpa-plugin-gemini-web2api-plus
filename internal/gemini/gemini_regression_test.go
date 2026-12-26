@@ -62,8 +62,8 @@ func TestIsDisallowedRemoteIPBlocksPrivateAndMetadataRanges(t *testing.T) {
 }
 
 func TestVariantModelGuardWithReconstructedTurn(t *testing.T) {
-	base := Model{ID: "gemini-4-carbon", DisplayName: "4 Carbon", Hash: "hash_default", Mode: 3, Default: true}
-	task := Model{ID: "gemini-4-carbon-task", DisplayName: "4 Carbon Task", Hash: "var_carbon", Mode: 3, Variant: "var_carbon", Feature: FeatureTask}
+	base := Model{ID: "gemini-4-carbon", DisplayName: "4 Carbon", ServedNames: []string{"4 Carbon"}, Hash: "hash_default", Mode: 3, Default: true}
+	task := Model{ID: "gemini-4-carbon-task", DisplayName: "4 Carbon Task", ServedNames: []string{"4 Carbon"}, Hash: "var_carbon", Mode: 3, Variant: "var_carbon", Feature: FeatureTask}
 	catalog := ModelCatalog{
 		models:       []Model{base, task},
 		lookup:       map[string]int{"gemini-4-carbon": 0, "gemini-4-carbon-task": 1},

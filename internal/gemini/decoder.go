@@ -37,10 +37,12 @@ type FrameDecoder struct {
 	imageProgress   Phase
 	media           map[string]struct{}
 	lastSession     ConversationSnapshot
-	metadata        EventMetadataData
-	sawComplete     bool
-	sawError        bool
-	sawEnd          bool
+	// lost holds the replacement session assigned upstream when a continued conversation expires.
+	lost        ConversationSnapshot
+	metadata    EventMetadataData
+	sawComplete bool
+	sawError    bool
+	sawEnd      bool
 	// background indicates the stream ended as a background generation record or running Task state; the final output is fetched via hNvQHb.
 	background bool
 	// videoBackground indicates video_generation background progress was observed in the stream, requiring hNvQHb polling until media arrives even if the primary candidate finishes early with refusal text.
@@ -236,6 +238,7 @@ func (d *FrameDecoder) reset() {
 	d.imageProgress = PhaseUnknown
 	d.media = make(map[string]struct{})
 	d.lastSession = ConversationSnapshot{}
+	d.lost = ConversationSnapshot{}
 	d.metadata = EventMetadataData{}
 	d.sawComplete = false
 	d.sawError = false
@@ -252,6 +255,7 @@ func conversationLostError(message string) *ProtocolError {
 func (d *FrameDecoder) decodePayload(payload []any, state *ConversationState, emit func(Event) error) error {
 	session := d.sessionFromPayload(payload, state.Snapshot())
 	if d.continuedCID != "" && session.CID != d.continuedCID {
+		d.lost = session
 		return conversationLostError(fmt.Sprintf("continued web conversation %s has expired in Gemini Web; upstream replied in new conversation %s", d.continuedCID, session.CID))
 	}
 	if session != d.lastSession {
@@ -267,6 +271,9 @@ func (d *FrameDecoder) decodePayload(payload []any, state *ConversationState, em
 	if err := d.decodeImageProgress(payload, emit); err != nil {
 		return err
 	}
+	if err := d.decodeCustomMCPProgress(payload, emit); err != nil {
+		return err
+	}
 
 	container, ok := arrayAt(payload, 4)
 	if !ok {
@@ -277,6 +284,10 @@ func (d *FrameDecoder) decodePayload(payload []any, state *ConversationState, em
 		candidate, ok := rawCandidate.([]any)
 		if !ok || !isCandidate(candidate) {
 			continue
+		}
+		if cardErr := parseCustomMCPConfirmCard(candidate); cardErr != nil {
+			d.sawError = true
+			return emit(Event{Kind: EventError, Err: cardErr, FinishReason: FinishError})
 		}
 		rcid, _ := stringAt(candidate, 0)
 		if rcid != "" && rcid != state.Snapshot().RCID {
@@ -354,6 +365,67 @@ func (d *FrameDecoder) decodeImageProgress(payload []any, emit func(Event) error
 	}
 	d.imageProgress = phase
 	return emit(Event{Kind: EventImageProgress, Phase: phase})
+}
+
+// decodeCustomMCPProgress extracts the Custom MCP tool name invoked by upstream Remy task frames (f7.f13 / f25.f1).
+func (d *FrameDecoder) decodeCustomMCPProgress(payload []any, emit func(Event) error) error {
+	if meta, ok := jspbField(payload, 24); ok {
+		if entry, ok := arrayAt(meta, 0); ok {
+			extID, _ := stringAt(entry, 0)
+			toolName, _ := stringAt(entry, 1)
+			if strings.HasPrefix(extID, customMCPExtensionPrefix) && toolName != "" {
+				if err := emit(Event{Kind: EventMCPTool, Delta: toolName}); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if prog, ok := jspbField(payload, 6); ok {
+		if remy, ok := arrayAt(prog, 12); ok {
+			if call, ok := arrayAt(remy, 0); ok {
+				if toolName, ok := stringAt(call, 7, 0, 1); ok && toolName != "" {
+					if err := emit(Event{Kind: EventMCPTool, Delta: toolName}); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// parseCustomMCPConfirmCard detects Custom MCP confirmation cards (rich content key 154) at candidate[12][34] so placeholder links are not emitted as plain replies.
+func parseCustomMCPConfirmCard(candidate []any) *ProtocolError {
+	cards, ok := richContentField(candidate, 34)
+	if !ok {
+		return nil
+	}
+	rows, ok := cards.([]any)
+	if !ok {
+		return nil
+	}
+	for _, raw := range rows {
+		pair, ok := raw.([]any)
+		if !ok || len(pair) < 2 {
+			continue
+		}
+		bundle, ok := pair[1].(map[string]any)
+		if !ok {
+			continue
+		}
+		card, ok := bundle["154"].([]any)
+		if !ok {
+			continue
+		}
+		appName, _ := stringAt(card, 1)
+		prompt, _ := stringAt(card, 2)
+		msg := "Gemini Web requires browser confirmation for this Custom MCP tool action"
+		if appName != "" || prompt != "" {
+			msg = fmt.Sprintf("Gemini Web requires confirmation for custom app action (%s): %s", appName, prompt)
+		}
+		return &ProtocolError{HTTPStatus: 409, Message: msg}
+	}
+	return nil
 }
 
 func (d *FrameDecoder) sessionFromPayload(payload []any, current ConversationSnapshot) ConversationSnapshot {
@@ -490,7 +562,7 @@ func trimTranscriptEnd(text string) string {
 
 // visibleContent converts raw candidate text into visible output text, code execution blocks, and web sources referenced by inline citation markers; code block offsets are rune positions in the output text.
 func visibleContent(candidate []any, raw string) (string, []codeSnapshot, []Citation) {
-	raw = stripFollowUps(expandImageResults(candidate, renderWidgets(candidate, stripContentCards(candidate, raw))))
+	raw = stripFollowUps(stripProhibitToolCalling(expandImageResults(candidate, renderWidgets(candidate, stripContentCards(candidate, raw)))))
 	tables := citationTables(candidate)
 	prepared := stripOfficialMarkers(markCitations(restoreAutolinks(expandDocuments(candidate, stripChameleon(raw))), tables))
 	text, codes := parseStructuredContent(prepared)
@@ -504,11 +576,13 @@ func visibleContent(candidate []any, raw string) (string, []codeSnapshot, []Cita
 }
 
 func (d *FrameDecoder) flushText(candidateIndex int, emit func(Event) error) error {
-	event, changed := diffSnapshot(EventText, candidateIndex, d.emittedText[candidateIndex], d.texts[candidateIndex])
+	text := d.texts[candidateIndex]
+	text = text[:unclosedProhibitStart(text)]
+	event, changed := diffSnapshot(EventText, candidateIndex, d.emittedText[candidateIndex], text)
 	if !changed {
 		return nil
 	}
-	d.emittedText[candidateIndex] = d.texts[candidateIndex]
+	d.emittedText[candidateIndex] = text
 	return emit(event)
 }
 
@@ -877,6 +951,102 @@ func expandImageResults(candidate []any, raw string) string {
 
 // followUpPattern matches FollowUp, Elicitation, and ElicitationsGroup tags rendered as follow-up buttons on the web UI.
 var followUpPattern = regexp.MustCompile(`(?s)<(?:FollowUp|Elicitation)\s[^>]*/>\n?|<ElicitationsGroup[\s>].*?</ElicitationsGroup>\n?`)
+
+// prohibitToolOpenPattern matches opening tags injected upstream to suppress tool calls.
+var prohibitToolOpenPattern = regexp.MustCompile(`(?i)<prohibit_tool_calling>`)
+
+// prohibitToolClosePattern matches closing tags injected upstream to suppress tool calls.
+var prohibitToolClosePattern = regexp.MustCompile(`(?i)</prohibit_tool_calling>`)
+
+const prohibitToolOpenTag = "<prohibit_tool_calling>"
+
+// inRanges reports whether byte offset pos falls within any ordered [start, end) span.
+func inRanges(spans [][2]int, pos int) bool {
+	for _, span := range spans {
+		if pos >= span[0] && pos < span[1] {
+			return true
+		}
+	}
+	return false
+}
+
+// stripProhibitToolCalling removes paired <prohibit_tool_calling> blocks and orphan closing tags outside code spans using original byte offsets.
+func stripProhibitToolCalling(raw string) string {
+	if !prohibitToolOpenPattern.MatchString(raw) && !prohibitToolClosePattern.MatchString(raw) {
+		return raw
+	}
+	spans := proseRanges(raw)
+	opens := prohibitToolOpenPattern.FindAllStringIndex(raw, -1)
+	closes := prohibitToolClosePattern.FindAllStringIndex(raw, -1)
+	var result strings.Builder
+	cursor := 0
+	oi, ci := 0, 0
+	for oi < len(opens) || ci < len(closes) {
+		for oi < len(opens) && (!inRanges(spans, opens[oi][0]) || opens[oi][0] < cursor) {
+			oi++
+		}
+		for ci < len(closes) && (!inRanges(spans, closes[ci][0]) || closes[ci][0] < cursor) {
+			ci++
+		}
+		if oi < len(opens) && (ci >= len(closes) || opens[oi][0] < closes[ci][0]) {
+			openStart, openEnd := opens[oi][0], opens[oi][1]
+			oi++
+			for ci < len(closes) && (!inRanges(spans, closes[ci][0]) || closes[ci][0] < openEnd) {
+				ci++
+			}
+			if ci < len(closes) {
+				result.WriteString(raw[cursor:openStart])
+				cursor = closes[ci][1]
+				ci++
+				continue
+			}
+			break
+		}
+		if ci < len(closes) {
+			result.WriteString(raw[cursor:closes[ci][0]])
+			cursor = closes[ci][1]
+			ci++
+		}
+	}
+	if cursor == 0 {
+		return raw
+	}
+	result.WriteString(raw[cursor:])
+	return result.String()
+}
+
+// unclosedProhibitStart returns the start offset of the first unclosed <prohibit_tool_calling> tag outside code, or len(text).
+func unclosedProhibitStart(text string) int {
+	if !prohibitToolOpenPattern.MatchString(text) {
+		return len(text)
+	}
+	spans := proseRanges(text)
+	for _, loc := range prohibitToolOpenPattern.FindAllStringIndex(text, -1) {
+		if inRanges(spans, loc[0]) {
+			return loc[0]
+		}
+	}
+	return len(text)
+}
+
+// pendingProhibitStart returns the start offset of an unclosed <prohibit_tool_calling> block or trailing opening-tag prefix outside code, or len(text).
+func pendingProhibitStart(text string) int {
+	pos := unclosedProhibitStart(text)
+	spans := proseRanges(text)
+	for _, span := range spans {
+		if span[1] != len(text) {
+			continue
+		}
+		prose := text[span[0]:]
+		if start := strings.LastIndexByte(prose, '<'); start >= 0 {
+			tail := prose[start:]
+			if len(tail) < len(prohibitToolOpenTag) && strings.EqualFold(tail, prohibitToolOpenTag[:len(tail)]) && span[0]+start < pos {
+				pos = span[0] + start
+			}
+		}
+	}
+	return pos
+}
 
 // followUpStartPattern matches the start of a follow-up tag.
 var followUpStartPattern = regexp.MustCompile(`<(?:FollowUp|Elicitation)\s|<ElicitationsGroup[\s>]`)
@@ -1254,11 +1424,14 @@ func stripUnquotedMarkers(line string) string {
 	})
 }
 
-// pendingTailStart returns the start index of an incomplete trailing Markdown link or official rendering marker outside code blocks, or len(text) if none.
+// pendingTailStart returns the start index of an incomplete trailing Markdown link, official rendering marker, or prohibit-tool block prefix outside code blocks, or len(text) if none.
 func pendingTailStart(text string) int {
 	pos := pendingLinkStart(text)
 	if marker := pendingMarkerStart(text); marker < pos {
 		pos = marker
+	}
+	if prohibit := pendingProhibitStart(text); prohibit < pos {
+		pos = prohibit
 	}
 	return pos
 }

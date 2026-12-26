@@ -103,6 +103,7 @@ type RequestInfo struct {
 	Messages            int       `json:"messages,omitempty"`
 	Media               int       `json:"media,omitempty"`
 	Tools               int       `json:"tools,omitempty"`
+	LocalMCP            bool      `json:"local_mcp,omitempty"`
 	ToolCalls           int       `json:"tool_calls,omitempty"`
 	FinishReason        string    `json:"finish_reason,omitempty"`
 	Usage               *Usage    `json:"usage,omitempty"`
@@ -226,6 +227,16 @@ func (r *Request) APIKey() (string, string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.info.APIKey, r.info.APIKeyMask
+}
+
+// SetLocalMCP records whether the request mounted local tools via Gemini's Custom MCP channel.
+func (r *Request) SetLocalMCP(used bool) {
+	if r = r.self(); r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.info.LocalMCP = used
+	r.mu.Unlock()
 }
 
 // Progress emits a progress log entry tagged with the request ID under source.

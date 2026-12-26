@@ -39,6 +39,8 @@ type loginSessionState struct {
 	CreatedAt       time.Time
 	InitialAccounts map[string]struct{}
 	Provider        string
+	BrowserEngine   string
+	FallbackReason  string
 	Done            bool
 	AccountID       string
 	Email           string
@@ -352,6 +354,31 @@ func (p *Plugin) handleRegister(raw []byte) (any, error) {
 					Type:        pluginapi.ConfigFieldTypeString,
 					Default:     "",
 					Description: "Optional bearer token required by the embedded MCP server when mcp_listen is enabled",
+				},
+				{
+					Name:        "task_thinking",
+					Type:        pluginapi.ConfigFieldTypeBoolean,
+					Default:     false,
+					Description: "Allow explicit Chat thinking levels on -task models when supported by the corresponding chat model policy",
+				},
+				{
+					Name:        "login_browser",
+					Type:        pluginapi.ConfigFieldTypeEnum,
+					Default:     "auto",
+					EnumValues:  []string{"auto", "camoufox", "chrome"},
+					Description: "Local login browser strategy: auto (prefer installed Camoufox for fingerprint isolation, fallback to Chrome), camoufox, or chrome (never auto-downloads binaries)",
+				},
+				{
+					Name:        "camoufox_path",
+					Type:        pluginapi.ConfigFieldTypeString,
+					Default:     "",
+					Description: "Optional path to a locally installed Camoufox executable or macOS Camoufox.app bundle",
+				},
+				{
+					Name:        "chrome_path",
+					Type:        pluginapi.ConfigFieldTypeString,
+					Default:     "",
+					Description: "Optional path to a locally installed Chrome / Chromium / Edge / Brave executable",
 				},
 			},
 		},

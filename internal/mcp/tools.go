@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/Mag1cFall/Gemini-Web2API/internal/adapter"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/config"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
 	"github.com/gin-gonic/gin"
 )
@@ -145,7 +146,7 @@ func (s *server) tools() []gin.H {
 		if item.selectsModel {
 			var models []string
 			for _, model := range catalog {
-				if model.Feature == item.feature && model.AliasOf == "" && model.Gem == "" && !(item.feature == gemini.FeatureVideo && model.FormatOption != 0) {
+				if model.CustomAppID == "" && model.Feature == item.feature && model.AliasOf == "" && model.Gem == "" && !(item.feature == gemini.FeatureVideo && model.FormatOption != 0) {
 					models = append(models, model.ID)
 				}
 			}
@@ -166,11 +167,24 @@ func (s *server) tools() []gin.H {
 
 // model returns the requested model or falls back to the catalog model for feature (or default model when feature is 0).
 func (s *server) model(args arguments, feature gemini.Feature) (string, error) {
-	if model := args.str("model"); model != "" {
-		return model, nil
+	if requested := args.str("model"); requested != "" {
+		base, err := adapter.StripModelSuffix(requested)
+		if err != nil {
+			return "", err
+		}
+		normalized := gemini.NormalizeModelID(config.MapModel(base))
+		if strings.HasSuffix(normalized, gemini.LocalModelSuffix) {
+			return "", fmt.Errorf("local MCP models are not supported by this tool")
+		}
+		for _, model := range adapter.Catalog(s.pool) {
+			if model.CustomAppID != "" && strings.EqualFold(model.ID, normalized) {
+				return "", fmt.Errorf("local MCP models are not supported by this tool")
+			}
+		}
+		return requested, nil
 	}
 	for _, model := range adapter.Catalog(s.pool) {
-		if model.Feature == feature && model.FormatOption == 0 && model.AliasOf == "" && (feature != 0 || model.Default) {
+		if model.CustomAppID == "" && model.Feature == feature && model.FormatOption == 0 && model.AliasOf == "" && (feature != 0 || model.Default) {
 			return model.ID, nil
 		}
 	}

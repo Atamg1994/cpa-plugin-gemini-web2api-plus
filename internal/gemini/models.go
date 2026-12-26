@@ -14,8 +14,10 @@ import (
 
 // Model represents a web model discovered during account initialization.
 type Model struct {
-	ID           string
-	DisplayName  string
+	ID          string
+	DisplayName string
+	// ServedNames holds upstream-reported model names (without thinking level suffixes) from the hl=en catalog and account UI language catalog; derived entries inherit the source model's values.
+	ServedNames  []string
 	Description  string
 	Hash         string
 	Capabilities []string
@@ -35,7 +37,42 @@ type Model struct {
 	Variant string
 	// Position is the stable position key in the catalog (surface + mode, variant key, or tool ID), unchanged across renames.
 	Position string
+	// CustomAppID is the mounted Gemini Custom MCP app ID for this derived entry; empty for standard models.
+	CustomAppID string
+	// CustomAppName is the display name of the mounted Gemini Custom MCP app.
+	CustomAppName string
+	// TemporaryChat marks a derived entry routed via Temporary Chat that checks the actual reported model name.
+	TemporaryChat bool
+	// AliasOf points to the same-route base model ID for derived catalog entries.
+	AliasOf string
 }
+
+// CustomApp identifies a mounted Gemini Web Custom MCP connector app.
+type CustomApp struct {
+	ID   string
+	Name string
+}
+
+const customMCPExtensionPrefix = "custom_mcp__"
+
+// formatCustomAppPrompt prepends the @<appName> trigger expected by Gemini Web Custom MCP models when not already present.
+func formatCustomAppPrompt(appName, prompt string) string {
+	trimmed := strings.TrimSpace(appName)
+	if trimmed == "" {
+		return prompt
+	}
+	prefix := "@" + trimmed + "  "
+	if strings.HasPrefix(prompt, "@"+trimmed) {
+		return prompt
+	}
+	return prefix + prompt
+}
+
+// DefaultTemporaryModelName is the initial model name reported by Gemini Web Temporary Chat.
+const DefaultTemporaryModelName = "3.5 Flash-Lite"
+
+// LocalModelSuffix is appended to derived model IDs backed by a Gemini Custom MCP app.
+const LocalModelSuffix = "-local"
 
 // ImageModelID is the public model ID for the Gemini Web Create image tool.
 const ImageModelID = "gemini-3.1-flash-image"
@@ -292,14 +329,14 @@ func (c ModelCatalog) List() []Model {
 	return models
 }
 
-// Resolve looks up a model by current catalog (public ID, official name, or hash), rename records, and gemini-default; IDs may carry models/ or google/ prefixes.
+// Resolve looks up a model by current catalog (public ID, official name, or hash), SameModelIDs equivalence group, and gemini-default; IDs may carry models/ or google/ prefixes.
 func (c ModelCatalog) Resolve(value string) (Model, error) {
 	id := NormalizeModelID(value)
 	if index, ok := c.lookup[id]; ok {
 		return c.models[index], nil
 	}
-	if rename, ok := renamedModel(id); ok {
-		if index, ok := c.lookup[rename.Current]; ok && c.models[index].Hash == rename.Hash {
+	for _, same := range SameModelIDs(id) {
+		if index, ok := c.lookup[same]; ok {
 			return c.models[index], nil
 		}
 	}
@@ -394,6 +431,7 @@ func parseModelCatalog(payload []any) (ModelCatalog, error) {
 		models = append(models, Model{
 			ID:             modelID(displayName),
 			DisplayName:    displayName,
+			ServedNames:    []string{displayName},
 			Description:    description,
 			Hash:           hash,
 			Capabilities:   []string{"generateContent", "streamGenerateContent"},
@@ -422,6 +460,7 @@ func parseModelCatalog(payload []any) (ModelCatalog, error) {
 		models = append(models, Model{
 			ID:             modelID(displayName),
 			DisplayName:    displayName,
+			ServedNames:    []string{displayName},
 			Description:    description,
 			Hash:           entry.variant,
 			Capabilities:   []string{"generateContent", "streamGenerateContent"},
@@ -497,12 +536,161 @@ func parseModelCatalog(payload []any) (ModelCatalog, error) {
 	return catalog, nil
 }
 
+// localize appends localized model display names from local to matching mode+variant entries' ServedNames.
+func (c *ModelCatalog) localize(local ModelCatalog) {
+	names := make(map[string]string)
+	for _, model := range local.models {
+		if model.Feature == 0 && model.Gem == "" {
+			names[fmt.Sprintf("%d/%s", model.Mode, model.Variant)] = model.DisplayName
+		}
+	}
+	for index, model := range c.models {
+		if name, ok := names[fmt.Sprintf("%d/%s", model.Mode, model.Variant)]; ok && !slices.Contains(model.ServedNames, name) {
+			c.models[index].ServedNames = append(slices.Clone(model.ServedNames), name)
+		}
+	}
+}
+
+// ChatThinkingLevels returns the selectable thinking levels for standard chat models matching model's mode and variant.
+func (c ModelCatalog) ChatThinkingLevels(model Model) []ThinkingLevel {
+	for _, entry := range c.models {
+		if entry.Feature == 0 && entry.Gem == "" && entry.CustomAppID == "" && entry.Mode == model.Mode && entry.Variant == model.Variant {
+			return entry.ThinkingLevels
+		}
+	}
+	return nil
+}
+
 // removeTools strips trailing web tool and Task entries from the catalog, used for guest sessions where the tool menu is disabled.
 func (c *ModelCatalog) removeTools() {
 	for index := len(c.models) - 1; index >= 0 && c.models[index].Feature != 0; index-- {
 		delete(c.lookup, strings.ToLower(c.models[index].ID))
 		c.models = c.models[:index]
 	}
+}
+
+// withTemporaryModel returns a catalog copy with the temporary-chat derived model updated for name (defaulting to DefaultTemporaryModelName); if name matches any account chat model name, the derived entry is omitted.
+func (c ModelCatalog) withTemporaryModel(name string) ModelCatalog {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = DefaultTemporaryModelName
+	}
+	base := make([]Model, 0, len(c.models)+1)
+	lookup := make(map[string]int, len(c.lookup)+2)
+	defaultIndex := -1
+	baseIndex := -1
+	id := modelID(name)
+	sameAsMenu := false
+	for _, model := range c.models {
+		if model.TemporaryChat {
+			continue
+		}
+		index := len(base)
+		model.Capabilities = append([]string(nil), model.Capabilities...)
+		base = append(base, model)
+		lookup[strings.ToLower(model.ID)] = index
+		if model.Default {
+			defaultIndex = index
+		}
+		if model.Feature == 0 && model.Gem == "" && model.CustomAppID == "" {
+			lookup[strings.ToLower(model.DisplayName)] = index
+			lookup[strings.ToLower(model.Hash)] = index
+			if model.Mode == autoMode {
+				baseIndex = index
+			}
+			if strings.EqualFold(model.ID, id) || slices.ContainsFunc(model.ServedNames, func(s string) bool { return strings.EqualFold(s, name) }) {
+				sameAsMenu = true
+			}
+		}
+	}
+	next := ModelCatalog{
+		models:               base,
+		lookup:               lookup,
+		defaultIndex:         defaultIndex,
+		options:              c.options,
+		personalIntelligence: c.personalIntelligence,
+		locked:               slices.Clone(c.locked),
+	}
+	if sameAsMenu || len(base) == 0 {
+		return next
+	}
+	if baseIndex < 0 {
+		if defaultIndex >= 0 {
+			baseIndex = defaultIndex
+		} else {
+			baseIndex = 0
+		}
+	}
+	source := base[baseIndex]
+	entry := Model{
+		ID:            id,
+		DisplayName:   name,
+		ServedNames:   []string{name},
+		Description:   "Gemini Web Temporary Chat model (not saved to website history)",
+		Hash:          source.Hash,
+		Capabilities:  []string{"generateContent", "streamGenerateContent"},
+		Mode:          source.Mode,
+		Variant:       source.Variant,
+		Position:      "temporary",
+		TemporaryChat: true,
+		AliasOf:       source.ID,
+	}
+	next.add(entry)
+	if _, exists := next.lookup[strings.ToLower(entry.DisplayName)]; !exists {
+		next.lookup[strings.ToLower(entry.DisplayName)] = len(next.models) - 1
+	}
+	return next
+}
+
+// withCustomApp returns a catalog copy with Custom MCP derived models updated: empty app.ID removes all derived entries, while non-empty derives <model>-local entries for FeatureTask models.
+func (c ModelCatalog) withCustomApp(app CustomApp) ModelCatalog {
+	base := make([]Model, 0, len(c.models))
+	lookup := make(map[string]int, len(c.lookup))
+	for _, model := range c.models {
+		if model.CustomAppID != "" {
+			continue
+		}
+		index := len(base)
+		model.Capabilities = append([]string(nil), model.Capabilities...)
+		base = append(base, model)
+		lookup[strings.ToLower(model.ID)] = index
+		if model.Feature == 0 && model.Gem == "" && !model.TemporaryChat {
+			lookup[strings.ToLower(model.DisplayName)] = index
+			lookup[strings.ToLower(model.Hash)] = index
+		} else if model.TemporaryChat {
+			if _, exists := lookup[strings.ToLower(model.DisplayName)]; !exists {
+				lookup[strings.ToLower(model.DisplayName)] = index
+			}
+		}
+	}
+	next := ModelCatalog{
+		models:               base,
+		lookup:               lookup,
+		defaultIndex:         c.defaultIndex,
+		options:              c.options,
+		personalIntelligence: c.personalIntelligence,
+		locked:               slices.Clone(c.locked),
+	}
+	if app.ID == "" {
+		return next
+	}
+	for _, model := range base {
+		if model.Gem != "" || model.TemporaryChat || model.Feature != FeatureTask {
+			continue
+		}
+		derived := model
+		derived.ID = model.ID + LocalModelSuffix
+		derived.DisplayName = model.DisplayName + " Local"
+		derived.Default = false
+		derived.CustomAppID = app.ID
+		derived.CustomAppName = app.Name
+		derived.Position = "local/" + model.Position
+		if derived.Description == "" {
+			derived.Description = "Local workspace tools via Gemini Custom MCP"
+		}
+		next.add(derived)
+	}
+	return next
 }
 
 // add appends a web tool entry looked up only by public ID.
@@ -593,7 +781,7 @@ func (m Model) thinkingLevel(requested ThinkingLevel) ThinkingLevel {
 }
 
 // clientFeatures lists feature IDs declared in slot 8 of the client extension header for signed-in pages.
-var clientFeatures = []int{4, 33, 22, 5, 6, 8, 16, 19, 20, 38}
+var clientFeatures = []int{4, 33, 22, 5, 6, 8, 16, 19, 20, 38, 41, 43, 52}
 
 // guestClientFeatures lists feature IDs declared in slot 8 of the client extension header for guest pages.
 var guestClientFeatures = []int{4, 33, 22, 6, 16, 19, 20, 38}

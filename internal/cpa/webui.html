@@ -571,6 +571,55 @@
     from { opacity: 0; transform: translateY(-8px) scale(0.98); }
     to { opacity: 1; transform: translateY(0) scale(1); }
   }
+  .req-modal-backdrop {
+    position: fixed; inset: 0; z-index: 9999;
+    background: rgba(5, 8, 16, 0.78);
+    backdrop-filter: blur(8px);
+    display: none; align-items: center; justify-content: center;
+    padding: 12px;
+  }
+  .req-modal-backdrop.open { display: flex; }
+  .req-modal {
+    width: 100%; max-width: 820px; max-height: 90vh;
+    background: #0d1526; border: 1px solid rgba(255,255,255,0.14);
+    border-radius: 14px; box-shadow: 0 24px 60px rgba(0,0,0,0.65);
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .req-modal-header {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 14px 16px; border-bottom: 1px solid var(--glass-border);
+    background: rgba(255,255,255,0.03);
+  }
+  .req-modal-body {
+    padding: 14px 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px;
+  }
+  .req-meta-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 8px;
+  }
+  .req-meta-item {
+    background: rgba(255,255,255,0.03); border: 1px solid var(--glass-border);
+    border-radius: 8px; padding: 8px 10px; font-size: 12px;
+  }
+  .req-meta-label { color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 3px; }
+  .req-section {
+    background: rgba(5, 10, 20, 0.55); border: 1px solid var(--glass-border);
+    border-radius: 10px; overflow: hidden;
+  }
+  .req-section-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 8px 12px; background: rgba(255,255,255,0.03);
+    border-bottom: 1px solid var(--glass-border); font-size: 12px; font-weight: 600;
+  }
+  .req-detail-pre {
+    margin: 0; padding: 10px 12px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11.5px; line-height: 1.5; color: #e2e8f0;
+    white-space: pre-wrap; word-break: break-word;
+    max-height: 280px; overflow: auto; user-select: text; -webkit-user-select: text;
+  }
+  .req-detail-pre.err { color: #fca5a5; }
+  .req-actions { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; }
+  .req-row-err { cursor: pointer; text-decoration: underline dotted rgba(252,165,165,0.45); }
 </style>
 </head>
 <body>
@@ -641,27 +690,40 @@
   <div class="glass-card">
     <div class="section-header">
       <h2 class="section-title">Add / Sign In Google Gemini Web Account</h2>
-      <span style="font-size:12px; color:var(--muted);">Launch an isolated local Chrome window (auto-closes &amp; saves) or paste Cookie / StorageState</span>
+      <span style="font-size:12px; color:var(--muted);">Prefers locally installed Camoufox for hardware/fingerprint isolation (never auto-downloads), falling back to an isolated Chrome window</span>
     </div>
 
     <div class="login-grid">
       <div class="method-panel recommended">
         <div>
           <div class="method-title">
-            <span>Method 1: One-Click Local Chrome Login</span>
-            <span class="badge success">Recommended · Auto Capture</span>
+            <span>Method 1: One-Click Isolated Browser Login</span>
+            <span id="browserEngineBadge" class="badge accent">Detecting browser environment...</span>
           </div>
           <div id="chromeLoginHint" class="method-desc">
-            Launches an isolated local Chrome incognito window (using a separate temporary profile without touching your existing browser data). After you sign in to Google, credentials are captured automatically and the window closes.
+            Automatically prefers locally installed <strong>Camoufox</strong> (persisting independent hardware, Canvas, WebGL, Audio, Font, and timezone fingerprints per account), falling back to an isolated local Chrome temporary-profile window if unavailable. Strictly follows CPA rules and never auto-downloads browser binaries.
           </div>
-          <div style="margin-bottom: 12px;">
-            <label class="field-label" for="chromeLoginProxy">Dedicated Per-Account Login Proxy (optional; leave blank for global/direct)</label>
-            <input type="text" id="chromeLoginProxy" placeholder="e.g. http://127.0.0.1:7890 or socks5://127.0.0.1:1080" style="width:100%;" />
+          <div id="browserDetectionDetail" style="font-size:11px; color:var(--muted); background:rgba(9,14,26,0.45); border:1px solid var(--glass-border); border-radius:8px; padding:8px 10px; margin-bottom:10px; line-height:1.55;">
+            Checking local Camoufox / Chrome status...
+          </div>
+          <div class="row" style="margin-bottom: 12px;">
+            <div style="flex:1; min-width:210px;">
+              <label class="field-label" for="chromeLoginProxy">Dedicated Per-Account Login Proxy (optional; leave blank for global/direct)</label>
+              <input type="text" id="chromeLoginProxy" placeholder="e.g. http://127.0.0.1:7890 or socks5://127.0.0.1:1080" style="width:100%;" />
+            </div>
+            <div style="width:185px;">
+              <label class="field-label" for="loginBrowserMode">Browser Engine</label>
+              <select id="loginBrowserMode" style="width:100%;" onchange="updateLoginBrowserControls()">
+                <option value="auto">Auto (Camoufox first)</option>
+                <option value="camoufox">Camoufox only</option>
+                <option value="chrome">Local Chrome only</option>
+              </select>
+            </div>
           </div>
         </div>
         <div class="row" style="margin-top:4px;">
           <button id="chromeLoginBtn" class="success" onclick="loginWithChromeBrowser()" style="width:100%; padding:10px 16px; font-weight:600;">
-            🌐 Launch Local Chrome Incognito Login
+            🌐 Launch Isolated Browser Login
           </button>
         </div>
       </div>
@@ -765,10 +827,11 @@
             <th>TTFT / Total</th>
             <th>Tokens</th>
             <th>Error / Mode</th>
+            <th>Details</th>
           </tr>
         </thead>
         <tbody id="recentRequestsBody">
-          <tr><td colspan="7" style="color:var(--muted); text-align:center; padding:20px;">No recorded requests in the last 24h</td></tr>
+          <tr><td colspan="8" style="color:var(--muted); text-align:center; padding:20px;">No recorded requests in the last 24h</td></tr>
         </tbody>
       </table>
     </div>
@@ -799,10 +862,66 @@
   </div>
 </div>
 
+<div id="requestDetailModal" class="req-modal-backdrop" onclick="if(event.target===this) closeRequestDetail()">
+  <div class="req-modal" role="dialog" aria-modal="true" aria-labelledby="reqModalTitle">
+    <div class="req-modal-header">
+      <div style="display:flex; align-items:center; gap:8px; min-width:0;">
+        <h3 id="reqModalTitle" style="margin:0; font-size:15px; color:#fff; white-space:nowrap;">Request Details</h3>
+        <span id="reqModalStatus" class="badge">-</span>
+      </div>
+      <div style="display:flex; align-items:center; gap:6px;">
+        <button class="secondary sm" onclick="copyRequestSection('all')">Copy All</button>
+        <button class="secondary sm" onclick="closeRequestDetail()">Close</button>
+      </div>
+    </div>
+    <div class="req-modal-body">
+      <div id="reqModalMeta" class="req-meta-grid"></div>
+      <div id="reqModalErrBox" class="req-section" style="display:none;">
+        <div class="req-section-head">
+          <span style="color:#fca5a5;">Full Error</span>
+          <button class="secondary sm" onclick="copyRequestSection('error')">Copy Error</button>
+        </div>
+        <pre id="reqModalErr" class="req-detail-pre err"></pre>
+      </div>
+      <div id="reqModalAttemptsBox" class="req-section" style="display:none;">
+        <div class="req-section-head">
+          <span>Upstream Attempts</span>
+          <button class="secondary sm" onclick="copyRequestSection('attempts')">Copy</button>
+        </div>
+        <pre id="reqModalAttempts" class="req-detail-pre"></pre>
+      </div>
+      <div class="req-section">
+        <div class="req-section-head">
+          <span id="reqModalRespTitle">Model Response Body</span>
+          <button class="secondary sm" onclick="copyRequestSection('response')">Copy Response</button>
+        </div>
+        <pre id="reqModalResp" class="req-detail-pre">Loading...</pre>
+      </div>
+      <div id="reqModalLogsBox" class="req-section" style="display:none;">
+        <div class="req-section-head">
+          <span>Request Logs</span>
+          <button class="secondary sm" onclick="copyRequestSection('logs')">Copy Logs</button>
+        </div>
+        <pre id="reqModalLogs" class="req-detail-pre"></pre>
+      </div>
+      <details class="req-section">
+        <summary class="req-section-head" style="cursor:pointer; list-style:none;">
+          <span id="reqModalReqTitle">Request Body (Input)</span>
+          <button class="secondary sm" type="button" onclick="event.preventDefault(); event.stopPropagation(); copyRequestSection('request')">Copy Request</button>
+        </summary>
+        <pre id="reqModalReq" class="req-detail-pre">Loading...</pre>
+      </details>
+    </div>
+  </div>
+</div>
+
 <script>
 let lastRejectedKey = null;
 let latestAccounts = [];
 let latestCooldowns = [];
+let latestBrowserStatus = null;
+let latestRequests = [];
+let activeRequestDetail = null;
 let proxyProbeResults = {};
 let editingProxyAccountId = null;
 let editingProxyDraft = '';
@@ -1011,6 +1130,21 @@ async function loadStatus() {
 
     document.getElementById('statAccounts').textContent = (counts.ready || 0) + ' / ' + (counts.total || 0);
     document.getElementById('statModels').textContent = data.models_count || 0;
+    latestBrowserStatus = data.browser || {
+      preferred: 'auto',
+      selected_engine: data.camoufox_available ? 'camoufox' : (data.chrome_available ? 'chrome' : ''),
+      camoufox_available: Boolean(data.camoufox_available),
+      camoufox_binary: data.camoufox_binary || '',
+      camoufox_version: data.camoufox_version || '',
+      chrome_available: Boolean(data.chrome_available),
+      chrome_binary: data.chrome_binary || '',
+      isolation_level: data.camoufox_available ? 'camoufox-fingerprint' : (data.chrome_available ? 'chrome-profile-only' : 'none')
+    };
+    const modeSel = document.getElementById('loginBrowserMode');
+    if (modeSel && !modeSel.dataset.userEdited && latestBrowserStatus.preferred) {
+      modeSel.value = latestBrowserStatus.preferred;
+    }
+    updateLoginBrowserControls();
 
     latestAccounts = data.accounts || [];
     latestCooldowns = deduplicateCooldowns(data.cooldowns || []);
@@ -1099,10 +1233,68 @@ function renderUsageCell(usage) {
   return '<div class="usage-stack">' + renderBar('5h', usage.current) + renderBar('7d', usage.weekly) + '</div>';
 }
 
+function updateLoginBrowserControls() {
+  const badge = document.getElementById('browserEngineBadge');
+  const detail = document.getElementById('browserDetectionDetail');
+  const btn = document.getElementById('chromeLoginBtn');
+  const sel = document.getElementById('loginBrowserMode');
+  const st = latestBrowserStatus;
+  if (!st) return;
+
+  const mode = sel ? sel.value : (st.preferred || 'auto');
+  let active = '';
+  if (mode === 'camoufox') {
+    active = st.camoufox_available ? 'camoufox' : '';
+  } else if (mode === 'chrome') {
+    active = st.chrome_available ? 'chrome' : '';
+  } else {
+    active = st.camoufox_available ? 'camoufox' : (st.chrome_available ? 'chrome' : '');
+  }
+
+  if (badge) {
+    if (active === 'camoufox') {
+      badge.textContent = '🦊 Camoufox Fingerprint Isolation' + (st.camoufox_version ? (' · v' + st.camoufox_version) : '');
+      badge.className = 'badge success';
+    } else if (active === 'chrome') {
+      badge.textContent = st.camoufox_available ? '🌐 Chrome Isolated Window' : '🌐 Chrome Fallback (Camoufox not found)';
+      badge.className = 'badge warning';
+    } else {
+      badge.textContent = 'No Local Browser Found';
+      badge.className = 'badge danger';
+    }
+  }
+
+  if (detail) {
+    const camouLine = st.camoufox_available
+      ? '<span style="color:#34d399;">✓ Camoufox ready</span>' + (st.camoufox_version ? (' (' + escapeHtml(st.camoufox_version) + ')') : '') + ' · <code>' + escapeHtml(st.camoufox_binary) + '</code>'
+      : '<span style="color:var(--muted);">○ Camoufox not found (install manually to /Applications, ~/runtime/camoufox, or set CAMOUFOX_PATH; never auto-downloaded)</span>';
+    const chromeLine = st.chrome_available
+      ? '<span style="color:#93c5fd;">✓ Chrome fallback ready</span> · <code>' + escapeHtml(st.chrome_binary) + '</code>'
+      : '<span style="color:var(--muted);">○ Chrome / Edge / Brave not found</span>';
+    detail.innerHTML = '<div>' + camouLine + '</div><div>' + chromeLine + '</div>';
+  }
+
+  if (btn && !btn.dataset.busy) {
+    if (active === 'camoufox') {
+      btn.textContent = '🦊 Launch Isolated Camoufox Login';
+      btn.className = 'success';
+      btn.disabled = false;
+    } else if (active === 'chrome') {
+      btn.textContent = '🌐 Launch Isolated Chrome Login';
+      btn.className = 'success';
+      btn.disabled = false;
+    } else {
+      btn.textContent = 'No Browser Available (Use Cookie Import)';
+      btn.className = 'secondary';
+      btn.disabled = true;
+    }
+  }
+}
+
 function renderAccounts(accounts, cooldowns) {
   const tbody = document.getElementById('accountsBody');
   if (!accounts.length) {
-    tbody.innerHTML = '<tr><td colspan="8" style="color:var(--muted); text-align:center; padding:26px;">No imported accounts yet (Guest session can still be used automatically). Use "Launch Local Chrome Incognito Login" or paste a Cookie above.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="8" style="color:var(--muted); text-align:center; padding:26px;">No imported accounts yet (Guest session can still be used automatically). Use "Launch Isolated Browser Login" or paste a Cookie above.</td></tr>';
     return;
   }
   const cdByAccount = new Map();
@@ -1191,10 +1383,14 @@ function renderAccounts(accounts, cooldowns) {
     const ctxText = acc.context_window ? (' (' + Math.round(acc.context_window / 1024) + 'K)') : '';
     const emailSub = (acc.email && acc.email !== acc.id) ? ('<div style="font-size:11px; color:var(--muted);">' + escapeHtml(acc.email) + '</div>') : '';
 
+    const sourceBadge = acc.fingerprint_isolated
+      ? '<span class="badge success" style="font-size:10px; padding:1px 7px;" title="Independent hardware/environment Camoufox fingerprint persisted for this account and reused on relogin">🦊 Camoufox Isolated</span>'
+      : '<span style="font-size:11px; color:var(--muted);">' + escapeHtml(acc.source || 'cookie') + '</span>';
+
     return '<tr>' +
       '<td><strong style="color:#fff;">' + escapeHtml(acc.id) + '</strong>' + emailSub + '</td>' +
       '<td><span class="badge ' + badgeClass + '"><span class="status-dot"></span>' + escapeHtml(acc.state) + '</span></td>' +
-      '<td><span class="badge ' + tierBadgeClass + '">' + escapeHtml(acc.benefit_tier || 'FREE') + '</span> <span style="font-size:11px; color:var(--muted);">' + escapeHtml(acc.source || 'cookie') + '</span></td>' +
+      '<td><span class="badge ' + tierBadgeClass + '">' + escapeHtml(acc.benefit_tier || 'FREE') + '</span> ' + sourceBadge + '</td>' +
       '<td style="font-weight:600;">' + (acc.models ? acc.models.length : 0) + escapeHtml(ctxText) + '</td>' +
       '<td>' + renderUsageCell(acc.usage) + '</td>' +
       '<td>' + proxyCell + '</td>' +
@@ -1355,33 +1551,43 @@ async function stopGuestSession() {
 async function loginWithChromeBrowser() {
   const btn = document.getElementById('chromeLoginBtn');
   const proxyInput = document.getElementById('chromeLoginProxy');
+  const modeSel = document.getElementById('loginBrowserMode');
   const proxy = proxyInput ? proxyInput.value.trim() : '';
+  const browser = modeSel ? modeSel.value : 'auto';
+  if (modeSel) modeSel.dataset.userEdited = '1';
   if (btn) {
+    btn.dataset.busy = '1';
     btn.disabled = true;
-    btn.textContent = 'Waiting for Chrome login window...';
+    btn.textContent = 'Waiting for isolated browser login...';
   }
   try {
-    showToast('Isolated local Chrome window launched. Sign in to Google and open Gemini Web; it will close automatically when done...', false);
-    const res = await apiCall('/v0/management/gemini-web2api-plus/accounts/login-browser', 'POST', { proxy });
+    showToast('Launching isolated local browser (Camoufox preferred, Chrome fallback). Sign in to Google and open Gemini Web...', false);
+    const res = await apiCall('/v0/management/gemini-web2api-plus/accounts/login-browser', 'POST', { proxy, browser });
     const accId = res.account ? res.account.id : '';
-    showToast('Chrome login succeeded; imported account: ' + accId, false);
+    const engine = (res.browser && res.browser.engine === 'camoufox') ? 'Camoufox (isolated fingerprint)' : 'Chrome isolated window';
+    const fallbackNote = (res.browser && res.browser.fallback_from) ? ' (auto-fallback from Camoufox)' : '';
+    showToast(engine + ' login succeeded' + fallbackNote + '; imported account: ' + accId, false);
     await loadStatus();
     loadLogs();
   } catch (e) {
-    showToast('Chrome login incomplete: ' + e.message, true);
+    showToast('Browser login incomplete: ' + e.message, true);
   } finally {
     if (btn) {
+      delete btn.dataset.busy;
       btn.disabled = false;
-      btn.textContent = '🌐 Launch Local Chrome Incognito Login';
     }
+    updateLoginBrowserControls();
   }
 }
 
 async function reloginAccount(id) {
+  const modeSel = document.getElementById('loginBrowserMode');
+  const browser = modeSel ? modeSel.value : 'auto';
   try {
-    showToast('Launched isolated local Chrome window for account ' + id + '. Complete sign-in with that Google account (saved proxy/settings will be preserved)...', false);
-    const res = await apiCall('/v0/management/gemini-web2api-plus/accounts/relogin', 'POST', { account_id: id });
-    showToast('Account ' + (res.account ? res.account.id : id) + ' re-authenticated successfully!', false);
+    showToast('Launching isolated local browser for account ' + id + ' (reusing saved Camoufox hardware fingerprint and proxy settings when available)...', false);
+    const res = await apiCall('/v0/management/gemini-web2api-plus/accounts/relogin', 'POST', { account_id: id, browser });
+    const engine = (res.browser && res.browser.engine === 'camoufox') ? 'Camoufox' : 'Chrome';
+    showToast('Account ' + (res.account ? res.account.id : id) + ' re-authenticated via ' + engine + '!', false);
     await loadStatus();
     loadLogs();
   } catch (e) {
@@ -1472,6 +1678,7 @@ async function loadStats() {
     const totals = data.totals || {};
     const recent = data.recent || {};
     const records = data.records || [];
+    latestRequests = records;
     const totalReq = totals.requests || 0;
     const succeeded = totals.succeeded || 0;
     const failed = totals.failed || 0;
@@ -1491,17 +1698,20 @@ async function loadStats() {
     const tbody = document.getElementById('recentRequestsBody');
     if (!tbody) return;
     if (!records.length) {
-      tbody.innerHTML = '<tr><td colspan="7" style="color:var(--muted); text-align:center; padding:20px;">No recorded requests in the last 24h</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="8" style="color:var(--muted); text-align:center; padding:20px;">No recorded requests in the last 24h</td></tr>';
       return;
     }
-    tbody.innerHTML = records.map(r => {
+    tbody.innerHTML = records.map((r, idx) => {
       const st = Number(r.status || 0);
       const stCls = st >= 200 && st < 300 ? 'success' : (st === 429 ? 'warning' : 'danger');
       const ttft = r.first_event_ms ? (r.first_event_ms + 'ms') : '-';
       const dur = r.duration_ms ? (r.duration_ms + 'ms') : '-';
       const detail = r.error
-        ? '<span style="color:#fca5a5;">' + escapeHtml(r.error) + '</span>'
-        : '<span style="color:var(--muted);">' + escapeHtml(r.continuation_mode || r.state || 'ok') + '</span>';
+        ? '<span class="req-row-err" style="color:#fca5a5;" onclick="openRequestDetail(' + idx + ')">' + escapeHtml(r.error) + '</span>'
+        : '<span style="color:var(--muted); cursor:pointer;" onclick="openRequestDetail(' + idx + ')">' + escapeHtml(r.continuation_mode || r.state || 'ok') + '</span>';
+      const quickCopy = r.error
+        ? '<button class="secondary sm" onclick="copyRequestRowError(' + idx + ')" title="Copy full error">Copy</button>'
+        : '';
       return '<tr>' +
         '<td style="white-space:nowrap; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:11px; color:var(--muted);">' + escapeHtml(formatLogTime(r.time)) + '</td>' +
         '<td><strong style="color:#fff;">' + escapeHtml(r.model || '-') + '</strong></td>' +
@@ -1510,9 +1720,216 @@ async function loadStats() {
         '<td style="white-space:nowrap; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px;">' + escapeHtml(ttft + ' / ' + dur) + '</td>' +
         '<td style="font-size:12px;">' + escapeHtml(formatCompactNumber(r.total_tokens || 0)) + '</td>' +
         '<td style="max-width:260px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px;" title="' + escapeHtml(r.error || r.continuation_mode || '') + '">' + detail + '</td>' +
+        '<td><div class="req-actions"><button class="secondary sm" onclick="openRequestDetail(' + idx + ')">View</button>' + quickCopy + '</div></td>' +
       '</tr>';
     }).join('');
   } catch (_) {}
+}
+
+async function copyText(text, label) {
+  const value = String(text || '');
+  if (!value) {
+    showToast('Nothing to copy', true);
+    return;
+  }
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(value);
+      showToast((label || 'Text') + ' copied', false);
+      return;
+    }
+  } catch (_) {}
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = value;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    if (ok) {
+      showToast((label || 'Text') + ' copied', false);
+      return;
+    }
+  } catch (_) {}
+  showToast('Copy failed — please select text manually', true);
+}
+
+function copyRequestRowError(idx) {
+  const r = latestRequests[idx];
+  if (!r) return;
+  copyText(r.error || '', 'Error');
+}
+
+function closeRequestDetail() {
+  const modal = document.getElementById('requestDetailModal');
+  if (modal) modal.classList.remove('open');
+  activeRequestDetail = null;
+}
+
+function formatAttemptsText(attempts) {
+  if (!Array.isArray(attempts) || !attempts.length) return '';
+  return attempts.map((a, i) => {
+    const parts = [
+      '#' + (i + 1),
+      a.account || '-',
+      a.model || '',
+      a.status ? ('HTTP ' + a.status) : '',
+      a.duration_ms ? (a.duration_ms + 'ms') : '',
+      a.error ? ('ERR: ' + a.error) : '',
+    ].filter(Boolean);
+    return parts.join(' | ');
+  }).join('\n');
+}
+
+function formatLogsText(logs) {
+  if (!Array.isArray(logs) || !logs.length) return '';
+  return logs.map(l => {
+    const ts = l.time ? formatLogTime(l.time) : '';
+    const lvl = l.level || '';
+    const msg = l.text || l.message || JSON.stringify(l);
+    return [ts, lvl, msg].filter(Boolean).join(' ');
+  }).join('\n');
+}
+
+async function openRequestDetail(idx) {
+  const r = latestRequests[idx];
+  if (!r) return;
+  const modal = document.getElementById('requestDetailModal');
+  if (!modal) return;
+  modal.classList.add('open');
+
+  const st = Number(r.status || 0);
+  const stCls = st >= 200 && st < 300 ? 'success' : (st === 429 ? 'warning' : 'danger');
+  const stEl = document.getElementById('reqModalStatus');
+  stEl.className = 'badge ' + stCls;
+  stEl.textContent = (st || r.state || '-') + (r.state ? (' · ' + r.state) : '');
+
+  const metaItems = [
+    ['Request ID', r.id || '-'],
+    ['Time', formatLogTime(r.time)],
+    ['Model', r.model || '-'],
+    ['Provider Model', r.provider_model || '-'],
+    ['Account', r.account || '-'],
+    ['TTFT / Total', (r.first_event_ms ? r.first_event_ms + 'ms' : '-') + ' / ' + (r.duration_ms ? r.duration_ms + 'ms' : '-')],
+    ['Tokens (in/out/tot)', (r.input_tokens || 0) + ' / ' + (r.reply_tokens || 0) + ' / ' + (r.total_tokens || 0)],
+    ['Mode / Reason', [r.continuation_mode, r.rebuild_reason].filter(Boolean).join(' · ') || '-'],
+    ['Failure Source', r.failure_source || '-'],
+    ['Path', r.path || '-'],
+  ];
+  document.getElementById('reqModalMeta').innerHTML = metaItems.map(([k, v]) =>
+    '<div class="req-meta-item"><div class="req-meta-label">' + escapeHtml(k) + '</div><div style="word-break:break-word; color:#fff;">' + escapeHtml(String(v)) + '</div></div>'
+  ).join('');
+
+  const errBox = document.getElementById('reqModalErrBox');
+  const errEl = document.getElementById('reqModalErr');
+  if (r.error) {
+    errBox.style.display = 'block';
+    errEl.textContent = r.error;
+  } else {
+    errBox.style.display = 'none';
+    errEl.textContent = '';
+  }
+
+  const attemptsText = formatAttemptsText(r.attempts);
+  const attemptsBox = document.getElementById('reqModalAttemptsBox');
+  const attemptsEl = document.getElementById('reqModalAttempts');
+  if (attemptsText) {
+    attemptsBox.style.display = 'block';
+    attemptsEl.textContent = attemptsText;
+  } else {
+    attemptsBox.style.display = 'none';
+    attemptsEl.textContent = '';
+  }
+
+  const respEl = document.getElementById('reqModalResp');
+  const reqEl = document.getElementById('reqModalReq');
+  const logsBox = document.getElementById('reqModalLogsBox');
+  const logsEl = document.getElementById('reqModalLogs');
+  const respTitle = document.getElementById('reqModalRespTitle');
+  const reqTitle = document.getElementById('reqModalReqTitle');
+  respTitle.textContent = 'Model Response Body';
+  reqTitle.textContent = 'Request Body (Input)';
+  respEl.textContent = 'Loading...';
+  reqEl.textContent = 'Loading...';
+  logsBox.style.display = 'none';
+  logsEl.textContent = '';
+
+  activeRequestDetail = {
+    record: r,
+    error: r.error || '',
+    attempts: attemptsText,
+    response: '',
+    request: '',
+    logs: '',
+  };
+
+  try {
+    const detail = await apiCall('/v0/management/gemini-web2api-plus/request-detail?id=' + encodeURIComponent(r.id || ''));
+    if (!activeRequestDetail || activeRequestDetail.record.id !== r.id) return;
+    const body = detail && detail.body ? detail.body : null;
+    if (body && body.response) {
+      respEl.textContent = body.response;
+      respTitle.textContent = 'Model Response Body (' + formatCompactNumber(body.response_size || body.response.length) + ' B)';
+      activeRequestDetail.response = body.response;
+    } else if (detail && detail.body_capture_enabled === false) {
+      respEl.textContent = 'Body capture is currently disabled.\nEnable "request_body_log: true" in plugin config to save full model responses (including partial outputs before errors) for future requests.';
+    } else {
+      respEl.textContent = 'No response body was captured for this request.';
+    }
+    if (body && body.request) {
+      reqEl.textContent = body.request;
+      reqTitle.textContent = 'Request Body (Input · ' + formatCompactNumber(body.request_size || body.request.length) + ' B)';
+      activeRequestDetail.request = body.request;
+    } else if (detail && detail.body_capture_enabled === false) {
+      reqEl.textContent = 'Body capture is disabled (set request_body_log: true).';
+    } else {
+      reqEl.textContent = 'No request body was captured for this request.';
+    }
+    const combinedLogs = [].concat(detail.logs || [], detail.live_logs || []);
+    const logsText = formatLogsText(combinedLogs);
+    if (logsText) {
+      logsBox.style.display = 'block';
+      logsEl.textContent = logsText;
+      activeRequestDetail.logs = logsText;
+    }
+  } catch (e) {
+    respEl.textContent = 'Failed to load request details: ' + (e && e.message ? e.message : String(e));
+    reqEl.textContent = '-';
+  }
+}
+
+function copyRequestSection(kind) {
+  if (!activeRequestDetail) return;
+  const d = activeRequestDetail;
+  if (kind === 'error') return copyText(d.error, 'Error');
+  if (kind === 'attempts') return copyText(d.attempts, 'Attempts');
+  if (kind === 'response') return copyText(d.response, 'Response');
+  if (kind === 'request') return copyText(d.request, 'Request');
+  if (kind === 'logs') return copyText(d.logs, 'Logs');
+  const r = d.record || {};
+  const parts = [
+    '=== REQUEST ===',
+    'ID: ' + (r.id || '-'),
+    'Time: ' + formatLogTime(r.time),
+    'Model: ' + (r.model || '-') + (r.provider_model ? ' (provider: ' + r.provider_model + ')' : ''),
+    'Account: ' + (r.account || '-'),
+    'Status: ' + (r.status || '-') + ' (' + (r.state || '-') + ')',
+    'TTFT / Total: ' + (r.first_event_ms || '-') + 'ms / ' + (r.duration_ms || '-') + 'ms',
+    'Tokens: in=' + (r.input_tokens || 0) + ' out=' + (r.reply_tokens || 0) + ' total=' + (r.total_tokens || 0),
+    r.failure_source ? 'Failure Source: ' + r.failure_source : '',
+    r.continuation_mode ? 'Mode: ' + r.continuation_mode : '',
+    r.rebuild_reason ? 'Rebuild Reason: ' + r.rebuild_reason : '',
+  ].filter(Boolean);
+  if (d.error) parts.push('\n=== ERROR ===\n' + d.error);
+  if (d.attempts) parts.push('\n=== ATTEMPTS ===\n' + d.attempts);
+  if (d.logs) parts.push('\n=== LOGS ===\n' + d.logs);
+  if (d.response) parts.push('\n=== RESPONSE ===\n' + d.response);
+  copyText(parts.join('\n'), 'Full debug report');
 }
 
 async function importCookieAccount() {

@@ -24,6 +24,7 @@ import (
 
 	"github.com/Mag1cFall/Gemini-Web2API/internal/auth"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/logging"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/proxydial"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/proxypool"
 	"github.com/gorilla/websocket"
@@ -39,23 +40,41 @@ var (
 	wizEmailPattern  = regexp.MustCompile(`"oPEP7c"\s*:\s*"([^"@]+@[^"]+)"`)
 )
 
-// IsolatedLoginRequest describes parameters for launching an isolated local Chrome window to sign in to Gemini Web.
+// IsolatedLoginRequest describes parameters for launching an isolated local browser window
+// (preferring Camoufox when installed locally, falling back to Chrome) to sign in to Gemini Web.
 type IsolatedLoginRequest struct {
+	// PreferredEngine selects "auto" (Camoufox -> Chrome fallback), "camoufox", or "chrome".
+	PreferredEngine string
+	// CamoufoxPath is an optional explicit path to a local Camoufox executable or .app bundle.
+	CamoufoxPath string
+	// BrowserPath is an optional explicit path to a local Chrome / Edge / Brave executable.
 	BrowserPath string
-	ProxyURL    string
-	AccountID   string
-	OutputDir   string
-	Timeout     time.Duration
+	// DataDir is the plugin data directory searched for optional local runtime/camoufox binaries.
+	DataDir string
+	// FingerprintDir stores per-account camoufox-fingerprint.json files (<FingerprintDir>/<accountID>/).
+	// Falls back to OutputDir when empty so callers managing storage-state.json separately never race on writes.
+	FingerprintDir string
+	ProxyURL       string
+	AccountID      string
+	OutputDir      string
+	Timeout        time.Duration
 }
 
-// IsolatedLoginResult contains the captured StorageState and verified account identity.
+// IsolatedLoginResult contains the captured StorageState, verified account identity, and browser isolation metadata.
 type IsolatedLoginResult struct {
-	AccountID    string
-	Email        string
-	StorageState auth.StorageState
-	StoragePath  string
-	VerifiedAt   time.Time
-	CloseError   string
+	AccountID          string
+	Email              string
+	StorageState       auth.StorageState
+	StoragePath        string
+	VerifiedAt         time.Time
+	CloseError         string
+	BrowserEngine      string
+	BrowserBinary      string
+	FallbackFrom       string
+	FallbackReason     string
+	FingerprintPath    string
+	FingerprintReused  bool
+	FingerprintApplied bool
 }
 
 // FindLocalChromeBinary locates an installed Chrome / Chromium / Edge / Brave executable on the host.
@@ -141,19 +160,78 @@ func FindLocalChromeBinary() string {
 	return ""
 }
 
-// RunIncognitoLogin launches an isolated local Chrome window (--user-data-dir temp dir),
-// waits for the user to sign in to Google Gemini Web (gemini.google.com), extracts cookies over CDP,
-// verifies the session with gemini.NewClient, and closes the browser window.
+var (
+	camoufoxLoginRunner = runCamoufoxLogin
+	chromeLoginRunner   = runChromeIncognitoLogin
+)
+
+// RunIncognitoLogin launches an isolated local browser window for Google Gemini Web login.
+// In "auto" mode (default), it detects and prefers a locally installed Camoufox binary
+// (applying a per-account persistent C++-level fingerprint) and falls back cleanly to
+// a local Chrome isolated temporary-profile window if Camoufox is absent or fails to launch.
+// It NEVER downloads Camoufox or any external binary.
 func RunIncognitoLogin(ctx context.Context, req IsolatedLoginRequest) (IsolatedLoginResult, error) {
+	status := DetectBrowserStatus(BrowserDetectionOptions{
+		Preferred:    req.PreferredEngine,
+		CamoufoxPath: req.CamoufoxPath,
+		ChromePath:   req.BrowserPath,
+		DataDir:      req.DataDir,
+	})
+
+	switch status.Preferred {
+	case BrowserEngineCamoufox:
+		if !status.CamoufoxAvailable {
+			return IsolatedLoginResult{}, errors.New("Camoufox was not detected locally (the plugin never auto-downloads binaries; install Camoufox manually, set camoufox_path / CAMOUFOX_PATH, or switch login_browser to auto/chrome)")
+		}
+		logging.Info(logging.SourceService, "launching local Camoufox isolated login", "version", status.CamoufoxVersion, "path", status.CamoufoxBinary)
+		return camoufoxLoginRunner(ctx, req, status.CamoufoxBinary, status.CamoufoxVersion)
+
+	case BrowserEngineChrome:
+		if !status.ChromeAvailable {
+			return IsolatedLoginResult{}, errors.New("local Chrome / Edge / Brave browser not found; please install Chrome or set GEMINI_CHROME_PATH")
+		}
+		logging.Info(logging.SourceService, "launching local Chrome isolated login window", "path", status.ChromeBinary)
+		return chromeLoginRunner(ctx, req, status.ChromeBinary)
+
+	default: // auto: Camoufox first, Chrome fallback
+		if status.CamoufoxAvailable {
+			logging.Info(logging.SourceService, "detected local Camoufox; preferring fingerprint-isolated login", "version", status.CamoufoxVersion, "path", status.CamoufoxBinary)
+			res, err := camoufoxLoginRunner(ctx, req, status.CamoufoxBinary, status.CamoufoxVersion)
+			if err == nil {
+				return res, nil
+			}
+			// Only fall back to Chrome when Camoufox itself failed to launch/connect before user interaction,
+			// not when the user explicitly closed the Camoufox window or timed out.
+			if !errors.Is(err, ErrCamoufoxLaunchFailed) || !status.ChromeAvailable {
+				return IsolatedLoginResult{}, err
+			}
+			logging.Warn(logging.SourceService, "Camoufox failed to launch; falling back to local Chrome isolated window", "reason", err.Error(), "chrome", status.ChromeBinary)
+			chromeRes, chromeErr := chromeLoginRunner(ctx, req, status.ChromeBinary)
+			if chromeErr != nil {
+				return IsolatedLoginResult{}, fmt.Errorf("Camoufox failed to launch (%v), and Chrome fallback login also failed: %w", err, chromeErr)
+			}
+			chromeRes.FallbackFrom = BrowserEngineCamoufox
+			chromeRes.FallbackReason = err.Error()
+			return chromeRes, nil
+		}
+		if status.ChromeAvailable {
+			logging.Info(logging.SourceService, "local Camoufox not detected; falling back to local Chrome isolated window", "path", status.ChromeBinary)
+			chromeRes, err := chromeLoginRunner(ctx, req, status.ChromeBinary)
+			if err != nil {
+				return IsolatedLoginResult{}, err
+			}
+			chromeRes.FallbackReason = status.FallbackReason
+			return chromeRes, nil
+		}
+		return IsolatedLoginResult{}, errors.New("neither local Camoufox nor Chrome / Edge / Brave browser was detected; please install one or set CAMOUFOX_PATH / GEMINI_CHROME_PATH")
+	}
+}
+
+func runChromeIncognitoLogin(ctx context.Context, req IsolatedLoginRequest, chromeBin string) (IsolatedLoginResult, error) {
 	if runtime.GOOS == "linux" && os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
 		return IsolatedLoginResult{}, errors.New("no graphical desktop environment detected (missing DISPLAY / WAYLAND_DISPLAY); cannot launch local Chrome window, please paste cookies to import")
 	}
-
-	chromeBin := strings.TrimSpace(req.BrowserPath)
-	if chromeBin == "" {
-		chromeBin = FindLocalChromeBinary()
-	}
-	if chromeBin == "" {
+	if strings.TrimSpace(chromeBin) == "" {
 		return IsolatedLoginResult{}, errors.New("local Chrome / Edge / Brave browser not found; please install Chrome or set GEMINI_CHROME_PATH")
 	}
 
@@ -371,12 +449,14 @@ func RunIncognitoLogin(ctx context.Context, req IsolatedLoginRequest) (IsolatedL
 		closeErrText = closeErr.Error()
 	}
 	return IsolatedLoginResult{
-		AccountID:    accountID,
-		Email:        verifiedEmail,
-		StorageState: state,
-		StoragePath:  storagePath,
-		VerifiedAt:   time.Now().UTC(),
-		CloseError:   closeErrText,
+		AccountID:     accountID,
+		Email:         verifiedEmail,
+		StorageState:  state,
+		StoragePath:   storagePath,
+		VerifiedAt:    time.Now().UTC(),
+		CloseError:    closeErrText,
+		BrowserEngine: BrowserEngineChrome,
+		BrowserBinary: chromeBin,
 	}, nil
 }
 
@@ -618,6 +698,10 @@ func verifyGeminiSession(ctx context.Context, cookies []auth.StateCookie, proxyA
 			return strings.ToLower(strings.TrimSpace(email)), true
 		}
 	}
+	return verifyGeminiSessionDirect(ctx, cookies, proxyAddr)
+}
+
+func verifyGeminiSessionDirect(ctx context.Context, cookies []auth.StateCookie, proxyAddr string) (string, bool) {
 
 	verifyCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()

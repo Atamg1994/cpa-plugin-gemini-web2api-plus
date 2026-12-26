@@ -13,6 +13,7 @@ const (
 	EventCitations     EventKind = "citations"
 	EventMedia         EventKind = "media"
 	EventImageProgress EventKind = "image_progress"
+	EventMCPTool       EventKind = "mcp_tool"
 	EventMetadata      EventKind = "metadata"
 	EventError         EventKind = "error"
 	EventDone          EventKind = "done"
@@ -56,6 +57,17 @@ type Usage struct {
 // OutputTokens returns the total output tokens including visible thoughts.
 func (u Usage) OutputTokens() int {
 	return u.CompletionTokens + u.ThoughtTokens
+}
+
+// MCPToolCall records a completed tool invocation executed through a Gemini Custom MCP connector.
+type MCPToolCall struct {
+	ID          string `json:"id"`
+	ServerLabel string `json:"server_label"`
+	Name        string `json:"name"`
+	Arguments   string `json:"arguments"`
+	Output      string `json:"output"`
+	IsError     bool   `json:"is_error,omitempty"`
+	DurationMS  int64  `json:"duration_ms,omitempty"`
 }
 
 // EventMetadataData holds auxiliary metadata returned by the web protocol.

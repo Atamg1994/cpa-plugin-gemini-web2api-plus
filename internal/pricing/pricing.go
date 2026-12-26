@@ -28,21 +28,34 @@ var pacific = time.FixedZone("PST", -8*3600)
 // gemini4Raise is the effective timestamp on the Gemini API pricing page when promotional pricing ends and standard pricing begins for Gemini 4 Carbon and Argon (2026-12-01 PST).
 var gemini4Raise = time.Date(2026, 12, 1, 0, 0, 0, 0, pacific)
 
-// flash38Raise is the effective timestamp on the Gemini API pricing page for the Gemini 3.8 Flash price increase (2027-01-01 PST).
-var flash38Raise = time.Date(2027, 1, 1, 0, 0, 0, 0, pacific)
+// flash3Raise is the effective timestamp on the Gemini API pricing page for the Gemini 3.8 Flash and 3.6 Flash price increase (2027-01-01 PST).
+var flash3Raise = time.Date(2027, 1, 1, 0, 0, 0, 0, pacific)
+
+// flash3 holds unit prices for Gemini 3.8 Flash and 3.6 Flash: promotional until 2026-12-31, standard thereafter.
+var flash3 = []Price{{Input: 0.75, Output: 3.75}, {from: flash3Raise, Input: 1.50, Output: 7.50}}
 
 // gemini4 holds unit prices for Gemini 4 Carbon and Argon: promotional until 2026-11-30, standard thereafter.
 var gemini4 = []Price{{Input: 2, Output: 10}, {from: gemini4Raise, Input: 4, Output: 20}}
 
+// geminiHydrogen holds unit prices for Gemini 4 Hydrogen and Gemini Helium.
+var geminiHydrogen = []Price{{Input: 1.50, Output: 7.50}}
+
+// geminiNeon holds unit prices for Gemini 4 Neon and Gemini Neon.
+var geminiNeon = []Price{{Input: 3, Output: 15}}
+
 // prices maps Gemini Web model IDs to chronological unit prices from the corresponding Gemini API models; output prices include reasoning tokens; video maps to Gemini Omni 1.2 Flash and music maps to Lyria 3.5.
 var prices = map[string][]Price{
-	"gemini-3.8-flash":       {{Input: 0.75, Output: 3.75}, {from: flash38Raise, Input: 1.50, Output: 7.50}},
-	"gemini-3.6-flash":       {{Input: 0.75, Output: 3.75}},
+	"gemini-3.8-flash":       flash3,
+	"gemini-3.6-flash":       flash3,
 	"gemini-3.5-flash-lite":  {{Input: 0.30, Output: 2.50}},
 	"gemini-3.1-pro":         {{Input: 2, Output: 12, LongInput: 4, LongOutput: 18}},
 	"gemini-4-argon":         gemini4,
 	"gemini-4-carbon":        gemini4,
-	"gemini-4-hydrogen":      {{Input: 1.50, Output: 7.50}},
+	"gemini-carbon":          gemini4,
+	"gemini-4-hydrogen":      geminiHydrogen,
+	"gemini-helium":          geminiHydrogen,
+	"gemini-4-neon":          geminiNeon,
+	"gemini-neon":            geminiNeon,
 	"gemini-3.1-flash-image": {{Input: 0.50, Output: 3, Media: 60}},
 	"gemini-video":           {{Input: 1.50, Output: 9, Media: 12}},
 	"gemini-music":           {{Song: 0.08}},

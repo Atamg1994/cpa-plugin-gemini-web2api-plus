@@ -38,6 +38,11 @@ func (l ThinkingLevel) String() string {
 	}
 }
 
+// allowsTemporaryChat reports whether the request can be sent in a Temporary Chat with model: model has no selectable thinking levels and neither the feature, format option, client tools, nor custom MCP app requires a saved chat.
+func (r GenerateRequest) allowsTemporaryChat(model Model) bool {
+	return len(model.ThinkingLevels) == 0 && !r.Feature.SavedChatOnly() && r.FormatOption == 0 && !r.ClientTools && r.CustomAppID == ""
+}
+
 // Feature identifies a tool selected in the web input bar using its Gemini Web featureMode code.
 type Feature int
 
@@ -69,10 +74,16 @@ type GenerateRequest struct {
 	Model         string
 	ModelMode     int
 	ThinkingLevel ThinkingLevel
-	Feature       Feature
-	FormatOption  int
+	// ThinkingExplicit indicates the client explicitly specified a thinking level, allowing -task models to use chat thinking levels when enabled.
+	ThinkingExplicit bool
+	Feature          Feature
+	FormatOption     int
 	// Gem is the Gem ID when chatting with a Gem.
 	Gem string
+	// CustomAppID is the Gemini Custom MCP app ID attached to this turn (slot 9).
+	CustomAppID string
+	// CustomAppName is the Gemini Custom MCP app display name attached to this turn (slot 9 and @ prefix).
+	CustomAppName string
 	// AspectRatio is the requested media aspect ratio (e.g. "16:9" or "1536x1024"); empty uses the web default.
 	AspectRatio string
 	// ImageCount is the number of images to generate per Create image call (1 to 10; 0 means unspecified).
@@ -93,6 +104,8 @@ type GenerateRequest struct {
 	BeginContinuation func(ConversationSnapshot) (bool, error)
 	// ClientTools indicates the request includes client-executed tools; such requests do not use Temporary Chat.
 	ClientTools bool
-	// OnSession is called as each attempt exits, reporting the final visible conversation snapshot (not a new-session notification).
+	// LocalToolCalled reports whether this attempt already executed a callback via the local MCP app.
+	LocalToolCalled func() bool
+	// OnSession is called as each attempt exits, reporting the final visible conversation snapshot (including any newly allocated session on lost continuation; not a new-session notification).
 	OnSession func(ConversationSnapshot)
 }

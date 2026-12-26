@@ -241,6 +241,43 @@ func (p *StreamProcessor) EmitServerToolUse(id string, name string, input any) e
 	return p.closeBlock()
 }
 
+// EmitMCPToolCall emits Anthropic MCP Connector mcp_tool_use and mcp_tool_result blocks.
+func (p *StreamProcessor) EmitMCPToolCall(id, name, serverName, arguments, output string, isError bool) error {
+	if err := p.ensureStarted(); err != nil {
+		return err
+	}
+	if err := p.closeBlock(); err != nil {
+		return err
+	}
+	if err := p.emit("content_block_start", map[string]interface{}{
+		"type": "content_block_start", "index": p.blockIndex,
+		"content_block": map[string]interface{}{
+			"type": "mcp_tool_use", "id": id, "name": name, "server_name": serverName, "input": map[string]interface{}{},
+		},
+	}); err != nil {
+		return err
+	}
+	p.currentBlockType = "mcp_tool_use"
+	if arguments == "" {
+		arguments = "{}"
+	}
+	if err := p.emit("content_block_delta", map[string]interface{}{
+		"type": "content_block_delta", "index": p.blockIndex,
+		"delta": map[string]interface{}{"type": "input_json_delta", "partial_json": arguments},
+	}); err != nil {
+		return err
+	}
+	if err := p.closeBlock(); err != nil {
+		return err
+	}
+	return p.EmitBlock(map[string]any{
+		"type":        "mcp_tool_result",
+		"tool_use_id": id,
+		"is_error":    isError,
+		"content":     []map[string]any{{"type": "text", "text": output}},
+	})
+}
+
 // EmitBlock emits a complete content block (such as web_search_tool_result) as a content_block_start and content_block_stop pair.
 func (p *StreamProcessor) EmitBlock(block map[string]any) error {
 	if err := p.ensureStarted(); err != nil {

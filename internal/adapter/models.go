@@ -3,16 +3,42 @@ package adapter
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/Mag1cFall/Gemini-Web2API/internal/balancer"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/config"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
 	"github.com/gin-gonic/gin"
 )
+
+var taskThinking atomic.Bool
+
+// SetTaskThinking configures whether -task models allow chat policy thinking levels when explicitly specified.
+func SetTaskThinking(enabled bool) {
+	taskThinking.Store(enabled)
+}
+
+// allowTaskThinking reports whether ThinkingExplicit should be forwarded upstream (only when TASK_THINKING is enabled).
+func allowTaskThinking(explicit bool) bool {
+	return explicit && taskThinking.Load()
+}
+
+// effectiveModel replaces a -task model's selectable thinking levels with the matching chat model's levels when TASK_THINKING is enabled.
+func effectiveModel(client *gemini.Client, model gemini.Model) gemini.Model {
+	if !taskThinking.Load() || model.Feature != gemini.FeatureTask {
+		return model
+	}
+	if levels := client.ChatThinkingLevels(model); len(levels) > 0 {
+		model.ThinkingLevels = levels
+	}
+	return model
+}
 
 // CatalogModel represents a model in the public catalog and its context window range across accounts
 type CatalogModel struct {
@@ -54,10 +80,16 @@ func AllCatalog(pool *balancer.AccountPool) []CatalogModel {
 	return catalogOf(pool.CatalogAccounts())
 }
 
-// catalogOf aggregates the full model catalog of accounts (including models disabled in settings), appending gemini-default, MODEL_MAPPING aliases pointing to existing models, and renamed legacy IDs
+// groupUsage tracks ready accounts and context window bounds for a single ModelGroup equivalence class.
+type groupUsage struct {
+	accounts             []string
+	minWindow, maxWindow int
+}
+
+// catalogOf aggregates the full model catalog of accounts (including models disabled in settings), appending gemini-default, MODEL_MAPPING aliases, and equivalent public IDs across ModelGroups.
 func catalogOf(accounts []balancer.CatalogAccount) []CatalogModel {
 	byID := make(map[string]CatalogModel)
-	hashesByID := make(map[string]map[string]bool)
+	usage := make(map[string]*groupUsage)
 	defaultVotes := make(map[string]int)
 	defaults := CatalogModel{Model: gemini.Model{ID: gemini.DefaultModelID, DisplayName: "Default", Description: "Each account's official default model", Capabilities: []string{"generateContent", "streamGenerateContent"}}}
 	hasOpenDefault := false
@@ -75,36 +107,41 @@ func catalogOf(accounts []balancer.CatalogAccount) []CatalogModel {
 			}
 			defaults.MaxInputTokenLimit = max(defaults.MaxInputTokenLimit, contextWindow)
 		}
+		counted := make(map[string]bool)
 		for _, model := range client.Models() {
+			model = effectiveModel(client, model)
 			if model.Default {
 				defaultVotes[model.ID]++
-			}
-			if model.Hash != "" {
-				if hashesByID[model.ID] == nil {
-					hashesByID[model.ID] = make(map[string]bool)
-				}
-				hashesByID[model.ID][model.Hash] = true
 			}
 			availability := byID[model.ID]
 			predefined := availability.PredefinedGem || model.PredefinedGem
 			if availability.ID == "" || len(model.ThinkingLevels) > len(availability.ThinkingLevels) {
 				availability.Model = model
+				availability.AliasOf = model.AliasOf
 			}
 			availability.PredefinedGem = predefined
-			if account.Ready {
-				availability.AccountCount++
-				availability.Accounts = append(availability.Accounts, account.ID)
-			}
-			if availability.MinInputTokenLimit == 0 || contextWindow < availability.MinInputTokenLimit {
-				availability.MinInputTokenLimit = contextWindow
-			}
-			if contextWindow > availability.MaxInputTokenLimit {
-				availability.MaxInputTokenLimit = contextWindow
-			}
 			byID[model.ID] = availability
+			group := gemini.ModelGroup(model.ID)
+			if counted[group] {
+				continue
+			}
+			counted[group] = true
+			total := usage[group]
+			if total == nil {
+				total = &groupUsage{minWindow: contextWindow}
+				usage[group] = total
+			}
+			if account.Ready {
+				total.accounts = append(total.accounts, account.ID)
+			}
+			total.minWindow, total.maxWindow = min(total.minWindow, contextWindow), max(total.maxWindow, contextWindow)
 		}
 	}
 	for id, model := range byID {
+		total := usage[gemini.ModelGroup(id)]
+		model.Accounts = slices.Clone(total.accounts)
+		model.AccountCount = len(model.Accounts)
+		model.MinInputTokenLimit, model.MaxInputTokenLimit = total.minWindow, total.maxWindow
 		model.Hidden = config.IsModelHidden(model.ID, model.PredefinedGem)
 		byID[id] = model
 	}
@@ -160,6 +197,7 @@ func catalogOf(accounts []balancer.CatalogAccount) []CatalogModel {
 			if err != nil {
 				continue
 			}
+			resolved = effectiveModel(account.Client, resolved)
 			matched = true
 			if !config.IsModelHidden(resolved.ID, resolved.PredefinedGem) {
 				hasOpen = true
@@ -186,21 +224,21 @@ func catalogOf(accounts []balancer.CatalogAccount) []CatalogModel {
 		target.Hidden = config.IsModelHidden(alias, false) || !hasOpen
 		models = append(models, target)
 	}
-	renames := gemini.ModelRenames()
-	olds := make([]string, 0, len(renames))
-	for old := range renames {
-		olds = append(olds, old)
+	listed := make(map[string]bool)
+	for _, model := range models {
+		listed[model.ID] = true
 	}
-	sort.Strings(olds)
-	for _, old := range olds {
-		rename := renames[old]
-		target, ok := byID[rename.Current]
-		if _, exists := byID[old]; !ok || exists || !hashesByID[rename.Current][rename.Hash] {
-			continue
+	for _, id := range slices.Sorted(maps.Keys(byID)) {
+		for _, same := range gemini.SameModelIDs(id) {
+			if listed[same] {
+				continue
+			}
+			listed[same] = true
+			target := byID[id]
+			target.ID, target.AliasOf, target.Default = same, id, false
+			target.Hidden = target.Hidden || config.IsModelHidden(same, false)
+			models = append(models, target)
 		}
-		target.ID, target.AliasOf, target.Default = old, rename.Current, false
-		target.Hidden = target.Hidden || config.IsModelHidden(old, false)
-		models = append(models, target)
 	}
 	return models
 }
@@ -232,8 +270,31 @@ func lookupModel(ctx context.Context, pool *balancer.AccountPool, id string) (Ca
 	return CatalogModel{}, &gemini.ProtocolError{HTTPStatus: http.StatusNotFound, Message: modelNotFoundMessage(ctx, pool, id)}
 }
 
-// modelNotFoundMessage returns a model-unavailable message listing the models available to the request's API key
+// localModelNames returns registered local Custom MCP models within the request scope, or eligible Task models with -local appended when none are registered yet.
+func localModelNames(ctx context.Context, pool *balancer.AccountPool) []string {
+	models := requestCatalog(ctx, pool)
+	var registered, candidates []string
+	for _, model := range models {
+		if model.CustomAppID != "" {
+			registered = append(registered, model.ID)
+		} else if model.Gem == "" && !model.TemporaryChat && model.Feature == gemini.FeatureTask {
+			candidates = append(candidates, model.ID+gemini.LocalModelSuffix)
+		}
+	}
+	if len(registered) > 0 {
+		return registered
+	}
+	return candidates
+}
+
+// modelNotFoundMessage returns a model-unavailable message listing the models available to the request's API key; for non-Task -local names it clarifies that local tools require Task models.
 func modelNotFoundMessage(ctx context.Context, pool *balancer.AccountPool, id string) string {
+	if strings.HasSuffix(gemini.NormalizeModelID(config.MapModel(id)), gemini.LocalModelSuffix) {
+		if names := localModelNames(ctx, pool); len(names) > 0 {
+			return fmt.Sprintf("model %q is unavailable: local MCP tools only support Task models; available: %s", id, strings.Join(names, ", "))
+		}
+		return fmt.Sprintf("model %q is unavailable: local MCP tools only support Task models (e.g., gemini-helium-task-local)", id)
+	}
 	models := requestCatalog(ctx, pool)
 	ids := make([]string, 0, len(models))
 	for _, model := range models {
@@ -247,7 +308,7 @@ func modelNotFoundMessage(ctx context.Context, pool *balancer.AccountPool, id st
 
 func openAIModelObject(model CatalogModel) gin.H {
 	owner := "google"
-	if model.Feature != 0 || model.AliasOf != "" {
+	if model.Feature != 0 || model.AliasOf != "" || model.CustomAppID != "" {
 		owner = "gemini-web2api"
 	}
 	object := gin.H{

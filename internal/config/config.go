@@ -19,7 +19,7 @@ const PredefinedGemsSelector = "predefined-gems"
 // Defaults holds default reference values for configuration options.
 var Defaults = map[string]string{
 	"ACCOUNT_COOLDOWN": "2m", "SESSION_TTL": "30m", "INIT_TIMEOUT": "20s", "MODEL_MAPPING": "", "HIDDEN_MODELS": "gemini-canvas,gemini-guided-learning," + PredefinedGemsSelector,
-	"GEMINI_SAVE_HISTORY": "false", "GEMINI_CONTINUE_SESSION": "false",
+	"GEMINI_SAVE_HISTORY": "false", "GEMINI_CONTINUE_SESSION": "false", "TASK_THINKING": "false",
 	"LOG_LEVEL": "info", "LOG_FORMAT": "text", "REQUEST_BODY_LOG": "false", "LOG_FILE": "true", "LOG_MAX_TOTAL_MB": "500",
 	"PER_ACCOUNT_CONCURRENCY": "1", "ROUTING_STRATEGY": "round-robin",
 	"REPLAY_INLINE_LIMIT": "250000", "ARCHIVE_MODE": "history",
@@ -41,6 +41,8 @@ type Config struct {
 	SaveHistory  bool
 	// ContinueSession resumes persisted web chats on follow-up requests when true, or starts a fresh chat per request when false.
 	ContinueSession bool
+	// TaskThinking allows -task models to expose and accept chat thinking levels from the same underlying model.
+	TaskThinking bool
 	// NonstreamKeepalive writes a periodic newline while non-streaming requests wait for upstream completion.
 	NonstreamKeepalive bool
 	// FakeStream buffers a streaming request until completion and emits SSE chunks afterward.

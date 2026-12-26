@@ -420,11 +420,14 @@ func (p *Plugin) handleAuthLoginStart(raw []byte) (any, error) {
 		initial[strings.ToLower(strings.TrimSpace(acc.AccountID))] = struct{}{}
 	}
 
+	browserStatus := p.detectLoginBrowser("")
 	stateID := uuid.NewString()
 	session := &loginSessionState{
 		CreatedAt:       time.Now(),
 		InitialAccounts: initial,
 		Provider:        ProviderID,
+		BrowserEngine:   browserStatus.SelectedEngine,
+		FallbackReason:  browserStatus.FallbackReason,
 	}
 	now := time.Now()
 	p.loginStateMu.Lock()
@@ -442,10 +445,12 @@ func (p *Plugin) handleAuthLoginStart(raw []byte) (any, error) {
 	}
 	hostCallbackID := req.HostCallbackID
 
-	// Immediately launch the local Chrome Incognito window in the background when the user clicks "Start Login" in CPA/ECPA
+	// Immediately launch an isolated local browser window (Camoufox if installed locally,
+	// falling back to Chrome) when the user clicks "Start Login" in CPA/ECPA.
 	if os.Getenv("GEMINI_WEB2API_PLUS_NO_AUTO_BROWSER") == "" && os.Getenv("GEMINI_WEB2API_NO_AUTO_BROWSER") == "" {
-		if chromeBin := chromeauth.FindLocalChromeBinary(); chromeBin != "" && p.chromeLogin.TryLock() {
-			go func(state string, proxy string, cbID string) {
+		if browserStatus.SelectedBinary != "" && p.chromeLogin.TryLock() {
+			loginReq := p.buildIsolatedLoginRequest(rt, proxyURL, "", "")
+			go func(state string, reqParams chromeauth.IsolatedLoginRequest, cbID string) {
 				defer p.chromeLogin.Unlock()
 				defer func() {
 					if r := recover(); r != nil {
@@ -458,10 +463,7 @@ func (p *Plugin) handleAuthLoginStart(raw []byte) (any, error) {
 					}
 				}()
 
-				res, loginErr := chromeauth.RunIncognitoLogin(p.ctx, chromeauth.IsolatedLoginRequest{
-					ProxyURL: proxy,
-					Timeout:  5 * time.Minute,
-				})
+				res, loginErr := chromeauth.RunIncognitoLogin(p.ctx, reqParams)
 				var importedID string
 				if loginErr == nil {
 					if stateBytes, mErr := json.MarshalIndent(res.StorageState, "", "  "); mErr == nil {
@@ -474,6 +476,12 @@ func (p *Plugin) handleAuthLoginStart(raw []byte) (any, error) {
 				p.loginStateMu.Lock()
 				if st, ok := p.loginStates[state]; ok && st != nil {
 					st.Done = true
+					if res.BrowserEngine != "" {
+						st.BrowserEngine = res.BrowserEngine
+					}
+					if res.FallbackReason != "" {
+						st.FallbackReason = res.FallbackReason
+					}
 					if loginErr != nil {
 						st.ErrorMessage = loginErr.Error()
 					} else {
@@ -486,20 +494,33 @@ func (p *Plugin) handleAuthLoginStart(raw []byte) (any, error) {
 				if loginErr == nil && importedID != "" {
 					_ = p.SyncAccountIDToHostAuth(cbID, importedID)
 				}
-			}(stateID, proxyURL, hostCallbackID)
+			}(stateID, loginReq, hostCallbackID)
 		}
 	}
 
 	origin := resolveHostOrigin(req.BaseURL)
 	loginURL := origin + "/v0/resource/plugins/gemini-web2api-plus/accounts"
+	var instructions string
+	switch browserStatus.SelectedEngine {
+	case chromeauth.BrowserEngineCamoufox:
+		instructions = "Local Camoufox isolated-fingerprint window has been launched for Google Gemini Web login. Complete sign-in there, or open " + loginURL + " to import cookies."
+	case chromeauth.BrowserEngineChrome:
+		instructions = "Local Chrome isolated window has been launched for Google Gemini Web login (Camoufox not detected locally; install Camoufox for hardware fingerprint isolation). Complete sign-in there, or open " + loginURL + " to import cookies."
+	default:
+		instructions = "No local Camoufox or Chrome browser detected. Open " + loginURL + " to paste Cookie / StorageState for import."
+	}
 	return pluginapi.AuthLoginStartResponse{
 		Provider:  ProviderID,
 		URL:       loginURL,
 		State:     stateID,
 		ExpiresAt: time.Now().Add(10 * time.Minute),
 		Metadata: map[string]any{
-			"instructions": "Local Chrome Incognito window has been launched for Google Gemini Web login. Complete sign-in there, or open " + loginURL + " to import cookies or Chrome profiles.",
-			"resource_url": loginURL,
+			"instructions":       instructions,
+			"resource_url":       loginURL,
+			"browser_engine":     browserStatus.SelectedEngine,
+			"isolation_level":    browserStatus.IsolationLevel,
+			"camoufox_available": browserStatus.CamoufoxAvailable,
+			"chrome_available":   browserStatus.ChromeAvailable,
 		},
 	}, nil
 }
@@ -518,9 +539,11 @@ func (p *Plugin) handleAuthLoginPoll(raw []byte) (any, error) {
 	session, exists := p.loginStates[stateKey]
 	var doneAccountID string
 	var doneErr string
+	var engineUsed string
 	var initial map[string]struct{}
 	if exists && session != nil {
 		initial = session.InitialAccounts
+		engineUsed = session.BrowserEngine
 		if session.Done {
 			doneAccountID = session.AccountID
 			doneErr = session.ErrorMessage
@@ -533,9 +556,13 @@ func (p *Plugin) handleAuthLoginPoll(raw []byte) (any, error) {
 			p.loginStateMu.Lock()
 			delete(p.loginStates, stateKey)
 			p.loginStateMu.Unlock()
+			engineLabel := "Chrome Incognito"
+			if engineUsed == chromeauth.BrowserEngineCamoufox {
+				engineLabel = "Camoufox (isolated fingerprint)"
+			}
 			return pluginapi.AuthLoginPollResponse{
 				Status:  "success",
-				Message: "Gemini Web account logged in via Chrome Incognito: " + doneAccountID,
+				Message: "Gemini Web account logged in via " + engineLabel + ": " + doneAccountID,
 				Auth:    authData,
 			}, nil
 		}
@@ -572,9 +599,15 @@ func (p *Plugin) handleAuthLoginPoll(raw []byte) (any, error) {
 		}, nil
 	}
 
+	pendingMsg := "Waiting for Google Gemini Web login in the local isolated browser window..."
+	if engineUsed == chromeauth.BrowserEngineCamoufox {
+		pendingMsg = "Waiting for Google Gemini Web login in the local Camoufox isolated-fingerprint window..."
+	} else if engineUsed == chromeauth.BrowserEngineChrome {
+		pendingMsg = "Waiting for Google Gemini Web login in the local Chrome isolated window..."
+	}
 	return pluginapi.AuthLoginPollResponse{
 		Status:  "pending",
-		Message: "Waiting for Google Gemini Web login in the local Chrome Incognito window...",
+		Message: pendingMsg,
 	}, nil
 }
 

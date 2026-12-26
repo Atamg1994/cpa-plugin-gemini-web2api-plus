@@ -13,6 +13,8 @@ type ConversationSnapshot struct {
 	Turns     int
 	// Saved indicates the conversation is not a Temporary Chat, so continuations also avoid Temporary Chat.
 	Saved bool
+	// ThinkingLevel is the actual thinking level sent on this turn, populated only on GenerateRequest.OnSession snapshots.
+	ThinkingLevel ThinkingLevel
 }
 
 // ConversationState stores thread-safe web conversation state.

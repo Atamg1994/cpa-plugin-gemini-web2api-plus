@@ -9,45 +9,46 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/logging"
 )
 
-// DefaultModelID is the public model ID that resolves to each account's official default model.
+// DefaultModelID is the public model ID resolved to each account's official default model.
 const DefaultModelID = "gemini-default"
 
-// CatalogEntry holds the public ID and model hash at a position key in an account's catalog; Alternate is the other ID when the position alternates between two names.
+// CatalogEntry records the public model ID and hash at a position key in an account catalog.
 type CatalogEntry struct {
-	Position  string `json:"position"`
-	ID        string `json:"id"`
-	Hash      string `json:"hash,omitempty"`
-	Alternate string `json:"alternate,omitempty"`
+	Position string `json:"position"`
+	ID       string `json:"id"`
+	Hash     string `json:"hash,omitempty"`
 }
 
-// AccountCatalog records an account's most recently observed catalog: tier, entries by position key, and locked public IDs.
+// AccountCatalog records an account's most recently fetched catalog: tier, position entries, locked IDs, and the last temporary-chat reported model name.
 type AccountCatalog struct {
-	Tier    string         `json:"tier"`
-	Entries []CatalogEntry `json:"entries"`
-	Locked  []string       `json:"locked,omitempty"`
+	Tier           string         `json:"tier"`
+	Entries        []CatalogEntry `json:"entries"`
+	Locked         []string       `json:"locked,omitempty"`
+	TemporaryModel string         `json:"temporary_model,omitempty"`
 }
 
-// ModelRename records a rename where a position's public ID changed while its model hash stayed the same.
+// ModelRename records a rename where a position's model hash stayed identical across same-tier catalogs while its public ID changed; Current is the active ID.
 type ModelRename struct {
 	Current string `json:"current"`
-	Hash    string `json:"hash"`
 }
 
-// ModelNameStore persists public ID rename records and each account's most recently observed catalog.
+// ModelNameStore persists public ID rename mappings and each account's latest catalog snapshot.
 type ModelNameStore interface {
 	LoadModelNames() (renames map[string]ModelRename, catalogs map[string]AccountCatalog, err error)
 	SaveModelNames(accountID string, catalog AccountCatalog, renames map[string]ModelRename) error
 }
 
-// modelNames holds in-process rename records (old ID to current ID and model hash) and each account's most recently observed catalog.
+// modelNames holds in-memory rename mappings (old ID -> current ID), each account's latest catalog, and derived same-model equivalence groups.
 var modelNames struct {
 	sync.RWMutex
 	renames  map[string]ModelRename
 	catalogs map[string]AccountCatalog
-	store    ModelNameStore
+	// groups maps each public ID to all sorted equivalent IDs across rename pairs and matching tier+position+hash entries.
+	groups map[string][]string
+	store  ModelNameStore
 }
 
-// LoadModelNames loads rename records with model hashes and recent per-account catalogs from store, and persists subsequent catalog observations back to store.
+// LoadModelNames loads rename mappings and account catalogs from store and persists subsequent catalog observations back to store.
 func LoadModelNames(store ModelNameStore) error {
 	loaded, catalogs, err := store.LoadModelNames()
 	if err != nil {
@@ -55,29 +56,84 @@ func LoadModelNames(store ModelNameStore) error {
 	}
 	renames := make(map[string]ModelRename, len(loaded))
 	for old, rename := range loaded {
-		if rename.Current != "" && rename.Hash != "" {
+		if rename.Current != "" {
 			renames[old] = rename
 		}
 	}
 	modelNames.Lock()
 	defer modelNames.Unlock()
 	modelNames.renames, modelNames.catalogs, modelNames.store = renames, catalogs, store
+	rebuildGroups()
 	return nil
 }
 
-// DetachModelNameStore clears the reference to store before closing it, preventing an in-process runtime rebuild from writing to a closed store.
+// DetachModelNameStore clears the persisted model-name store reference if it matches store.
 func DetachModelNameStore(store ModelNameStore) {
 	if store == nil {
 		return
 	}
 	modelNames.Lock()
+	defer modelNames.Unlock()
 	if modelNames.store == store {
 		modelNames.store = nil
 	}
-	modelNames.Unlock()
 }
 
-// NormalizeModelID trims whitespace, strips Gemini API's models/ prefix, the community google/ prefix, and Claude Code's [1m] 1M-context suffix, and lowercases the model ID.
+// rebuildGroups recomputes modelNames.groups from modelNames.renames and modelNames.catalogs.
+// Caller must hold modelNames write lock.
+func rebuildGroups() {
+	parent := make(map[string]string)
+	var find func(string) string
+	find = func(id string) string {
+		if parent[id] == "" || parent[id] == id {
+			parent[id] = id
+			return id
+		}
+		root := find(parent[id])
+		parent[id] = root
+		return root
+	}
+	union := func(a, b string) {
+		ra, rb := find(a), find(b)
+		if ra != rb {
+			parent[max(ra, rb)] = min(ra, rb)
+		}
+	}
+	for old, rename := range modelNames.renames {
+		union(old, rename.Current)
+	}
+	first := make(map[string]string)
+	for _, catalog := range modelNames.catalogs {
+		for _, entry := range catalog.Entries {
+			if entry.Hash == "" {
+				continue
+			}
+			key := catalog.Tier + "\x00" + entry.Position + "\x00" + entry.Hash
+			if seen, ok := first[key]; ok {
+				union(seen, entry.ID)
+			} else {
+				first[key] = entry.ID
+			}
+		}
+	}
+	members := make(map[string][]string)
+	for id := range parent {
+		root := find(id)
+		members[root] = append(members[root], id)
+	}
+	modelNames.groups = make(map[string][]string)
+	for _, ids := range members {
+		if len(ids) < 2 {
+			continue
+		}
+		slices.Sort(ids)
+		for _, id := range ids {
+			modelNames.groups[id] = ids
+		}
+	}
+}
+
+// NormalizeModelID trims whitespace, strips the Gemini API models/ prefix, the google/ prefix, and Claude Code's [1m] suffix, and lowercases the ID.
 func NormalizeModelID(value string) string {
 	value = strings.ToLower(strings.TrimSpace(value))
 	value = strings.TrimSuffix(value, "[1m]")
@@ -85,7 +141,7 @@ func NormalizeModelID(value string) string {
 	return strings.TrimPrefix(value, "google/")
 }
 
-// CanonicalModelID returns the normalized model ID, mapped to its current ID if a rename record exists.
+// CanonicalModelID returns the normalized model ID, resolved to its current ID when renamed.
 func CanonicalModelID(value string) string {
 	id := NormalizeModelID(value)
 	if rename, ok := renamedModel(id); ok {
@@ -94,7 +150,23 @@ func CanonicalModelID(value string) string {
 	return id
 }
 
-// renamedModel returns the current ID and model hash for a renamed old ID.
+// SameModelIDs returns all sorted public IDs referring to the same underlying model as value (always including itself).
+func SameModelIDs(value string) []string {
+	id := NormalizeModelID(value)
+	modelNames.RLock()
+	defer modelNames.RUnlock()
+	if ids, ok := modelNames.groups[id]; ok {
+		return slices.Clone(ids)
+	}
+	return []string{id}
+}
+
+// ModelGroup returns the canonical group identifier for value (the lexicographically smallest ID in SameModelIDs).
+func ModelGroup(value string) string {
+	return SameModelIDs(value)[0]
+}
+
+// renamedModel returns the rename record for an old model ID if present.
 func renamedModel(id string) (ModelRename, bool) {
 	modelNames.RLock()
 	defer modelNames.RUnlock()
@@ -102,34 +174,21 @@ func renamedModel(id string) (ModelRename, bool) {
 	return rename, ok
 }
 
-// alternateModel returns the current ID alternating at the same position as id in the account's most recently observed catalog.
-func alternateModel(accountID, id string) (string, bool) {
-	id = NormalizeModelID(id)
-	modelNames.RLock()
-	defer modelNames.RUnlock()
-	for _, entry := range modelNames.catalogs[accountID].Entries {
-		if entry.Alternate == id && entry.Hash != "" {
-			return entry.ID, true
-		}
-	}
-	return "", false
-}
-
-// ModelRenames returns a copy of rename records keyed by old ID with current ID and model hash.
+// ModelRenames returns a copy of rename mappings keyed by old model ID.
 func ModelRenames() map[string]ModelRename {
 	modelNames.RLock()
 	defer modelNames.RUnlock()
 	return maps.Clone(modelNames.renames)
 }
 
-// AccountCatalogs returns a copy of each account's most recently observed catalog.
+// AccountCatalogs returns a copy of each account's latest recorded catalog.
 func AccountCatalogs() map[string]AccountCatalog {
 	modelNames.RLock()
 	defer modelNames.RUnlock()
 	return maps.Clone(modelNames.catalogs)
 }
 
-// ObserveCatalog passes the account's current catalog and tier to observeCatalog; no-op before initialization.
+// ObserveCatalog records the client's current catalog and tier when already initialized.
 func (c *Client) ObserveCatalog() {
 	bootstrap, err := c.bootstrapSnapshot()
 	if err != nil {
@@ -138,12 +197,47 @@ func (c *Client) ObserveCatalog() {
 	observeCatalog(c.accountID, c.tierFor(bootstrap), bootstrap.Catalog)
 }
 
-// observeCatalog records an account's observed catalog: comparing against the previous catalog at the same tier, if a position key keeps the same hash while its ID changes from A to B (with A absent from the new catalog and B absent from the old), it records a rename and updates any existing same-hash renames pointing to A to point to B; if B already has a same-hash rename to A, the catalog is alternating between two names so A is recorded as the position's Alternate ID instead; finally saves the current catalog.
+// RememberedTemporaryModel returns the last persisted temporary-chat model name for accountID, or empty if none.
+func RememberedTemporaryModel(accountID string) string {
+	modelNames.RLock()
+	defer modelNames.RUnlock()
+	return modelNames.catalogs[accountID].TemporaryModel
+}
+
+// SaveTemporaryModel records and persists the model name reported by temporary-chat responses for accountID.
+func SaveTemporaryModel(accountID, name string) {
+	name = strings.TrimSpace(name)
+	if accountID == "" || name == "" {
+		return
+	}
+	modelNames.Lock()
+	defer modelNames.Unlock()
+	if modelNames.renames == nil {
+		modelNames.renames = make(map[string]ModelRename)
+	}
+	if modelNames.catalogs == nil {
+		modelNames.catalogs = make(map[string]AccountCatalog)
+	}
+	current := modelNames.catalogs[accountID]
+	if current.TemporaryModel == name {
+		return
+	}
+	current.TemporaryModel = name
+	modelNames.catalogs[accountID] = current
+	if modelNames.store != nil {
+		if err := modelNames.store.SaveModelNames(accountID, current, modelNames.renames); err != nil {
+			logging.Warn(accountID, "failed to save model catalog and rename mappings", "error", err)
+		}
+	}
+}
+
+// observeCatalog records an account's observed catalog and updates rename mappings and same-model groups.
+// Renames are only recorded when comparing same-tier catalogs at identical position+hash with disjoint old/new IDs.
 func observeCatalog(accountID, tier string, catalog ModelCatalog) {
 	current := AccountCatalog{Tier: tier, Locked: slices.Clone(catalog.locked)}
 	ids := make(map[string]bool)
 	for _, model := range catalog.models {
-		if model.Position == "" || model.Gem != "" {
+		if model.Position == "" || model.Gem != "" || model.TemporaryChat {
 			continue
 		}
 		id := strings.ToLower(model.ID)
@@ -158,50 +252,53 @@ func observeCatalog(accountID, tier string, catalog ModelCatalog) {
 	if modelNames.catalogs == nil {
 		modelNames.catalogs = make(map[string]AccountCatalog)
 	}
-	previous, seen := modelNames.catalogs[accountID]
-	if seen && previous.Tier == tier {
-		previousIDs := make(map[string]bool)
-		for _, entry := range previous.Entries {
-			previousIDs[entry.ID] = true
-		}
-		for _, entry := range previous.Entries {
-			index := slices.IndexFunc(current.Entries, func(next CatalogEntry) bool { return next.Position == entry.Position })
-			if index < 0 {
-				continue
-			}
-			next := current.Entries[index]
-			if next.ID == entry.ID {
-				if entry.Hash != "" && entry.Hash == next.Hash {
-					current.Entries[index].Alternate = entry.Alternate
-				}
-				continue
-			}
-			if entry.Hash == "" || next.Hash == "" || entry.Hash != next.Hash {
-				continue
-			}
-			existing := modelNames.renames[entry.ID]
-			reverse := modelNames.renames[next.ID]
-			switch {
-			case ids[entry.ID] || previousIDs[next.ID] || existing.Current == next.ID && existing.Hash == next.Hash:
-				continue
-			case reverse.Current == entry.ID && reverse.Hash == next.Hash:
-				current.Entries[index].Alternate = entry.ID
-				continue
-			}
-			for old, rename := range modelNames.renames {
-				if rename.Current == entry.ID && rename.Hash == entry.Hash {
-					modelNames.renames[old] = ModelRename{Current: next.ID, Hash: next.Hash}
-				}
-			}
-			modelNames.renames[entry.ID] = ModelRename{Current: next.ID, Hash: next.Hash}
-			delete(modelNames.renames, next.ID)
-			logging.Info(accountID, "model renamed", "old_id", entry.ID, "new_id", next.ID, "hash", next.Hash)
+	if previous, seen := modelNames.catalogs[accountID]; seen {
+		current.TemporaryModel = previous.TemporaryModel
+		if previous.Tier == tier {
+			recordRenames(accountID, previous, current, ids)
 		}
 	}
 	modelNames.catalogs[accountID] = current
+	rebuildGroups()
 	if modelNames.store != nil {
 		if err := modelNames.store.SaveModelNames(accountID, current, modelNames.renames); err != nil {
-			logging.Warn(accountID, "failed to save model catalog and rename records", "error", err)
+			logging.Warn(accountID, "failed to save model catalog and rename mappings", "error", err)
 		}
+	}
+}
+
+// recordRenames compares previous and current catalogs for an account and updates rename mappings in modelNames.
+// Caller must hold modelNames write lock.
+func recordRenames(accountID string, previous AccountCatalog, current AccountCatalog, ids map[string]bool) {
+	previousIDs := make(map[string]bool)
+	for _, entry := range previous.Entries {
+		previousIDs[entry.ID] = true
+	}
+	target := func(id string) string {
+		if rename, ok := modelNames.renames[id]; ok {
+			return rename.Current
+		}
+		return id
+	}
+	for _, entry := range previous.Entries {
+		index := slices.IndexFunc(current.Entries, func(next CatalogEntry) bool { return next.Position == entry.Position })
+		if index < 0 {
+			continue
+		}
+		next := current.Entries[index]
+		if next.ID == entry.ID || entry.Hash == "" || entry.Hash != next.Hash || ids[entry.ID] || previousIDs[next.ID] {
+			continue
+		}
+		if target(entry.ID) == target(next.ID) {
+			continue
+		}
+		for old, rename := range modelNames.renames {
+			if rename.Current == entry.ID {
+				modelNames.renames[old] = ModelRename{Current: next.ID}
+			}
+		}
+		modelNames.renames[entry.ID] = ModelRename{Current: next.ID}
+		delete(modelNames.renames, next.ID)
+		logging.Info(accountID, "model renamed", "old_id", entry.ID, "new_id", next.ID, "hash", next.Hash)
 	}
 }

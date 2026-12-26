@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Mag1cFall/Gemini-Web2API/internal/balancer"
@@ -26,6 +27,52 @@ func recoveryWindow(pool *balancer.AccountPool) time.Duration {
 
 // errCatalogNotReady indicates that no accounts are ready or have loaded a model catalog yet
 var errCatalogNotReady = &gemini.ProtocolError{HTTPStatus: http.StatusServiceUnavailable, Message: "No model catalog is ready yet: accounts and the guest session are still loading"}
+
+var localMCPReasonFn atomic.Pointer[func() (int, string)]
+
+// SetLocalMCPReason registers the callback reporting HTTP status and reason when a -local model is unavailable.
+func SetLocalMCPReason(fn func() (int, string)) {
+	if fn == nil {
+		localMCPReasonFn.Store(nil)
+		return
+	}
+	localMCPReasonFn.Store(&fn)
+}
+
+// localModelError returns an informative error when a requested -task-local model has an eligible base Task model but is currently unavailable; non-Task -local names return nil to fall through to 404.
+func localModelError(ctx context.Context, pool *balancer.AccountPool, modelName string) error {
+	id := gemini.NormalizeModelID(config.MapModel(modelName))
+	if !strings.HasSuffix(id, gemini.LocalModelSuffix) {
+		return nil
+	}
+	base := strings.TrimSuffix(id, gemini.LocalModelSuffix)
+	if base == "" {
+		return nil
+	}
+	if !pool.ModelAvailability(ctx, base).Known {
+		return nil
+	}
+	derivable := false
+	for _, account := range pool.CatalogAccountsFor(ctx) {
+		model, err := account.Client.ResolveModel(base)
+		if err != nil {
+			continue
+		}
+		if model.Gem == "" && !model.TemporaryChat && model.Feature == gemini.FeatureTask {
+			derivable = true
+			break
+		}
+	}
+	if !derivable {
+		return nil
+	}
+	if fn := localMCPReasonFn.Load(); fn != nil {
+		if status, reason := (*fn)(); reason != "" {
+			return &gemini.ProtocolError{HTTPStatus: status, Message: fmt.Sprintf("Model %q is unavailable: %s", modelName, reason)}
+		}
+	}
+	return &gemini.ProtocolError{HTTPStatus: http.StatusBadRequest, Message: fmt.Sprintf("Model %q is unavailable: local MCP tools are disabled", modelName)}
+}
 
 // hiddenModelError returns a 403 error if the model is disabled in settings for public APIs, or nil otherwise
 func hiddenModelError(pool *balancer.AccountPool, modelName string) error {
@@ -78,12 +125,15 @@ func modelKnown(ctx context.Context, pool *balancer.AccountPool, modelName strin
 	if err := tierError(ctx, pool, modelName); err != nil {
 		return err
 	}
+	if err := localModelError(ctx, pool, modelName); err != nil {
+		return err
+	}
 	return &gemini.ProtocolError{HTTPStatus: http.StatusNotFound, Message: modelNotFoundMessage(ctx, pool, modelName)}
 }
 
 // tierError returns a 403 error when a model is only available on a higher subscription tier: either locked as an upgrade in the scoped accounts' catalogs or seen only in out-of-scope accounts of another tier; returns nil otherwise
 func tierError(ctx context.Context, pool *balancer.AccountPool, modelName string) error {
-	id := gemini.CanonicalModelID(config.MapModel(modelName))
+	id := gemini.ModelGroup(config.MapModel(modelName))
 	catalogs := gemini.AccountCatalogs()
 	counts := make(map[string]int)
 	scoped := make(map[string]bool)
@@ -103,12 +153,12 @@ func tierError(ctx context.Context, pool *balancer.AccountPool, modelName string
 		catalog := catalogs[account]
 		tier := cmp.Or(catalog.Tier, "guest")
 		if scoped[account] {
-			locked = locked || slices.Contains(catalog.Locked, id)
+			locked = locked || slices.ContainsFunc(catalog.Locked, func(lockedID string) bool { return gemini.ModelGroup(lockedID) == id })
 		}
 		if _, sameTier := counts[tier]; sameTier {
 			continue
 		}
-		if slices.ContainsFunc(catalog.Entries, func(entry gemini.CatalogEntry) bool { return entry.ID == id }) && !slices.Contains(required, tier) {
+		if slices.ContainsFunc(catalog.Entries, func(entry gemini.CatalogEntry) bool { return gemini.ModelGroup(entry.ID) == id }) && !slices.Contains(required, tier) {
 			required = append(required, tier)
 		}
 	}

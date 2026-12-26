@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -66,9 +67,11 @@ type Client struct {
 	authUser   int
 	pathPrefix string
 
-	bootstrapMu sync.RWMutex
-	bootstrap   *Bootstrap
-	uploadCache uploadCache
+	bootstrapMu    sync.RWMutex
+	bootstrap      *Bootstrap
+	localMCP       CustomApp
+	temporaryModel string
+	uploadCache    uploadCache
 
 	cookieMu sync.Mutex
 	cookies  map[string]Cookie
@@ -145,6 +148,21 @@ func (c *Client) TryAcquireRequest() (func(), bool) {
 	}
 	c.busy.Add(1)
 	return c.releaseRequest, true
+}
+
+// HasCustomAppModel reports whether modelID resolves to a derived -local Custom MCP model in the account's current catalog.
+func (c *Client) HasCustomAppModel(modelID string) bool {
+	if c.guest || modelID == "" {
+		return false
+	}
+	c.bootstrapMu.RLock()
+	bootstrap := c.bootstrap
+	c.bootstrapMu.RUnlock()
+	if bootstrap == nil {
+		return false
+	}
+	model, err := c.resolveRequestModel(bootstrap.Catalog, modelID)
+	return err == nil && model.CustomAppID != ""
 }
 
 // YieldRequest acquires the single slot-yield token for this account (at most one request may yield at a time) and returns a release function.
@@ -439,6 +457,16 @@ func (c *Client) init(ctx context.Context, allowRefresh bool) error {
 	bootstrap.AccountTier = accountTier
 	bootstrap.Preferences = preferences
 	c.bootstrapMu.Lock()
+	if !c.guest {
+		tempName := c.temporaryModel
+		if tempName == "" {
+			tempName = RememberedTemporaryModel(c.accountID)
+		}
+		bootstrap.Catalog = bootstrap.Catalog.withTemporaryModel(tempName)
+		if c.localMCP.ID != "" {
+			bootstrap.Catalog = bootstrap.Catalog.withCustomApp(c.localMCP)
+		}
+	}
 	c.bootstrap = &bootstrap
 	c.bootstrapMu.Unlock()
 	c.timer.mu.Lock()
@@ -470,7 +498,9 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 		return err
 	}
 	request.ModelMode = model.Mode
-	request.ThinkingLevel = model.thinkingLevel(request.ThinkingLevel)
+	if !(model.Feature == FeatureTask && request.ThinkingExplicit && slices.Contains(bootstrap.Catalog.ChatThinkingLevels(model), request.ThinkingLevel)) {
+		request.ThinkingLevel = model.thinkingLevel(request.ThinkingLevel)
+	}
 	if model.Feature != 0 {
 		request.Feature = model.Feature
 	}
@@ -478,10 +508,12 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 		request.FormatOption = model.FormatOption
 	}
 	request.Gem = model.Gem
+	request.CustomAppID = model.CustomAppID
+	request.CustomAppName = model.CustomAppName
 	request.tools = bootstrap.Catalog.toolSelectionWith(request.Feature, request.AspectRatio, request.FormatOption, request.ImageCount)
 	request.personalIntelligence = bootstrap.Catalog.personalIntelligence
-	temporaryChat := c.TemporaryChats() && !request.Feature.SavedChatOnly() && request.FormatOption == 0 && !request.ClientTools
-	if request.Conversation.Snapshot().Saved {
+	temporaryChat := model.TemporaryChat || c.TemporaryChats() && request.allowsTemporaryChat(model)
+	if !model.TemporaryChat && request.Conversation.Snapshot().Saved {
 		temporaryChat = false
 	}
 	if allowRefresh && c.freeTier() {
@@ -627,9 +659,13 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 	tier, enterprise := c.headerTier(bootstrap)
 	modelHeader := buildAccountModelHeader(c.features(), model, bootstrap.Language, chatMode, tier, enterprise, request.ThinkingLevel, c.clientID, bootstrap.BL, c.pageTiming())
 
+	emittedTool := false
+	toolCalled := func() bool {
+		return emittedTool || request.LocalToolCalled != nil && request.LocalToolCalled()
+	}
 	retryUploadCache := func(err error) (bool, error) {
 		var cacheErr *ProtocolError
-		if len(cachedKeys) == 0 || !errors.As(err, &cacheErr) || cacheErr.Code != 1100 {
+		if len(cachedKeys) == 0 || toolCalled() || !errors.As(err, &cacheErr) || cacheErr.Code != 1100 {
 			return false, nil
 		}
 		c.uploadCache.delete(cachedKeys)
@@ -652,7 +688,7 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 		if retried, retryErr := retryUploadCache(err); retried {
 			return retryErr
 		}
-		if allowRefresh && renewable(err) && c.refresh != nil {
+		if allowRefresh && !toolCalled() && renewable(err) && c.refresh != nil {
 			return c.restream(ctx, version, request, emit)
 		}
 		var protocolErr *ProtocolError
@@ -680,13 +716,28 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 		go session.terminate()
 		return conversationLostError("Task mode does not support branching from an earlier turn; rebuild conversation")
 	}
-	inner := buildGeneratePayload(request, bootstrap.Language, bootstrap.Preferences, streamRequestID, contextID, temporaryChat, model.Mode != previousMode)
+	inputPrompt := request.Prompt
+	if request.CustomAppID != "" && request.CustomAppName != "" {
+		inputPrompt = formatCustomAppPrompt(request.CustomAppName, inputPrompt)
+	}
+	payloadReq := request
+	if request.CustomAppID != "" {
+		payloadReq.Prompt = inputPrompt
+	}
+	inner := buildGeneratePayload(payloadReq, bootstrap.Language, bootstrap.Preferences, streamRequestID, contextID, temporaryChat, model.Mode != previousMode)
 	pollCtx, stopPoll := context.WithCancelCause(streamCtx)
 	defer stopPoll(nil)
+	var taskTermsDone chan struct{}
+	if taskTerms {
+		taskTermsDone = make(chan struct{})
+	}
 	go func() {
+		if taskTermsDone != nil {
+			defer close(taskTermsDone)
+		}
 		err := session.send(streamCtx,
 			[]any{[]any{[]any{1, model.Hash, bootstrap.Language, streamRequestID}, 0, nil, nil, nil, nil, nil, []any{nil, nil, nil, nil, []any{inner, nil, nil, 1}}}},
-			[]any{nil, []any{1, nil, nil, nil, nil, nil, nil, nil, []any{request.Prompt}}},
+			[]any{nil, []any{1, nil, nil, nil, nil, nil, nil, nil, []any{inputPrompt}}},
 		)
 		if err == nil {
 			c.emitTurnSendTelemetry(bootstrap, model, sendAt)
@@ -702,17 +753,23 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 	next.Turns++
 	next.Saved = !temporaryChat
 	decodeState := NewConversationStateFrom(next)
+	decoder := NewFrameDecoder()
 	if request.OnSession != nil {
 		defer func() {
-			if snapshot := decodeState.Snapshot(); snapshot.CID != "" {
+			snapshot := decodeState.Snapshot()
+			if decoder.lost.CID != "" {
+				snapshot = decoder.lost
+			}
+			if snapshot.CID != "" {
 				snapshot.ModelMode = model.Mode
+				snapshot.ThinkingLevel = request.ThinkingLevel
 				request.OnSession(snapshot)
 			}
 		}()
 	}
 	emittedContent := false
 	withDownload := func(event Event) error {
-		if event.Kind == EventError && len(cachedKeys) > 0 && !emittedContent {
+		if event.Kind == EventError && len(cachedKeys) > 0 && !emittedContent && !toolCalled() {
 			var cacheErr *ProtocolError
 			if errors.As(event.Err, &cacheErr) && cacheErr.Code == 1100 {
 				return cacheErr
@@ -721,6 +778,10 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 		switch event.Kind {
 		case EventText, EventThought, EventCode, EventMedia, EventImageProgress:
 			emittedContent = true
+		case EventMCPTool:
+			if request.CustomAppID != "" {
+				emittedContent = true
+			}
 		}
 		if event.Media != nil && event.Media.download != nil {
 			event.Media.download.mode, event.Media.download.variant, event.Media.download.level, event.Media.download.temporaryChat = model.Mode, model.Variant, request.ThinkingLevel, temporaryChat
@@ -733,11 +794,17 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 	textGuard := newFailureTextGuard(withDownload)
 	textGuard.prompt = request.Prompt
 	guard := newModelGuard(expectedModel, textGuard.Emit)
+	guard.renamed = func(name string) bool {
+		if model.TemporaryChat {
+			c.recordTemporaryModel(name)
+			return false
+		}
+		return c.renamedTo(ctx, bootstrap, model, name)
+	}
 	var pollProgress func([]any) error
 	if request.Feature == FeatureVideo && request.FormatOption == 0 {
 		pollProgress = videoPollRefusal
 	}
-	decoder := NewFrameDecoder()
 	decoder.heartbeat = trace.UpstreamHeartbeat
 	decoder.awaitIncomplete = request.researchPlan != nil
 	prevRID := next.RID
@@ -745,7 +812,18 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 	err = decoder.Decode(func(yield func(streamRecord) error) error {
 		return session.records(pollCtx, trace, yield)
 	}, decodeState, func(event Event) error {
-		progress(streamCtx)
+		switch event.Kind {
+		case EventText, EventThought, EventCode, EventMedia, EventImageProgress, EventMCPTool:
+			progress(streamCtx)
+		}
+		if event.Kind == EventMCPTool && request.CustomAppID != "" {
+			emittedTool = true
+		}
+		if temporaryChat && !model.TemporaryChat && model.Mode == autoMode && event.Kind == EventMetadata && event.Metadata != nil && event.Metadata.ModelName != "" {
+			if event.Metadata.ModelName != c.temporaryModelName() {
+				c.recordTemporaryModel(event.Metadata.ModelName)
+			}
+		}
 		if !receiptSent {
 			if rid := decodeState.Snapshot().RID; rid != "" && rid != prevRID {
 				receiptSent = true
@@ -781,11 +859,20 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 		*request.researchPlan = decoder.researchConfirm
 	}
 	if err == nil && decoder.background && !request.researchConfirm {
-		err = c.awaitTurn(ctx, decodeState, decoder, model, request.ThinkingLevel, pollProgress, request.researchPlan, guard.Emit)
+		err = c.awaitTurn(ctx, decodeState, nil, model, request.ThinkingLevel, pollProgress, request.researchPlan, guard.Emit)
 	}
 	if snapshot := decodeState.Snapshot(); streamInterrupted(err) && !temporaryChat && !c.guest && !request.researchConfirm && snapshot.CID != "" && snapshot.RID != next.RID {
 		trace.Stage("generation stream interrupted; polling conversation to recover reply", "reason", err)
-		err = c.awaitTurn(ctx, decodeState, decoder, model, request.ThinkingLevel, pollProgress, request.researchPlan, guard.Emit)
+		recovered := c.awaitTurn(ctx, decodeState, decoder, model, request.ThinkingLevel, pollProgress, request.researchPlan, guard.Emit)
+		var decodedErr *turnDecodedError
+		switch {
+		case recovered == nil || ctx.Err() != nil:
+			err = recovered
+		case errors.As(recovered, &decodedErr):
+			err = decodedErr.err
+		default:
+			trace.Stage("conversation poll did not recover reply; keeping stream interruption error", "reason", recovered)
+		}
 	}
 	if errors.Is(err, ErrModelMismatch) && !guard.Emitted() {
 		if listed, signedIn, listErr := c.listAccountsSignedIn(ctx); listErr == nil && listed && !signedIn {
@@ -796,12 +883,12 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 		}
 	}
 	if err != nil {
-		if !emittedContent {
+		if !emittedContent && !toolCalled() {
 			if retried, retryErr := retryUploadCache(err); retried {
 				return retryErr
 			}
 		}
-		if allowRefresh && !guard.Emitted() && renewable(err) && c.refresh != nil {
+		if allowRefresh && !guard.Emitted() && !toolCalled() && renewable(err) && c.refresh != nil {
 			return c.restream(ctx, version, request, emit)
 		}
 		return err
@@ -813,6 +900,9 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 		snapshot := decodeState.Snapshot()
 		snapshot.ModelMode = model.Mode
 		request.Conversation.Update(snapshot)
+	}
+	if taskTermsDone != nil {
+		<-taskTermsDone
 	}
 	c.emitTurnCompleteTelemetry(bootstrap, model)
 	return nil
@@ -942,6 +1032,15 @@ func (c *Client) Models() []Model {
 	return bootstrap.Catalog.List()
 }
 
+// ChatThinkingLevels returns the selectable thinking levels for standard chat models matching model's mode and variant.
+func (c *Client) ChatThinkingLevels(model Model) []ThinkingLevel {
+	bootstrap, err := c.bootstrapSnapshot()
+	if err != nil {
+		return nil
+	}
+	return bootstrap.Catalog.ChatThinkingLevels(model)
+}
+
 // Email returns the signed-in email from oPEP7c on the home page, or empty for guests or before initialization.
 func (c *Client) Email() string {
 	bootstrap, err := c.bootstrapSnapshot()
@@ -957,18 +1056,7 @@ func (c *Client) ResolveModel(id string) (Model, error) {
 	if err != nil {
 		return Model{}, err
 	}
-	return c.resolve(bootstrap.Catalog, id)
-}
-
-// resolve looks up a model in catalog, falling back to the current alternating ID at the same position in the account's catalog if missing.
-func (c *Client) resolve(catalog ModelCatalog, id string) (Model, error) {
-	model, err := catalog.Resolve(id)
-	if err != nil {
-		if current, ok := alternateModel(c.accountID, id); ok {
-			return catalog.Resolve(current)
-		}
-	}
-	return model, err
+	return c.resolveRequestModel(bootstrap.Catalog, id)
 }
 
 func (c *Client) fetchModelCatalog(ctx context.Context, bootstrap Bootstrap, reqID int64) (ModelCatalog, AccountTier, error) {
@@ -998,7 +1086,100 @@ func (c *Client) fetchModelCatalog(ctx context.Context, bootstrap Bootstrap, req
 	if err != nil {
 		return ModelCatalog{}, AccountTier{}, err
 	}
+	if bootstrap.Language != "" && bootstrap.Language != catalogLanguage && slices.ContainsFunc(catalog.models, Model.checksName) {
+		request.language, request.reqID = bootstrap.Language, 0
+		payload, err := c.batchExecute(ctx, bootstrap, request)
+		if err != nil {
+			return ModelCatalog{}, AccountTier{}, fmt.Errorf("failed to fetch localized model catalog: %w", err)
+		}
+		local, err := parseModelCatalog(payload)
+		if err != nil {
+			return ModelCatalog{}, AccountTier{}, fmt.Errorf("failed to fetch localized model catalog: %w", err)
+		}
+		catalog.localize(local)
+	}
 	return catalog, parseAccountTier(payload), nil
+}
+
+// temporaryModelName returns the temporary-chat model name for this account (in-memory first, then persisted record, else default).
+func (c *Client) temporaryModelName() string {
+	c.bootstrapMu.RLock()
+	name := c.temporaryModel
+	c.bootstrapMu.RUnlock()
+	if name == "" {
+		name = RememberedTemporaryModel(c.accountID)
+	}
+	if name == "" {
+		return DefaultTemporaryModelName
+	}
+	return name
+}
+
+// recordTemporaryModel updates and persists the reported temporary-chat model name and rebuilds derived catalog entries.
+func (c *Client) recordTemporaryModel(name string) {
+	name = strings.TrimSpace(name)
+	if c.guest || name == "" || isMediaGeneratorModel(name) {
+		return
+	}
+	c.bootstrapMu.Lock()
+	if c.temporaryModel == name {
+		c.bootstrapMu.Unlock()
+		return
+	}
+	c.temporaryModel = name
+	if c.bootstrap != nil {
+		next := *c.bootstrap
+		next.Catalog = next.Catalog.withTemporaryModel(name)
+		if c.localMCP.ID != "" {
+			next.Catalog = next.Catalog.withCustomApp(c.localMCP)
+		}
+		c.bootstrap = &next
+	}
+	c.bootstrapMu.Unlock()
+	SaveTemporaryModel(c.accountID, name)
+}
+
+// renamedTo re-fetches the account catalog and reports whether the model at the same mode and variant now answers under name; on match it updates the cached catalog snapshot.
+func (c *Client) renamedTo(ctx context.Context, bootstrap Bootstrap, model Model, name string) bool {
+	catalog, _, err := c.fetchModelCatalog(ctx, bootstrap, 0)
+	if err != nil {
+		logging.Warn(c.accountID, "failed to re-fetch model catalog", "reason", err)
+		return false
+	}
+	for _, current := range catalog.models {
+		if current.Feature == 0 && current.Gem == "" && current.Mode == model.Mode && current.Variant == model.Variant {
+			model.ServedNames = current.ServedNames
+			if !model.answeredAs(name) {
+				return false
+			}
+			c.updateCatalog(catalog)
+			return true
+		}
+	}
+	return false
+}
+
+// updateCatalog replaces the account's active catalog snapshot, re-attaches derived temporary/local entries, and updates model name groups.
+func (c *Client) updateCatalog(catalog ModelCatalog) {
+	c.bootstrapMu.Lock()
+	if c.bootstrap != nil {
+		next := *c.bootstrap
+		next.Catalog = catalog
+		if !c.guest {
+			next.Catalog.addGems(c.bootstrap.Catalog.gems())
+			tempName := c.temporaryModel
+			if tempName == "" {
+				tempName = RememberedTemporaryModel(c.accountID)
+			}
+			next.Catalog = next.Catalog.withTemporaryModel(tempName)
+			if c.localMCP.ID != "" {
+				next.Catalog = next.Catalog.withCustomApp(c.localMCP)
+			}
+		}
+		c.bootstrap = &next
+	}
+	c.bootstrapMu.Unlock()
+	c.ObserveCatalog()
 }
 
 // acceptTerms accepts terms of service when account status indicates unavailable: fetches version via F6qrid (falling back to 0 on failure, matching the page), then sends UVb0T with version, UI language, home page thykhd token, and the catalog default model's mode.
@@ -1182,7 +1363,7 @@ func (c *Client) resolveRequestModel(catalog ModelCatalog, id string) (Model, er
 	if strings.TrimSpace(id) == "" {
 		return catalog.Default()
 	}
-	return c.resolve(catalog, id)
+	return catalog.Resolve(id)
 }
 
 func (c *Client) bootstrapSnapshot() (Bootstrap, error) {
@@ -1367,6 +1548,11 @@ func (c *Client) refreshCookies(ctx context.Context, version uint64) error {
 		return retryableProtocolError(fmt.Sprintf("failed to save refreshed cookies: %v", err), err)
 	}
 	return nil
+}
+
+// SetRefresh sets the cookie refresh function invoked on auth expiry; must be called before registering the client with the pool.
+func (c *Client) SetRefresh(refresh func(context.Context) ([]Cookie, error)) {
+	c.refresh = refresh
 }
 
 // tracedReader accounts upstream response bytes read into the request trace.

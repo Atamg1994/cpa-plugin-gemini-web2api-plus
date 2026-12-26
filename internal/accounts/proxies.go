@@ -132,7 +132,7 @@ func (m *Manager) applyProxyCheckEffects(statuses []proxypool.Status, moved []st
 	}
 	m.moveAccounts(moved)
 	for _, proxyURL := range blocked {
-		m.pool.CoolExit(proxyURL, time.Now().Add(balancer.CaptchaCooldown))
+		m.pool.CoolExit(proxyURL, time.Now().Add(balancer.CaptchaCooldown), "")
 	}
 }
 
@@ -153,8 +153,18 @@ func (m *Manager) moveAccounts(ids []string) {
 	wait.Wait()
 }
 
-// handleCaptcha disables an account's egress for balancer.CaptchaCooldown after a captcha challenge: if pooled and healthy alternatives exist, affected accounts/guest move to other proxies; remaining accounts on that egress cool down until the same deadline.
+// probeExit opens the official home page via proxy on a new connection and returns latency, returning gemini.ErrCaptcha when challenged.
+var probeExit = gemini.ProbeProxy
+
+// handleCaptcha disables an account's egress for balancer.CaptchaCooldown after a captcha challenge: for proxied egresses it first probes with a fresh connection and releases other accounts on that egress if the probe succeeds (e.g., rotating proxies); otherwise, if pooled and healthy alternatives exist, affected accounts/guest move to other proxies and remaining accounts cool down until the same deadline.
 func (m *Manager) handleCaptcha(accountID string, proxy string, pooled bool) {
+	if proxy != "" {
+		if _, err := probeExit(m.ctx, proxy); err == nil {
+			m.pool.ReleaseExit(proxy, accountID)
+			logging.Warn(accountID, "account hit captcha challenge, but a fresh probe through the same proxy succeeded; cooling only this account", "egress", proxypool.Redact(proxy))
+			return
+		}
+	}
 	until := time.Now().Add(balancer.CaptchaCooldown)
 	logging.Warn(accountID, "egress hit captcha challenge; temporarily disabled", "egress", cmp.Or(proxypool.Redact(proxy), "direct"), "until", until)
 	if pooled {
@@ -162,7 +172,7 @@ func (m *Manager) handleCaptcha(accountID string, proxy string, pooled bool) {
 			m.moveAccounts(moved)
 		}
 	}
-	m.pool.CoolExit(proxy, until)
+	m.pool.CoolExit(proxy, until, accountID)
 }
 
 // ProxyStatus returns the status of every proxy in the pool.

@@ -64,22 +64,22 @@ func reasoningRawOptions(raw json.RawMessage) (reasoningOptions, error) {
 	return reasoningOptions{Effort: effort}, nil
 }
 
-// openAIChatThinkingSettings extracts thinking level and thought-summary settings for Chat Completions
-func openAIChatThinkingSettings(request ChatRequest) (gemini.ThinkingLevel, bool, error) {
+// openAIChatThinkingSettings extracts thinking level, thought-summary settings, and whether thinking level was explicitly specified for Chat Completions
+func openAIChatThinkingSettings(request ChatRequest) (gemini.ThinkingLevel, bool, bool, error) {
 	options, err := reasoningRawOptions(request.Reasoning)
 	if err != nil {
-		return gemini.ThinkingLow, false, err
+		return gemini.ThinkingLow, false, false, err
 	}
 	effort := request.ReasoningEffort
-	if effort == "" {
+	if strings.TrimSpace(effort) == "" {
 		effort = options.Effort
 	}
 	mode, err := reasoningEffortLevel(effort)
 	if err != nil {
-		return gemini.ThinkingLow, false, err
+		return gemini.ThinkingLow, false, false, err
 	}
 	includeThoughts := !strings.EqualFold(strings.TrimSpace(effort), "none")
-	specified, requested := effort != "", false
+	specified, requested := strings.TrimSpace(effort) != "", false
 	if request.IncludeReasoning != nil {
 		includeThoughts, requested = *request.IncludeReasoning, *request.IncludeReasoning
 	}
@@ -89,17 +89,19 @@ func openAIChatThinkingSettings(request ChatRequest) (gemini.ThinkingLevel, bool
 		includeThoughts = false
 	case "auto", "concise", "detailed":
 	default:
-		return gemini.ThinkingLow, false, fmt.Errorf("unsupported reasoning.summary %q", options.Summary)
+		return gemini.ThinkingLow, false, false, fmt.Errorf("unsupported reasoning.summary %q", options.Summary)
 	}
 	if thinking := request.ExtraBody.Google.ThinkingConfig; thinking != nil {
 		if thinking.ThinkingLevel != "" && thinking.ThinkingBudget != nil {
-			return gemini.ThinkingLow, false, fmt.Errorf("thinking_level and thinking_budget cannot be used together")
+			return gemini.ThinkingLow, false, false, fmt.Errorf("thinking_level and thinking_budget cannot be used together")
 		}
 		if thinking.ThinkingLevel != "" {
 			if mode, err = reasoningEffortLevel(thinking.ThinkingLevel); err != nil {
-				return gemini.ThinkingLow, false, err
+				return gemini.ThinkingLow, false, false, err
 			}
-			specified = true
+			if strings.TrimSpace(thinking.ThinkingLevel) != "" {
+				specified = true
+			}
 		}
 		if thinking.IncludeThoughts != nil {
 			includeThoughts, requested = *thinking.IncludeThoughts, *thinking.IncludeThoughts
@@ -111,7 +113,7 @@ func openAIChatThinkingSettings(request ChatRequest) (gemini.ThinkingLevel, bool
 	if !specified {
 		mode = unspecifiedThinkingLevel(requested)
 	}
-	return mode, includeThoughts, nil
+	return mode, includeThoughts, specified, nil
 }
 
 // thinkingBudgetLevel maps a thinking budget to a web thinking level: <= 1024 -> Low, <= 8192 -> Medium, higher -> High; 0 and -1 -> Low
@@ -126,27 +128,28 @@ func thinkingBudgetLevel(budget int) gemini.ThinkingLevel {
 	}
 }
 
-// responsesThinkingSettings extracts thinking level and thought-summary settings for Responses API
-func responsesThinkingSettings(request ResponsesRequest) (gemini.ThinkingLevel, bool, error) {
+// responsesThinkingSettings extracts thinking level, thought-summary settings, and whether thinking level was explicitly specified for Responses API
+func responsesThinkingSettings(request ResponsesRequest) (gemini.ThinkingLevel, bool, bool, error) {
 	options, err := reasoningRawOptions(request.Reasoning)
 	if err != nil {
-		return gemini.ThinkingLow, false, err
+		return gemini.ThinkingLow, false, false, err
 	}
 	options.Effort = cmp.Or(configuredEffort(request.Input), options.Effort)
 	mode, err := reasoningEffortLevel(options.Effort)
 	if err != nil {
-		return gemini.ThinkingLow, false, err
+		return gemini.ThinkingLow, false, false, err
 	}
+	explicit := strings.TrimSpace(options.Effort) != ""
 	switch strings.ToLower(strings.TrimSpace(options.Summary)) {
 	case "", "none":
-		return mode, false, nil
+		return mode, false, explicit, nil
 	case "auto", "concise", "detailed":
-		if options.Effort == "" {
+		if !explicit {
 			mode = unspecifiedThinkingLevel(true)
 		}
-		return mode, true, nil
+		return mode, true, explicit, nil
 	default:
-		return gemini.ThinkingLow, false, fmt.Errorf("unsupported reasoning.summary %q", options.Summary)
+		return gemini.ThinkingLow, false, false, fmt.Errorf("unsupported reasoning.summary %q", options.Summary)
 	}
 }
 
@@ -168,58 +171,58 @@ func configuredEffort(input json.RawMessage) string {
 	return effort
 }
 
-// claudeThinkingSettings extracts thinking level and thought-summary settings for Claude Messages
-func claudeThinkingSettings(request claude.ClaudeRequest) (gemini.ThinkingLevel, bool, error) {
+// claudeThinkingSettings extracts thinking level, thought-summary settings, and whether thinking level was explicitly specified for Claude Messages; toggling thinking.type alone is not treated as an explicit level
+func claudeThinkingSettings(request claude.ClaudeRequest) (gemini.ThinkingLevel, bool, bool, error) {
 	if request.Thinking == nil {
 		if request.OutputConfig == nil {
-			return gemini.ThinkingLow, false, nil
+			return gemini.ThinkingLow, false, false, nil
 		}
 		mode, err := reasoningEffortLevel(request.OutputConfig.Effort)
-		return mode, false, err
+		return mode, false, strings.TrimSpace(request.OutputConfig.Effort) != "" && err == nil, err
 	}
 	switch strings.ToLower(strings.TrimSpace(request.Thinking.Type)) {
 	case "disabled":
-		return gemini.ThinkingLow, false, nil
+		return gemini.ThinkingLow, false, false, nil
 	case "enabled", "adaptive", "between_tools":
 		includeThoughts := request.Thinking.Display != "omitted"
-		if request.OutputConfig == nil || request.OutputConfig.Effort == "" {
+		if request.OutputConfig == nil || strings.TrimSpace(request.OutputConfig.Effort) == "" {
 			if request.Thinking.BudgetTokens != nil {
-				return thinkingBudgetLevel(*request.Thinking.BudgetTokens), includeThoughts, nil
+				return thinkingBudgetLevel(*request.Thinking.BudgetTokens), includeThoughts, true, nil
 			}
-			return gemini.ThinkingHigh, includeThoughts, nil
+			return gemini.ThinkingHigh, includeThoughts, false, nil
 		}
 		mode, err := reasoningEffortLevel(request.OutputConfig.Effort)
-		return mode, includeThoughts && err == nil, err
+		return mode, includeThoughts && err == nil, err == nil, err
 	default:
-		return gemini.ThinkingLow, false, fmt.Errorf("unsupported thinking.type %q", request.Thinking.Type)
+		return gemini.ThinkingLow, false, false, fmt.Errorf("unsupported thinking.type %q", request.Thinking.Type)
 	}
 }
 
-// geminiRequestThinkingSettings extracts thinking level and thought-summary settings from Gemini generationConfig
-func geminiRequestThinkingSettings(request GeminiGenerateContentRequest) (gemini.ThinkingLevel, bool, error) {
+// geminiRequestThinkingSettings extracts thinking level, thought-summary settings, and whether thinking level was explicitly specified from Gemini generationConfig
+func geminiRequestThinkingSettings(request GeminiGenerateContentRequest) (gemini.ThinkingLevel, bool, bool, error) {
 	if len(request.GenerationConfig) == 0 || string(request.GenerationConfig) == "null" {
-		return gemini.ThinkingLow, false, nil
+		return gemini.ThinkingLow, false, false, nil
 	}
 	var config struct {
 		ThinkingConfig *geminiThinkingConfig `json:"thinkingConfig,omitempty"`
 	}
 	if err := json.Unmarshal(request.GenerationConfig, &config); err != nil {
-		return gemini.ThinkingLow, false, err
+		return gemini.ThinkingLow, false, false, err
 	}
 	if config.ThinkingConfig == nil {
-		return gemini.ThinkingLow, false, nil
+		return gemini.ThinkingLow, false, false, nil
 	}
 	if config.ThinkingConfig.ThinkingLevel != "" && config.ThinkingConfig.ThinkingBudget != nil {
-		return gemini.ThinkingLow, false, fmt.Errorf("thinkingLevel and thinkingBudget cannot be used together")
+		return gemini.ThinkingLow, false, false, fmt.Errorf("thinkingLevel and thinkingBudget cannot be used together")
 	}
 	if config.ThinkingConfig.ThinkingLevel != "" {
 		mode, err := reasoningEffortLevel(config.ThinkingConfig.ThinkingLevel)
-		return mode, config.ThinkingConfig.IncludeThoughts && err == nil, err
+		return mode, config.ThinkingConfig.IncludeThoughts && err == nil, strings.TrimSpace(config.ThinkingConfig.ThinkingLevel) != "" && err == nil, err
 	}
 	if budget := config.ThinkingConfig.ThinkingBudget; budget != nil {
-		return thinkingBudgetLevel(int(*budget)), config.ThinkingConfig.IncludeThoughts && *budget != 0, nil
+		return thinkingBudgetLevel(int(*budget)), config.ThinkingConfig.IncludeThoughts && *budget != 0, true, nil
 	}
-	return unspecifiedThinkingLevel(config.ThinkingConfig.IncludeThoughts), config.ThinkingConfig.IncludeThoughts, nil
+	return unspecifiedThinkingLevel(config.ThinkingConfig.IncludeThoughts), config.ThinkingConfig.IncludeThoughts, false, nil
 }
 
 // unspecifiedThinkingLevel returns the web thinking level when unspecified in the request: High if thought summaries are requested, otherwise the upstream default Low
@@ -234,6 +237,14 @@ func unspecifiedThinkingLevel(includeThoughts bool) gemini.ThinkingLevel {
 type modelSuffix struct {
 	level      gemini.ThinkingLevel
 	noThoughts bool
+}
+
+// StripModelSuffix strips a trailing thinking suffix from model and returns the base model ID.
+func StripModelSuffix(model string) (string, error) {
+	if _, err := takeModelSuffix(&model); err != nil {
+		return "", err
+	}
+	return model, nil
 }
 
 // takeModelSuffix strips a trailing (value) or @think=value thinking suffix from model and returns its settings
