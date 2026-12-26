@@ -164,6 +164,7 @@ func (p *Plugin) handleManagementRegister() (any, error) {
 			{Method: http.MethodPost, Path: "/v0/management/gemini-web2api-plus/cooldowns/clear", Description: "Clear account cooldowns"},
 			{Method: http.MethodGet, Path: "/v0/management/gemini-web2api-plus/stats", Description: "Get 24h request statistics and recent request records from SQLite store"},
 			{Method: http.MethodGet, Path: "/v0/management/gemini-web2api-plus/request-detail", Description: "Get captured request/response body and logs for a specific request ID"},
+			{Method: http.MethodGet, Path: "/v0/management/gemini-web2api-plus/request-download", Description: "Download captured request/response body or logs as a .txt file"},
 			{Method: http.MethodPost, Path: "/v0/management/gemini-web2api-plus/mcp", Description: "Embedded Gemini-Web2API MCP Streamable HTTP endpoint (JSON-RPC POST)"},
 			{Method: http.MethodGet, Path: "/v0/management/gemini-web2api-plus/mcp", Description: "Embedded Gemini-Web2API MCP Streamable HTTP endpoint (GET)"},
 			{Method: http.MethodDelete, Path: "/v0/management/gemini-web2api-plus/mcp", Description: "Embedded Gemini-Web2API MCP Streamable HTTP endpoint (DELETE)"},
@@ -633,6 +634,24 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		}
 		return p.buildRequestDetailResponse(rt, reqID), nil
 
+	case method == http.MethodGet && path == "/v0/management/gemini-web2api-plus/request-download":
+		reqID, part := "", "response"
+		if parsed, err := url.Parse(rawPath); err == nil {
+			reqID = strings.TrimSpace(parsed.Query().Get("id"))
+			if v := strings.TrimSpace(parsed.Query().Get("part")); v != "" {
+				part = v
+			}
+		}
+		if reqID == "" {
+			if vals := req.Query["id"]; len(vals) > 0 {
+				reqID = strings.TrimSpace(vals[0])
+			}
+		}
+		if vals := req.Query["part"]; len(vals) > 0 && strings.TrimSpace(vals[0]) != "" {
+			part = strings.TrimSpace(vals[0])
+		}
+		return p.buildRequestDownloadResponse(rt, reqID, part), nil
+
 	case path == "/v0/management/gemini-web2api-plus/mcp":
 		if p.serviceStopped.Load() {
 			return jsonManagementResponse(http.StatusServiceUnavailable, map[string]any{
@@ -918,6 +937,78 @@ func (p *Plugin) buildRequestDetailResponse(rt *app.PluginRuntime, reqID string)
 		result["live_logs"] = matchedLive
 	}
 	return jsonManagementResponse(http.StatusOK, result)
+}
+
+func (p *Plugin) buildRequestDownloadResponse(rt *app.PluginRuntime, reqID, part string) pluginapi.ManagementResponse {
+	if reqID == "" {
+		return jsonManagementResponse(http.StatusBadRequest, map[string]any{"error": "missing request id"})
+	}
+	part = strings.ToLower(strings.TrimSpace(part))
+	switch part {
+	case "request", "response", "logs":
+	default:
+		return jsonManagementResponse(http.StatusBadRequest, map[string]any{"error": "invalid part (use request, response, or logs)"})
+	}
+
+	var content string
+	if rt != nil && rt.Store != nil {
+		ctx, cancel := context.WithTimeout(p.ctx, 5*time.Second)
+		defer cancel()
+		if part == "logs" {
+			var b strings.Builder
+			if page, err := rt.Store.Logs(ctx, requestdb.LogQuery{
+				RequestID: reqID,
+				Limit:     200,
+			}); err == nil {
+				for _, item := range page.Items {
+					ev := item.Event
+					fmt.Fprintf(&b, "%s %s %s\n", ev.Time.Format(time.RFC3339), ev.Level, ev.Event)
+				}
+			}
+			liveLogs, _, cancelLive := logging.Subscribe(500)
+			cancelLive()
+			for _, ev := range liveLogs {
+				if ev.Request != nil && ev.Request.ID == reqID {
+					fmt.Fprintf(&b, "%s %s %s\n", ev.Time.Format(time.RFC3339), ev.Level, ev.Event)
+				}
+			}
+			content = b.String()
+		} else {
+			if body, err := rt.Store.RequestBody(ctx, reqID); err == nil {
+				if part == "request" {
+					content = body.Request
+				} else {
+					content = body.Response
+				}
+			}
+		}
+	}
+	if content == "" {
+		return pluginapi.ManagementResponse{
+			StatusCode: http.StatusNotFound,
+			Headers: http.Header{
+				"Content-Type": []string{"text/plain; charset=utf-8"},
+			},
+			Body: []byte("No captured " + part + " body found for request " + reqID + "\n"),
+		}
+	}
+
+	safeID := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			return r
+		}
+		return '_'
+	}, reqID)
+	filename := safeID + "-" + part + ".txt"
+	return pluginapi.ManagementResponse{
+		StatusCode: http.StatusOK,
+		Headers: http.Header{
+			"Content-Type":        []string{"text/plain; charset=utf-8"},
+			"Content-Disposition": []string{fmt.Sprintf(`attachment; filename="%s"`, filename)},
+			"Cache-Control":       []string{"no-store"},
+		},
+		Body: []byte(content),
+	}
 }
 
 func jsonManagementResponse(status int, payload any) pluginapi.ManagementResponse {

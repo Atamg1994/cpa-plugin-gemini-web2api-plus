@@ -920,7 +920,7 @@
           <span id="reqModalRespTitle">Model Response Body</span>
           <div style="display:flex; gap:6px;">
             <button class="secondary sm" onclick="copyRequestSection('response')">Copy</button>
-            <button class="secondary sm" onclick="downloadRequestSection('response')">Save .txt</button>
+            <button class="secondary sm" onclick="downloadRequestSection('response')">Download .txt</button>
           </div>
         </div>
         <pre id="reqModalResp" class="req-detail-pre">Loading...</pre>
@@ -928,7 +928,10 @@
       <div id="reqModalLogsBox" class="req-section" style="display:none;">
         <div class="req-section-head">
           <span>Request Logs</span>
-          <button class="secondary sm" onclick="copyRequestSection('logs')">Copy Logs</button>
+          <div style="display:flex; gap:6px;">
+            <button class="secondary sm" onclick="copyRequestSection('logs')">Copy</button>
+            <button class="secondary sm" onclick="downloadRequestSection('logs')">Download .txt</button>
+          </div>
         </div>
         <pre id="reqModalLogs" class="req-detail-pre"></pre>
       </div>
@@ -937,7 +940,7 @@
           <span id="reqModalReqTitle">Request Body (Input)</span>
           <div style="display:flex; gap:6px;">
             <button class="secondary sm" type="button" onclick="event.preventDefault(); event.stopPropagation(); copyRequestSection('request')">Copy</button>
-            <button class="secondary sm" type="button" onclick="event.preventDefault(); event.stopPropagation(); downloadRequestSection('request')">Save .txt</button>
+            <button class="secondary sm" type="button" onclick="event.preventDefault(); event.stopPropagation(); downloadRequestSection('request')">Download .txt</button>
           </div>
         </summary>
         <pre id="reqModalReq" class="req-detail-pre">Loading...</pre>
@@ -1810,6 +1813,23 @@ function copyText(text, label) {
 function downloadRequestSection(kind) {
   if (!activeRequestDetail) return;
   const d = activeRequestDetail;
+  const r = d.record || {};
+  const id = r.id || '';
+  if (id && (kind === 'response' || kind === 'request' || kind === 'logs')) {
+    const key = getKey();
+    const qs = new URLSearchParams({ id, part: kind });
+    if (key) qs.set('key', key);
+    const url = '/v0/management/gemini-web2api-plus/request-download?' + qs.toString();
+    showToast('Starting download: ' + id + '-' + kind + '.txt', false);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = id + '-' + kind + '.txt';
+    a.rel = 'noopener';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    return;
+  }
   const map = {
     error: [d.error, 'error'],
     attempts: [d.attempts, 'attempts'],
@@ -1823,12 +1843,11 @@ function downloadRequestSection(kind) {
     showToast('Nothing to download for ' + kind, true);
     return;
   }
-  const id = (d.record && d.record.id) ? d.record.id : 'req';
   const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = id + '-' + entry[1] + '.txt';
+  a.download = (id || 'req') + '-' + entry[1] + '.txt';
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
