@@ -910,7 +910,7 @@ func (p *Plugin) buildRequestDetailResponse(rt *app.PluginRuntime, reqID string)
 	cancel()
 	var matchedLive []logging.Event
 	for _, ev := range liveLogs {
-		if ev.RequestID == reqID {
+		if ev.Request != nil && ev.Request.ID == reqID {
 			matchedLive = append(matchedLive, ev)
 		}
 	}

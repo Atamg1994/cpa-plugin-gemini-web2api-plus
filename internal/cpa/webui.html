@@ -1791,7 +1791,7 @@ function formatLogsText(logs) {
   return logs.map(l => {
     const ts = l.time ? formatLogTime(l.time) : '';
     const lvl = l.level || '';
-    const msg = l.text || l.message || JSON.stringify(l);
+    const msg = l.event || l.text || l.message || JSON.stringify(l);
     return [ts, lvl, msg].filter(Boolean).join(' ');
   }).join('\n');
 }
