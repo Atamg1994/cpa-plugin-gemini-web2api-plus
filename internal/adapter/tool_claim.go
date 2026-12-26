@@ -55,7 +55,11 @@ const (
 	noToolCorrection toolCorrectionKind = iota
 	correctToolRefusal
 	correctReadPromise
+	correctToolCallError
 )
+
+// toolCallCorrections is the maximum number of regenerations requested for malformed tool calls per request, so a model that keeps breaking the protocol cannot loop forever
+const toolCallCorrections = 2
 
 func (b ToolBridge) missingToolCorrection(text string, calls []ToolCall) toolCorrectionKind {
 	if b.Truncated || len(b.Definitions) == 0 || len(calls) != 0 || strings.EqualFold(strings.TrimSpace(b.Choice), "none") {
@@ -118,6 +122,13 @@ func toolRefusalOpening(text string) bool {
 
 // toolCorrection returns the correction instruction appended to the end of the prompt during regeneration, listing the actual tool names for this request
 func (b ToolBridge) toolCorrection() string {
+	if b.correction == correctToolCallError {
+		reason := strings.TrimSpace(b.callError)
+		if head := []rune(reason); len(head) > 400 {
+			reason = string(head[:400]) + "..."
+		}
+		return fmt.Sprintf("Your previous response could not be executed: the client rejected its tool call before running anything, with this parser error: %s. Nothing was executed. Re-emit the complete response with valid tool calls: every call must be a closed [Call:name] ... [/Call] block, every argument must be a [Arg:name] with a fenced code block value followed by [/Arg], every required parameter must be present, numbers, booleans, arrays and objects must be written as valid JSON, and nothing may follow the last [/Call]. Available tools with required parameters: %s.", reason, b.declaredSummary())
+	}
 	names := make([]string, 0, len(b.Definitions))
 	for _, definition := range b.Definitions {
 		names = append(names, definition.Name)

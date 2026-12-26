@@ -71,9 +71,10 @@ type ToolBridge struct {
 	SearchLocation string
 	// Truncated indicates the response was truncated at the output limit; parsing skips required tool call, enum, and JSON Schema checks
 	Truncated bool
-	// readRequested is enabled only for explicit Claude execution requests; correction tracks the retry correction reason.
+	// readRequested is enabled only for explicit Claude execution requests; correction tracks the retry correction reason and callError holds the parser error reported back to the model during tool call correction.
 	readRequested bool
 	correction    toolCorrectionKind
+	callError     string
 }
 
 // declared returns a copy with Declared set to indicate whether tool definitions were already sent in this session
@@ -268,68 +269,95 @@ func domainsPermit(rawURL string, allowed, blocked []string) bool {
 	return (len(allowed) == 0 || domainAllowed(rawURL, allowed)) && !domainAllowed(rawURL, blocked)
 }
 
-// Parse parses tool calls and validates structured output; text preceding the call block group is returned alongside the calls, and trailing content after the call blocks is discarded; when tool calls are optional, incomplete or wholly undeclared call blocks finish as plain text
+// Parse parses tool calls and validates structured output; text preceding the call block group is returned alongside the calls, and trailing content after the call blocks is discarded; when tool calls are optional, incomplete or wholly undeclared call blocks finish as plain text; complete call blocks emitted before a malformed one are kept
 func (b ToolBridge) Parse(text string) (string, []ToolCall, error) {
+	reply := b.parseReply(text)
+	if reply.err == nil && reply.dropped != nil {
+		logging.Warn(logging.SourceRequest, "Model emitted malformed call block; keeping complete tool calls", "reason", reply.dropped.Error(), "calls", len(reply.calls))
+	}
+	return reply.content, reply.calls, reply.err
+}
+
+// parsedReply is the outcome of parsing a reply: content is the text before the call blocks, calls are the resolved tool calls, err reports a reply that cannot be used at all, and dropped reports a malformed trailing call block that was skipped while the complete calls before it were kept
+// (so the caller may ask the model to regenerate; the plugin writes the error back as a correction notice because the client never sees the dropped block)
+type parsedReply struct {
+	content string
+	calls   []ToolCall
+	err     error
+	dropped error
+}
+
+// parseReply parses tool calls and validates structured output, reporting a malformed trailing call block separately from a reply that has no usable calls
+func (b ToolBridge) parseReply(text string) parsedReply {
 	if len(b.Definitions) > 0 {
 		before, blocks, found, err := splitCallBlocks(text)
 		if found {
 			if strings.EqualFold(strings.TrimSpace(b.Choice), "none") {
-				return "", nil, fmt.Errorf("model returned a tool call when tool_choice=none")
+				return parsedReply{err: fmt.Errorf("model returned a tool call when tool_choice=none")}
 			}
 			empty := strings.TrimSpace(before) == ""
+			var dropped error
 			if err != nil {
-				if empty || b.requiresTool() || b.explicitTool() != "" {
-					return "", nil, err
+				switch {
+				case len(blocks) > 0 && !b.requiresTool() && b.explicitTool() == "":
+					// Keep the complete call blocks emitted before the malformed one; the caller decides whether to regenerate for the dropped block
+					dropped = err
+				case empty || b.requiresTool() || b.explicitTool() != "":
+					return parsedReply{err: err}
+				default:
+					// The model malformed the call block, but the preceding text is a complete reply: finish as plain text instead of failing the whole response
+					logging.Warn(logging.SourceRequest, "Model emitted incomplete call block; finishing as plain text", "reason", err.Error())
+					return parsedReply{content: before}
 				}
-				// The model malformed the call block, but the preceding text is a complete reply: finish as plain text instead of failing the whole response
-				logging.Warn(logging.SourceRequest, "Model emitted incomplete call block; finishing as plain text", "reason", err.Error())
-				return before, nil, nil
 			}
 			if b.SingleCall {
 				blocks = blocks[:1]
 			}
-			calls, err := b.resolveCalls(blocks)
-			if err != nil {
-				return "", nil, err
+			calls, resolveErr := b.resolveCalls(blocks)
+			if resolveErr != nil {
+				if dropped != nil {
+					return parsedReply{err: fmt.Errorf("%w; %w", resolveErr, dropped)}
+				}
+				return parsedReply{err: resolveErr}
 			}
 			if len(calls) == 0 {
 				// The model only emitted undeclared tool calls: return the preceding text when tool calls are not required
 				if empty {
-					return "", nil, fmt.Errorf("model returned undeclared tool %q", blocks[0].Name)
+					return parsedReply{err: fmt.Errorf("model returned undeclared tool %q", blocks[0].Name)}
 				}
-				return before, nil, nil
+				return parsedReply{content: before, dropped: dropped}
 			}
-			return before, calls, nil
+			return parsedReply{content: before, calls: calls, dropped: dropped}
 		}
 	}
 	trimmed := stripJSONFence(strings.TrimSpace(text))
 
 	if b.requiresTool() && !b.Truncated {
-		return "", nil, errMissingRequiredCall
+		return parsedReply{err: errMissingRequiredCall}
 	}
 	if len(b.Enum) > 0 && !b.Truncated {
 		value := strings.Trim(trimmed, "\"'` \n")
 		if !slices.Contains(b.Enum, value) {
 			head := []rune(trimmed)
-			return "", nil, fmt.Errorf("model output is not one of the allowed enum values; prefix: %q", string(head[:min(len(head), 200)]))
+			return parsedReply{err: fmt.Errorf("model output is not one of the allowed enum values; prefix: %q", string(head[:min(len(head), 200)]))}
 		}
-		return value, nil, nil
+		return parsedReply{content: value}
 	}
 	if len(b.JSONSchema) > 0 && (b.SchemaUnchecked || b.Truncated) {
-		return trimmed, nil, nil
+		return parsedReply{content: trimmed}
 	}
 	if len(b.JSONSchema) > 0 {
 		if err := validateJSONSchema(b.JSONSchema, []byte(trimmed)); err != nil {
 			repaired := repairModelJSON(trimmed)
 			if validateJSONSchema(b.JSONSchema, []byte(repaired)) != nil {
 				head := []rune(trimmed)
-				return "", nil, fmt.Errorf("model output does not match JSON Schema: %w; prefix: %q", err, string(head[:min(len(head), 200)]))
+				return parsedReply{err: fmt.Errorf("model output does not match JSON Schema: %w; prefix: %q", err, string(head[:min(len(head), 200)]))}
 			}
 			trimmed = repaired
 		}
-		return trimmed, nil, nil
+		return parsedReply{content: trimmed}
 	}
-	return text, nil, nil
+	return parsedReply{content: text}
 }
 
 // repairModelJSON repairs JSON emitted by the model: escapes invalid backslash escapes and control characters inside strings, and closes missing brackets according to nesting

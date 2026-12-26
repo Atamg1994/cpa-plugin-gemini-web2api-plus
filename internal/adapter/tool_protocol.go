@@ -8,6 +8,7 @@ import (
 	"math/big"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -155,7 +156,8 @@ func splitCallBlocks(text string) (before string, blocks []callBlock, found bool
 					break
 				}
 				head := []rune(rest)
-				return before, nil, true, fmt.Errorf("incomplete call block for tool %q; remaining prefix: %q", block.Name, string(head[:min(len(head), 200)]))
+				// Complete blocks collected before the malformed one stay valid; they are returned alongside the error so the caller can salvage them
+				return before, blocks, true, fmt.Errorf("incomplete call block for tool %q; remaining prefix: %q", block.Name, string(head[:min(len(head), 200)]))
 			}
 			value, remaining, closed := argValue(rest[arg[1]:])
 			block.Args = append(block.Args, callArg{Name: strings.TrimSpace(rest[arg[2]:arg[3]]), Value: restoreMarkers(value)})
@@ -259,17 +261,45 @@ func (b ToolBridge) resolveCalls(blocks []callBlock) ([]ToolCall, error) {
 	return calls, nil
 }
 
-// typedArguments builds a JSON object from raw argument values according to the parameter schema
+// typedArguments builds a JSON object from raw argument values according to the parameter schema; empty optional non-string arguments are omitted instead of failing validation
 func typedArguments(parameters json.RawMessage, args []callArg) (json.RawMessage, error) {
+	required := requiredProperties(parameters)
 	object := make(map[string]json.RawMessage, len(args))
 	for _, arg := range args {
-		value, err := typedValue(parameters, propertySchema(parameters, parameters, arg.Name, map[string]bool{}), arg.Value)
+		schema := propertySchema(parameters, parameters, arg.Name, map[string]bool{})
+		if strings.TrimSpace(arg.Value) == "" && !required[arg.Name] && schema != nil {
+			if types := schemaTypes(parameters, schema, map[string]bool{}); len(types) > 0 && !types["string"] && !types["null"] {
+				continue
+			}
+		}
+		value, err := typedValue(parameters, schema, arg.Value)
 		if err != nil {
 			return nil, fmt.Errorf("argument %q %w", arg.Name, err)
 		}
 		object[arg.Name] = value
 	}
 	return marshalJSON(object)
+}
+
+// requiredProperties collects required property names declared by the schema and its allOf branches
+func requiredProperties(schema json.RawMessage) map[string]bool {
+	names := map[string]bool{}
+	var node struct {
+		Required []string          `json:"required"`
+		AllOf    []json.RawMessage `json:"allOf"`
+	}
+	if json.Unmarshal(schema, &node) != nil {
+		return names
+	}
+	for _, name := range node.Required {
+		names[name] = true
+	}
+	for _, branch := range node.AllOf {
+		for name := range requiredProperties(branch) {
+			names[name] = true
+		}
+	}
+	return names
 }
 
 // propertySchema returns the sub-schema for parameter name: checks properties, expands local $ref and allOf, then falls back to additionalProperties; seen tracks visited refs
@@ -310,7 +340,7 @@ func marshalJSON(value any) (json.RawMessage, error) {
 	return bytes.TrimSuffix(buffer.Bytes(), []byte("\n")), nil
 }
 
-// typedValue converts raw text according to allowed Schema types: keeps raw text if only string is allowed; parses non-string JSON of an allowed type; uses JSON if untyped and valid, else raw text; keeps raw text when string is allowed
+// typedValue converts raw text according to allowed Schema types: keeps raw text if only string is allowed; parses non-string JSON of an allowed type; falls back to repaired JSON and plain scalar text (numbers written as prose, capitalized booleans) when the declared type is not string; uses JSON if untyped and valid, else raw text; keeps raw text when string is allowed
 func typedValue(root, schema json.RawMessage, raw string) (json.RawMessage, error) {
 	types := schemaTypes(root, schema, map[string]bool{})
 	if len(types) == 1 && types["string"] {
@@ -321,7 +351,18 @@ func typedValue(root, schema json.RawMessage, raw string) (json.RawMessage, erro
 		return normalized, nil
 	}
 	if unescaped := unescapeMarkdownJSON(trimmed); unescaped != trimmed {
-		if normalized, ok := decodeTypedJSON(unescaped, types); ok {
+		trimmed = unescaped
+		if normalized, ok := decodeTypedJSON(trimmed, types); ok {
+			return normalized, nil
+		}
+	}
+	if len(types) > 0 && !types["string"] {
+		if repaired := repairModelJSON(trimmed); repaired != trimmed {
+			if normalized, ok := decodeTypedJSON(repaired, types); ok {
+				return normalized, nil
+			}
+		}
+		if normalized, ok := coerceScalarText(trimmed, types); ok {
 			return normalized, nil
 		}
 	}
@@ -329,6 +370,42 @@ func typedValue(root, schema json.RawMessage, raw string) (json.RawMessage, erro
 		return marshalJSON(raw)
 	}
 	return nil, fmt.Errorf("raw value is not JSON of type %s", strings.Join(slices.Sorted(maps.Keys(types)), ", "))
+}
+
+// numericTextPattern matches a plain number optionally followed by a unit word, as models sometimes write "101" as "101 lines"
+var numericTextPattern = regexp.MustCompile(`(?i)^([-+]?[0-9][0-9_]*(?:\.[0-9]+)?)\s*(?:lines?|rows?|chars?|characters?|bytes?|px|pts?)?$`)
+
+// coerceScalarText converts plain scalar argument text into a declared number, integer, or boolean type
+func coerceScalarText(trimmed string, types map[string]bool) (json.RawMessage, bool) {
+	if types["boolean"] {
+		switch strings.ToLower(strings.TrimSpace(trimmed)) {
+		case "true", "yes":
+			return json.RawMessage("true"), true
+		case "false", "no":
+			return json.RawMessage("false"), true
+		}
+	}
+	if !types["number"] && !types["integer"] {
+		return nil, false
+	}
+	match := numericTextPattern.FindStringSubmatch(trimmed)
+	if match == nil {
+		return nil, false
+	}
+	digits := strings.TrimPrefix(strings.ReplaceAll(match[1], "_", ""), "+")
+	if strings.Contains(digits, ".") {
+		if !types["number"] {
+			return nil, false
+		}
+		if _, err := strconv.ParseFloat(digits, 64); err != nil {
+			return nil, false
+		}
+		return json.RawMessage(digits), true
+	}
+	if _, err := strconv.ParseFloat(digits, 64); err != nil {
+		return nil, false
+	}
+	return json.RawMessage(digits), true
 }
 
 func decodeTypedJSON(trimmed string, types map[string]bool) (json.RawMessage, bool) {

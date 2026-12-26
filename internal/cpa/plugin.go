@@ -368,6 +368,12 @@ func (p *Plugin) handleRegister(raw []byte) (any, error) {
 					Description: "Add incremental response-budget guidance on tool requests and escalate recovery hints (levels 1-3) for a session after canned Gemini Web failure replies",
 				},
 				{
+					Name:        "request_body_log",
+					Type:        pluginapi.ConfigFieldTypeBoolean,
+					Default:     false,
+					Description: "Save full request and response bodies (including partial outputs before errors) in the local request store for debugging",
+				},
+				{
 					Name:        "login_browser",
 					Type:        pluginapi.ConfigFieldTypeEnum,
 					Default:     "auto",

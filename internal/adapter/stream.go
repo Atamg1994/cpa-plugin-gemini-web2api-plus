@@ -112,11 +112,12 @@ type sessionAccountChangedError struct {
 func (e *sessionAccountChangedError) Error() string { return e.err.Error() }
 func (e *sessionAccountChangedError) Unwrap() error { return e.err }
 
-// outputMismatchError is a retryable error when the reply does not match the requested output form; validation indicates structured output failed parsing/validation, and correction indicates the reply claimed tools were unavailable so regeneration appends a correction notice
+// outputMismatchError is a retryable error when the reply does not match the requested output form; validation indicates structured output failed parsing/validation, correction indicates the reply must be regenerated with a correction notice, and callError holds the tool call parser error quoted in that notice
 type outputMismatchError struct {
 	err        *gemini.ProtocolError
 	validation bool
 	correction toolCorrectionKind
+	callError  string
 }
 
 // correctableKey is the context key for reporting whether the current reply can be discarded and regenerated with a correction notice
@@ -156,7 +157,10 @@ type streamProjection struct {
 	textRunes int
 	// textRewritten indicates upstream rewrote already-emitted body text
 	textRewritten bool
+	// visibleOutput indicates body text was already emitted to the client; reasoning alone does not count because a malformed reply can still be regenerated
 	visibleOutput bool
+	// emittedOutput indicates any event including reasoning was already emitted to the client
+	emittedOutput bool
 	holdLocalText bool
 }
 
@@ -183,7 +187,7 @@ func (p *streamProjection) holdForLocalMCP() {
 }
 
 func (p *streamProjection) project(event gemini.Event, emit func(gemini.Event) error) error {
-	if usageOnly(event) && !p.visibleOutput {
+	if usageOnly(event) && !p.emittedOutput {
 		holdLocal := p.holdLocalText
 		*p = *newStreamProjection(p.bridge, p.includeThought)
 		if holdLocal {
@@ -269,8 +273,9 @@ func (p *streamProjection) send(event gemini.Event, emit func(gemini.Event) erro
 	} else {
 		p.sentText.WriteString(event.Delta)
 		p.textRunes += len([]rune(event.Delta))
+		p.visibleOutput = true
 	}
-	p.visibleOutput = true
+	p.emittedOutput = true
 	return nil
 }
 
@@ -495,10 +500,13 @@ func runGenerationAttempts(
 	var promptTokens atomic.Int64
 	ctx = balancer.ContextWithPromptTokens(ctx, &promptTokens)
 	regenerated, regenerating := 0, false
-	// Replies claiming tools are unavailable are discarded only before first visible output and while a fresh session can still be regenerated
-	ctx = context.WithValue(ctx, correctableKey{}, func() bool {
-		return canCorrectBeforeOutput(visibleOutput(), regenerated, sessionKey, newSession, rebuildable)
-	})
+	// corrected counts tool call corrections already applied to this request, bounded by toolCallCorrections so a model that keeps breaking the protocol cannot loop
+	corrected := 0
+	// Replies claiming tools are unavailable or emitting malformed tool calls are discarded only before first body output and while a fresh session can still be regenerated
+	canCorrect := func() bool {
+		return corrected < toolCallCorrections && canCorrectBeforeOutput(visibleOutput(), regenerated, sessionKey, newSession, rebuildable)
+	}
+	ctx = context.WithValue(ctx, correctableKey{}, canCorrect)
 	availableAccounts := pool.Size()
 	if availableAccounts == 0 {
 		return generationResult{}, "", noAccountError(ctx, pool, modelName)
@@ -708,14 +716,28 @@ func runGenerationAttempts(
 			return generationResult{}, accountID, err
 		}
 		if errors.As(err, &mismatch) && mismatch.correction != noToolCorrection {
-			bridge.correction = mismatch.correction
-			if mismatch.correction == correctReadPromise {
+			bridge.correction, bridge.callError = mismatch.correction, mismatch.callError
+			switch mismatch.correction {
+			case correctReadPromise:
 				// No visible output or tool execution. Rebuild from the caller's full input on the same account.
 				trace.AttemptFailed(accountID, upstreamStatus(err), err)
 				pinned = accountID
 				rebuild("tool_output_mismatch")
 				regenerated++
 				regenerating, retryPending = true, true
+				continue
+			case correctToolCallError:
+				// The model broke the call protocol or its argument schema; regenerate with the parser error injected as a correction notice, bounded so it cannot loop
+				if !canCorrect() {
+					return generationResult{}, accountID, err
+				}
+				corrected++
+				trace.AttemptFailed(accountID, upstreamStatus(err), err)
+				trace.Progress("WARN", accountID, "Regenerating after malformed tool call", "correction", corrected, "reason", mismatch.callError)
+				retryPending, regenerating = true, true
+				if sessionKey != "" && !newSession && rebuildable {
+					rebuild("tool_call_error")
+				}
 				continue
 			}
 		}
@@ -1205,13 +1227,22 @@ func runGenerationWithClient(
 		return generationResult{}, &outputMismatchError{err: &gemini.ProtocolError{HTTPStatus: 502, Message: "Gemini Web completed the response without text, code, media, or tool calls", Retryable: true}}
 	}
 	if (len(bridge.Definitions) > 0 || len(bridge.JSONSchema) > 0 || len(bridge.Enum) > 0) && !truncated {
-		_, calls, err := bridge.Parse(primary.Text)
-		if err != nil && !errors.Is(err, errMissingRequiredCall) {
-			return generationResult{}, &outputMismatchError{err: &gemini.ProtocolError{HTTPStatus: 502, Message: err.Error(), Retryable: true}, validation: len(bridge.Definitions) == 0}
-		}
+		reply := bridge.parseReply(primary.Text)
 		correctable, _ := ctx.Value(correctableKey{}).(func() bool)
-		if correctable != nil && correctable() && ctx.Err() == nil {
-			switch kind := bridge.missingToolCorrection(primary.Text, calls); kind {
+		canCorrect := correctable != nil && correctable() && ctx.Err() == nil
+		if reply.err != nil && !errors.Is(reply.err, errMissingRequiredCall) {
+			if len(bridge.Definitions) > 0 {
+				// Report the parser error back to the model and ask for a corrected reply; the attempt loop bounds how often this may happen
+				return generationResult{}, &outputMismatchError{err: &gemini.ProtocolError{HTTPStatus: 502, Message: reply.err.Error(), Retryable: true}, correction: correctToolCallError, callError: reply.err.Error()}
+			}
+			return generationResult{}, &outputMismatchError{err: &gemini.ProtocolError{HTTPStatus: 502, Message: reply.err.Error(), Retryable: true}, validation: true}
+		}
+		if reply.dropped != nil && canCorrect && len(bridge.Definitions) > 0 {
+			// Complete calls were salvaged, but a malformed block followed them: try once to get a fully valid reply
+			return generationResult{}, &outputMismatchError{err: &gemini.ProtocolError{HTTPStatus: 502, Message: reply.dropped.Error(), Retryable: true}, correction: correctToolCallError, callError: reply.dropped.Error()}
+		}
+		if canCorrect {
+			switch kind := bridge.missingToolCorrection(primary.Text, reply.calls); kind {
 			case correctToolRefusal:
 				return generationResult{}, &outputMismatchError{err: &gemini.ProtocolError{HTTPStatus: 502, Message: "Response claimed tool call quota was exhausted or tools were unavailable", Retryable: true}, correction: kind}
 			case correctReadPromise:
@@ -1220,8 +1251,8 @@ func runGenerationWithClient(
 				}
 			}
 		}
-		if err != nil {
-			return generationResult{}, &outputMismatchError{err: &gemini.ProtocolError{HTTPStatus: 502, Message: err.Error(), Retryable: true}}
+		if reply.err != nil {
+			return generationResult{}, &outputMismatchError{err: &gemini.ProtocolError{HTTPStatus: 502, Message: reply.err.Error(), Retryable: true}}
 		}
 	}
 	if accumulator.Usage == nil {
