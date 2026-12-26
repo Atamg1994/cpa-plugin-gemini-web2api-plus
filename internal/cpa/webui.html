@@ -918,7 +918,10 @@
       <div class="req-section">
         <div class="req-section-head">
           <span id="reqModalRespTitle">Model Response Body</span>
-          <button class="secondary sm" onclick="copyRequestSection('response')">Copy Response</button>
+          <div style="display:flex; gap:6px;">
+            <button class="secondary sm" onclick="copyRequestSection('response')">Copy</button>
+            <button class="secondary sm" onclick="downloadRequestSection('response')">Save .txt</button>
+          </div>
         </div>
         <pre id="reqModalResp" class="req-detail-pre">Loading...</pre>
       </div>
@@ -932,7 +935,10 @@
       <details class="req-section">
         <summary class="req-section-head" style="cursor:pointer; list-style:none;">
           <span id="reqModalReqTitle">Request Body (Input)</span>
-          <button class="secondary sm" type="button" onclick="event.preventDefault(); event.stopPropagation(); copyRequestSection('request')">Copy Request</button>
+          <div style="display:flex; gap:6px;">
+            <button class="secondary sm" type="button" onclick="event.preventDefault(); event.stopPropagation(); copyRequestSection('request')">Copy</button>
+            <button class="secondary sm" type="button" onclick="event.preventDefault(); event.stopPropagation(); downloadRequestSection('request')">Save .txt</button>
+          </div>
         </summary>
         <pre id="reqModalReq" class="req-detail-pre">Loading...</pre>
       </details>
@@ -1751,37 +1757,83 @@ async function loadStats() {
   } catch (_) {}
 }
 
-async function copyText(text, label) {
+function copyText(text, label) {
   const value = String(text || '');
   if (!value) {
-    showToast('Nothing to copy', true);
+    showToast('Nothing to copy for ' + (label || 'section'), true);
     return;
   }
-  try {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      await navigator.clipboard.writeText(value);
-      showToast((label || 'Text') + ' copied', false);
-      return;
-    }
-  } catch (_) {}
+  const sizeLabel = value.length >= 1024
+    ? (' (' + (value.length / 1024).toFixed(1) + ' KB)')
+    : (' (' + value.length + ' B)');
+
+  // 1) Synchronous execCommand FIRST (required by Android WebView user-gesture rules)
   try {
     const ta = document.createElement('textarea');
     ta.value = value;
-    ta.setAttribute('readonly', '');
     ta.style.position = 'fixed';
-    ta.style.top = '-9999px';
-    ta.style.left = '-9999px';
+    ta.style.top = '0';
+    ta.style.left = '0';
+    ta.style.width = '2px';
+    ta.style.height = '2px';
+    ta.style.padding = '0';
+    ta.style.border = 'none';
+    ta.style.outline = 'none';
+    ta.style.boxShadow = 'none';
+    ta.style.background = 'transparent';
+    ta.style.opacity = '0';
+    ta.style.fontSize = '16px';
     document.body.appendChild(ta);
-    ta.focus();
+    ta.focus({ preventScroll: true });
     ta.select();
+    ta.setSelectionRange(0, value.length);
     const ok = document.execCommand('copy');
     document.body.removeChild(ta);
     if (ok) {
-      showToast((label || 'Text') + ' copied', false);
+      showToast((label || 'Text') + ' copied' + sizeLabel, false);
       return;
     }
   } catch (_) {}
-  showToast('Copy failed — please select text manually', true);
+
+  // 2) Fallback: Async Clipboard API (when available)
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(value).then(() => {
+      showToast((label || 'Text') + ' copied' + sizeLabel, false);
+    }).catch(() => {
+      showToast('Copy failed' + sizeLabel + ' — try long-press or Download', true);
+    });
+    return;
+  }
+  showToast('Copy failed' + sizeLabel + ' — select text manually', true);
+}
+
+function downloadRequestSection(kind) {
+  if (!activeRequestDetail) return;
+  const d = activeRequestDetail;
+  const map = {
+    error: [d.error, 'error'],
+    attempts: [d.attempts, 'attempts'],
+    response: [d.response, 'response'],
+    request: [d.request, 'request'],
+    logs: [d.logs, 'logs'],
+  };
+  const entry = map[kind];
+  const content = entry ? entry[0] : '';
+  if (!content) {
+    showToast('Nothing to download for ' + kind, true);
+    return;
+  }
+  const id = (d.record && d.record.id) ? d.record.id : 'req';
+  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = id + '-' + entry[1] + '.txt';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  showToast('Downloaded ' + a.download, false);
 }
 
 function copyRequestRowError(idx) {

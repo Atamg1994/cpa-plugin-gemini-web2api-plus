@@ -25,7 +25,7 @@ import (
 
 const dataDir = "data"
 
-var pluginVersion = "1.2.2"
+var pluginVersion = "1.2.3"
 
 // Version returns the plugin runtime version.
 func Version() string {
