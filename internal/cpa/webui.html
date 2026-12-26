@@ -1815,6 +1815,16 @@ function downloadRequestSection(kind) {
   const d = activeRequestDetail;
   const r = d.record || {};
   const id = r.id || '';
+  if (!activeRequestDetail.response) activeRequestDetail.response = (document.getElementById('reqModalResp') || {}).textContent || '';
+  if (!activeRequestDetail.request) activeRequestDetail.request = (document.getElementById('reqModalReq') || {}).textContent || '';
+  if (!activeRequestDetail.logs) activeRequestDetail.logs = (document.getElementById('reqModalLogs') || {}).textContent || '';
+  if (kind === 'response' || kind === 'request' || kind === 'logs') {
+    const content = activeRequestDetail[kind] || '';
+    if (!content || content === 'Loading...') {
+      showToast('Nothing to download for ' + kind + ' (still empty or body capture disabled)', true);
+      return;
+    }
+  }
   if (id && (kind === 'response' || kind === 'request' || kind === 'logs')) {
     const key = getKey();
     const qs = new URLSearchParams({ id, part: kind });
@@ -1976,8 +1986,10 @@ async function openRequestDetail(idx) {
       activeRequestDetail.response = body.response;
     } else if (detail && detail.body_capture_enabled === false) {
       respEl.textContent = 'Body capture is currently disabled.\nEnable "request_body_log: true" in plugin config to save full model responses (including partial outputs before errors) for future requests.';
+    } else if (detail && detail.body_error) {
+      respEl.textContent = 'Response body not found: ' + detail.body_error;
     } else {
-      respEl.textContent = 'No response body was captured for this request.';
+      respEl.textContent = 'No response body was captured for this request (has_body=' + Boolean(r.has_body) + ').';
     }
     if (body && body.request) {
       reqEl.textContent = body.request;
@@ -1985,8 +1997,10 @@ async function openRequestDetail(idx) {
       activeRequestDetail.request = body.request;
     } else if (detail && detail.body_capture_enabled === false) {
       reqEl.textContent = 'Body capture is disabled (set request_body_log: true).';
+    } else if (detail && detail.body_error) {
+      reqEl.textContent = 'Request body not found: ' + detail.body_error;
     } else {
-      reqEl.textContent = 'No request body was captured for this request.';
+      reqEl.textContent = 'No request body was captured for this request (has_body=' + Boolean(r.has_body) + ').';
     }
     const combinedLogs = [].concat(detail.logs || [], detail.live_logs || []);
     const logsText = formatLogsText(combinedLogs);
@@ -2004,11 +2018,11 @@ async function openRequestDetail(idx) {
 function copyRequestSection(kind) {
   if (!activeRequestDetail) return;
   const d = activeRequestDetail;
-  if (kind === 'error') return copyText(d.error, 'Error');
-  if (kind === 'attempts') return copyText(d.attempts, 'Attempts');
-  if (kind === 'response') return copyText(d.response, 'Response');
-  if (kind === 'request') return copyText(d.request, 'Request');
-  if (kind === 'logs') return copyText(d.logs, 'Logs');
+  if (kind === 'error') return copyText(d.error || (document.getElementById('reqModalErr') || {}).textContent || '', 'Error');
+  if (kind === 'attempts') return copyText(d.attempts || (document.getElementById('reqModalAttempts') || {}).textContent || '', 'Attempts');
+  if (kind === 'response') return copyText(d.response || (document.getElementById('reqModalResp') || {}).textContent || '', 'Response');
+  if (kind === 'request') return copyText(d.request || (document.getElementById('reqModalReq') || {}).textContent || '', 'Request');
+  if (kind === 'logs') return copyText(d.logs || (document.getElementById('reqModalLogs') || {}).textContent || '', 'Logs');
   const r = d.record || {};
   const parts = [
     '=== REQUEST ===',

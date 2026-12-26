@@ -46,8 +46,8 @@ func TestPluginLifecycleAndCapabilities(t *testing.T) {
 	if !strings.Contains(string(regJSON), `"Name":"gemini-web2api-plus"`) {
 		t.Fatalf("unexpected registration metadata: %s", string(regJSON))
 	}
-	if !strings.Contains(string(regJSON), `"Version":"1.2.4"`) || !strings.Contains(string(regJSON), `"continue_session"`) || !strings.Contains(string(regJSON), `"hidden_models"`) || !strings.Contains(string(regJSON), `"least-used"`) || !strings.Contains(string(regJSON), `"first_event_timeout"`) || !strings.Contains(string(regJSON), `"login_browser"`) || !strings.Contains(string(regJSON), `"camoufox_path"`) || !strings.Contains(string(regJSON), `"chrome_path"`) || !strings.Contains(string(regJSON), `"task_thinking"`) {
-		t.Fatalf("expected version 1.2.4 and browser isolation/task_thinking config fields: %s", string(regJSON))
+	if !strings.Contains(string(regJSON), `"Version":"1.2.5"`) || !strings.Contains(string(regJSON), `"continue_session"`) || !strings.Contains(string(regJSON), `"hidden_models"`) || !strings.Contains(string(regJSON), `"least-used"`) || !strings.Contains(string(regJSON), `"first_event_timeout"`) || !strings.Contains(string(regJSON), `"login_browser"`) || !strings.Contains(string(regJSON), `"camoufox_path"`) || !strings.Contains(string(regJSON), `"chrome_path"`) || !strings.Contains(string(regJSON), `"task_thinking"`) {
+		t.Fatalf("expected version 1.2.5 and browser isolation/task_thinking config fields: %s", string(regJSON))
 	}
 	if !strings.Contains(string(regJSON), `"executor":true`) || !strings.Contains(string(regJSON), `"auth_provider":true`) {
 		t.Fatalf("missing expected capabilities: %s", string(regJSON))

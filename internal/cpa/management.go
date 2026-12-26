@@ -913,6 +913,8 @@ func (p *Plugin) buildRequestDetailResponse(rt *app.PluginRuntime, reqID string)
 		defer cancel()
 		if body, err := rt.Store.RequestBody(ctx, reqID); err == nil {
 			result["body"] = body
+		} else {
+			result["body_error"] = err.Error()
 		}
 		if page, err := rt.Store.Logs(ctx, requestdb.LogQuery{
 			RequestID: reqID,
