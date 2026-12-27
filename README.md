@@ -125,7 +125,7 @@ plugins:
       account_order: ""
       model_accounts: ""
       first_event_hedge: "off"
-      first_event_hedge_models: "gemini-4-carbon"
+      first_event_hedge_models: "gemini-4-carbon,gemini-4-argon,gemini-neon,gemini-helium"
       first_event_timeout: "45s"
       max_account_switches: -1
       max_quota_switches: "auto"
@@ -136,6 +136,8 @@ plugins:
       model_prefix: "gemini-web-plus/"
       route_unprefixed_models: true
       sync_auth_files: true
+      log_level: "info"
+      log_file: false
       task_thinking: false
       login_browser: "auto"      # auto (Camoufox if installed, else Chrome) | camoufox | chrome
       camoufox_path: ""          # optional path to local Camoufox executable or .app
@@ -157,7 +159,7 @@ plugins:
 | `account_order` | `string` | `""` | Comma-separated account priority list for `fill-first` mode |
 | `model_accounts` | `string` | `""` | Restrict models to specific accounts (e.g. `gemini-4-carbon:acc1\|acc2`) |
 | `first_event_hedge` | `string` | `"auto"` | Backup hedge request timing (`auto`, `off`, or duration like `15s`) |
-| `first_event_hedge_models` | `string` | `"gemini-4-carbon"` | Comma-separated model list eligible for first-event hedging |
+| `first_event_hedge_models` | `string` | `"gemini-4-carbon,gemini-4-argon,gemini-neon,gemini-helium"` | Comma-separated model list eligible for first-event hedging |
 | `first_event_timeout` | `string` | `"off"` | Abort and switch accounts if no first event arrives within duration/seconds (`off`, `45`, or `45s`) |
 | `max_account_switches` | `int` | `-1` | Max non-quota failovers per request (`-1` automatic, `0` disabled) |
 | `max_quota_switches` | `string` | `"off"` | Max failovers on quota exhaustion (`off`, `auto`, or non-negative integer) |
@@ -166,10 +168,12 @@ plugins:
 | `session_ttl` | `string` | `"30m"` | Multi-turn conversation affinity duration |
 | `init_timeout` | `string` | `"20s"` | Timeout for initializing and probing a single account |
 | `hidden_models` | `string` | `"gemini-canvas,gemini-guided-learning,predefined-gems"` | Comma-separated model IDs hidden from public API (`""` exposes all) |
-| `model_mapping` | `string` | `""` | Comma-separated `alias:model_id` mappings |
-| `model_prefix` | `string` | `"gemini-web-plus/"` | Explicit routing prefix (e.g. `gemini-web-plus/gemini-4-carbon`) |
+| `model_mapping` | `object \| string` | `{}` | Custom model alias map (YAML/JSON map or comma-separated `alias:model_id` string) |
+| `model_prefix` | `string` | `"gemini-web2api-plus/"` | Explicit routing prefix (e.g. `gemini-web-plus/` or `gemini-web2api-plus/gemini-4-carbon`) |
 | `route_unprefixed_models` | `bool` | `true` | Route unprefixed Gemini Web model names directly when ready |
 | `sync_auth_files` | `bool` | `true` | Automatically sync `gemini-web2api-plus-<id>.json` files under `~/.cli-proxy-api/` |
+| `log_level` | `enum` | `"info"` | Internal plugin runtime log level (`debug`, `info`, `warn`, `error`) |
+| `log_file` | `bool` | `false` | Write rotating `gemini-web2api-plus.log` file inside `data_dir` |
 | `mcp_listen` | `string` | `""` | Optional local address for the embedded MCP Streamable HTTP server (e.g. `127.0.0.1:8318`) |
 | `mcp_token` | `string` | `""` | Optional bearer token for the embedded MCP server |
 | `task_thinking` | `bool` | `false` | Allow explicit Chat thinking levels on `-task` models when supported by the chat policy |
