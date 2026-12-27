@@ -164,7 +164,10 @@ func FirstEventP95(model string) (p95 time.Duration, samples int, ready bool) {
 func hedgeDelay(model string) (time.Duration, bool) {
 	settings := hedgeSettings.Load()
 	model = gemini.CanonicalModelID(model)
-	if !slices.ContainsFunc(settings.Models, func(id string) bool { return gemini.CanonicalModelID(id) == model }) {
+	group := gemini.ModelGroup(model)
+	if !slices.ContainsFunc(settings.Models, func(id string) bool {
+		return gemini.CanonicalModelID(id) == model || gemini.ModelGroup(id) == group
+	}) {
 		return 0, false
 	}
 	if !settings.Auto {

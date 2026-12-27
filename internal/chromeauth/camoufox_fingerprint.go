@@ -671,6 +671,7 @@ func BuildCamoufoxEnv(baseEnv []string, config map[string]any, tempDir string) (
 		envMap["TEMP"] = tempDir
 		envMap["TMPDIR"] = tempDir
 	}
+	envMap["MOZ_NO_REMOTE"] = "1"
 	out := make([]string, 0, len(envMap))
 	for k, v := range envMap {
 		out = append(out, k+"="+v)

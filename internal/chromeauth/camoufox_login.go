@@ -97,11 +97,7 @@ func runCamoufoxLogin(
 		return IsolatedLoginResult{}, fmt.Errorf("%w: %v", ErrCamoufoxLaunchFailed, err)
 	}
 
-	args := []string{
-		"--remote-debugging-port=0",
-		"-no-remote",
-		"-profile", profileDir,
-	}
+	args := buildCamoufoxLaunchArgs(profileDir, false)
 	cmd := exec.Command(camoufoxBin, args...)
 	cmd.Env = env
 	configureIsolatedProcess(cmd)
@@ -469,6 +465,28 @@ func encodeFirefoxPrefLiteral(v any) (string, error) {
 	default:
 		return "", fmt.Errorf("unsupported Firefox pref type %T", v)
 	}
+}
+
+func buildCamoufoxLaunchArgs(profileDir string, headless bool) []string {
+	args := make([]string, 0, 8)
+	if runtime.GOOS == "windows" {
+		// On Windows GUI subsystem, Firefox/Camoufox launcher detaches and exits with code 0
+		// unless -wait-for-browser is passed. Without it, cmd.Wait() returns immediately and
+		// closing the JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE handle terminates the spawned browser.
+		args = append(args, "-wait-for-browser")
+	}
+	if !headless && (runtime.GOOS == "windows" || runtime.GOOS == "darwin") {
+		args = append(args, "-foreground")
+	}
+	if headless {
+		args = append(args, "-headless")
+	}
+	args = append(args,
+		"--remote-debugging-port=0",
+		"-no-remote",
+		"-profile", profileDir,
+	)
+	return args
 }
 
 func normalizeCamoufoxBiDiURL(raw string) string {

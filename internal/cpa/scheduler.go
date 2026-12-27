@@ -98,35 +98,32 @@ func (p *Plugin) handleSchedulerPick(raw []byte) (any, error) {
 
 	poolStatus := rt.Pool.Status()
 	now := time.Now()
+	baseCtx := p.baseContext()
+	appCfg := p.AppConfig()
+	routingStrategy := strings.ToLower(strings.TrimSpace(appCfg.RoutingStrategy))
+	concurrency := max(appCfg.PerAccountConcurrency, 1)
 
-	p.mu.RLock()
-	routingStrategy := strings.ToLower(strings.TrimSpace(p.appCfg.RoutingStrategy))
-	p.mu.RUnlock()
-
-	// Prefer ready, allowed, non-cooling accounts supporting cleanModel with highest context window and idle slots.
+	// Prefer ready, allowed, non-cooling accounts supporting cleanModel with highest context window and open concurrency slots.
 	accounts := poolStatus.Accounts
 	eligible := make([]eligibleCandidate, 0, len(accounts))
 	maxContextWindow := -1
 	hasPreferredAtMaxWindow := false
+	var earliestCooldown time.Time
+	recordCooldown := func(until time.Time) {
+		if now.Before(until) && (earliestCooldown.IsZero() || until.Before(earliestCooldown)) {
+			earliestCooldown = until
+		}
+	}
 
 	for idx, acc := range accounts {
-		if !acc.Enabled || acc.State != balancer.StateReady {
+		if !acc.Enabled {
 			continue
 		}
-		if acc.CooldownUntil != nil && now.Before(*acc.CooldownUntil) {
+		authID, ok := candidateByAccount[strings.ToLower(strings.TrimSpace(acc.AccountID))]
+		if !ok || authID == "" {
 			continue
 		}
-		modelCooling := false
-		for _, mc := range acc.ModelCooldowns {
-			if (strings.EqualFold(mc.Model, cleanModel) || gemini.CanonicalModelID(mc.Model) == cleanModel) && now.Before(mc.Until) {
-				modelCooling = true
-				break
-			}
-		}
-		if modelCooling {
-			continue
-		}
-		if !rt.Pool.AllowsAccountForModel(p.ctx, acc.AccountID, cleanModel) {
+		if !rt.Pool.AllowsAccountForModel(baseCtx, acc.AccountID, cleanModel) {
 			continue
 		}
 		if cleanModel != "" {
@@ -136,8 +133,23 @@ func (p *Plugin) handleSchedulerPick(raw []byte) (any, error) {
 				}
 			}
 		}
-		authID, ok := candidateByAccount[strings.ToLower(strings.TrimSpace(acc.AccountID))]
-		if !ok || authID == "" {
+		if acc.CooldownUntil != nil && now.Before(*acc.CooldownUntil) {
+			recordCooldown(*acc.CooldownUntil)
+			continue
+		}
+		if acc.State != balancer.StateReady {
+			continue
+		}
+		var modelCooldownUntil time.Time
+		for _, mc := range acc.ModelCooldowns {
+			if (strings.EqualFold(mc.Model, cleanModel) || gemini.CanonicalModelID(mc.Model) == cleanModel) && now.Before(mc.Until) {
+				if mc.Until.After(modelCooldownUntil) {
+					modelCooldownUntil = mc.Until
+				}
+			}
+		}
+		if !modelCooldownUntil.IsZero() {
+			recordCooldown(modelCooldownUntil)
 			continue
 		}
 		avoided := false
@@ -166,7 +178,8 @@ func (p *Plugin) handleSchedulerPick(raw []byte) (any, error) {
 
 	if len(eligible) > 0 {
 		windowCandidates := make([]eligibleCandidate, 0, len(eligible))
-		hasIdle := false
+		hasSlotCandidate := false
+		minPending := int(^uint(0) >> 1)
 		for _, cand := range eligible {
 			if cand.acc.ContextWindow != maxContextWindow {
 				continue
@@ -175,19 +188,34 @@ func (p *Plugin) handleSchedulerPick(raw []byte) (any, error) {
 				continue
 			}
 			windowCandidates = append(windowCandidates, cand)
-			if cand.acc.Pending == 0 {
-				hasIdle = true
+			if cand.acc.Pending < concurrency {
+				hasSlotCandidate = true
+			}
+			if cand.acc.Pending < minPending {
+				minPending = cand.acc.Pending
 			}
 		}
 		filtered := make([]eligibleCandidate, 0, len(windowCandidates))
 		for _, cand := range windowCandidates {
-			if hasIdle && cand.acc.Pending > 0 {
+			if hasSlotCandidate {
+				if cand.acc.Pending >= concurrency {
+					continue
+				}
+				if routingStrategy != balancer.FillFirst && cand.acc.Pending > minPending {
+					continue
+				}
+			} else if cand.acc.Pending > minPending {
 				continue
 			}
 			filtered = append(filtered, cand)
 		}
 		if routingStrategy == balancer.LeastUsed && len(filtered) > 1 {
 			bestAuthID = pickLeastUsedAuthID(filtered, len(accounts), start, now)
+		} else if routingStrategy == balancer.FillFirst {
+			for _, cand := range filtered {
+				bestAuthID = cand.authID
+				break
+			}
 		} else {
 			byIdx := make(map[int]string, len(filtered))
 			for _, cand := range filtered {
@@ -217,7 +245,11 @@ func (p *Plugin) handleSchedulerPick(raw []byte) (any, error) {
 	}
 
 	// Check if all accounts for this model are cooling down
-	if retryAt := rt.Pool.RetryAfter(p.ctx, cleanModel); !retryAt.IsZero() && time.Until(retryAt) > time.Minute {
+	retryAt := rt.Pool.RetryAfter(baseCtx, cleanModel)
+	if retryAt.IsZero() {
+		retryAt = earliestCooldown
+	}
+	if !retryAt.IsZero() && now.Before(retryAt) {
 		return pluginapi.SchedulerPickResponse{
 			Handled:      true,
 			Reject:       true,
@@ -378,7 +410,7 @@ func (p *Plugin) handleQuotaFetch(raw []byte) (any, error) {
 		}
 	}
 	if matched != nil && matched.State == balancer.StateInitializing {
-		rt.Accounts.WaitFirstInit(p.ctx, matched.AccountID)
+		rt.Accounts.WaitFirstInit(p.baseContext(), matched.AccountID)
 		poolStatus = rt.Pool.Status()
 		for i := range poolStatus.Accounts {
 			if strings.EqualFold(poolStatus.Accounts[i].AccountID, matched.AccountID) {

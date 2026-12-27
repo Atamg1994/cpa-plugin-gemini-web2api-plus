@@ -12,15 +12,20 @@
 </p>
 
 > **Upstream Attribution & Acknowledgements**  
-> **Gemini-Web2API Plus** (`gemini-web2api-plus`) is an actively maintained, English-first native **[CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI)** dynamic-library plugin (C ABI v1 / Schema v10) built on **[Mag1cFall/Gemini-Web2API](https://github.com/Mag1cFall/Gemini-Web2API)** (`v0.2.4`) and the original CLIProxyAPI plugin port by **[jianli9158/cpa-plugin-gemini-web2api](https://github.com/jianli9158/cpa-plugin-gemini-web2api)** (`v1.1.0`) under the [MIT License](./LICENSE).
+> **Gemini-Web2API Plus** (`gemini-web2api-plus`) is an actively maintained, English-first native **[CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI)** dynamic-library plugin (C ABI v1 / Schema v10) built on **[Mag1cFall/Gemini-Web2API](https://github.com/Mag1cFall/Gemini-Web2API)** (`v0.2.4`) and the original CLIProxyAPI plugin port by **[jianli9158/cpa-plugin-gemini-web2api](https://github.com/jianli9158/cpa-plugin-gemini-web2api)** (`v1.1.3`) under the [MIT License](./LICENSE).
 >
 > It uses an isolated plugin ID (`gemini-web2api-plus`), isolated data directory (`~/.gemini-web2api-plus`), isolated auth prefix (`gemini-web2api-plus-*.json`), and isolated management routes (`/v0/management/gemini-web2api-plus/*`) so it can safely coexist with other Gemini Web plugins without conflicts.
 
 ---
 
-## What's New in Gemini-Web2API Plus (`v1.2.0`)
+## What's New in Gemini-Web2API Plus (`v1.2.1`)
 
-- **Synced to Upstream `Mag1cFall/Gemini-Web2API` `v0.2.4` & `jianli9158` `v1.1.0`**:
+- **Synced to Upstream `jianli9158` `v1.1.1`–`v1.1.3` Hardening & Fixes**:
+  - **Windows GUI Camoufox Launch & Camoufox 0.5+ Multi-Version Cache Detection**: Passes `-wait-for-browser`, `-foreground`, and `MOZ_NO_REMOTE=1` so Windows GUI Camoufox sessions stay attached until BiDi binds; adds `Cache/config.json` (`active_version`) + `Cache/browsers/<channel>/<version>` scanning, Firefox/Gecko engine-file validation (rejecting Python CLI wrappers), 30s browser detection cache, and broader Windows detection under `~/.cache/camoufox`, Scoop, and `~/.local/share/*/runtime/camoufox`.
+  - **CGO Static Host API Storage & Lock Narrowing**: Copies `cliproxy_host_api` into static C storage guarded by `hostMu` and snapshots it onto the stack before invoking C host callbacks, preventing UAF and shutdown lock contention.
+  - **Faster Stream Recovery & Expanded Hedge**: Progressive `awaitTurn` polling (`3s → 5s → 10s → 15s → 30s`), updated default `first_event_hedge_models` (`gemini-4-carbon,gemini-4-argon,gemini-neon,gemini-helium`), and rename-group matching in `hedgeDelay`.
+  - **Lifecycle, Scheduler & Executor Hardening**: `Pause`/`Resume`/`Close` in `accounts.Manager` preserving unexpired cooldowns, explicit `GuestEnabled` tracking, scheduler concurrency-slot & short-cooldown rejection improvements (with `least-used` preserved), serialized resumable uploads with size limits, `Alt`/`Host`/header forwarding in `executor`, `NonstreamKeepalive: false` for in-process `httptest.NewRecorder` buffering, YAML/JSON map `model_mapping` support, and `-race` CI verification.
+- **Included from `v1.2.0` (`Mag1cFall v0.2.4` + `jianli9158 v1.1.0`)**:
   - **Camoufox Per-Account Fingerprint Isolation + Chrome Fallback**: `login_browser: auto` automatically prefers a locally installed **Camoufox** executable (persisting independent hardware, Canvas, WebGL, Audio, Font, and timezone fingerprints per account in `camoufox-fingerprint.json`, strictly read-only with zero auto-downloads), falling back cleanly to an isolated local Chrome temporary-profile window if Camoufox is absent or fails to launch.
   - **Upgraded Protocol, Tool Bridge & Scheduling**: Chrome 142–159 TLS/HTTP2 profiles, IPv6-to-IPv4 `/sorry` CAPTCHA fallback, `SameModelIDs` / `ModelGroup` multi-tier model identity tracking, `<prohibit_tool_calling>` stripping, required parameter summaries on delta tool-continuation turns (`declaredSummary`), `task_thinking` flag for explicit thinking levels on `-task` models, `pending_chats` cleanup persistence, rotating proxy CAPTCHA exit probing (`ReleaseExit`), and per-egress initialization rate limiting.
   - **Multi-Client Context Accuracy (Plus Exclusive)**: Tool-definition overlap deduplication across delta continuation turns (`toolTokens`) and near-1M Claude compaction support preserved cleanly.
@@ -71,12 +76,12 @@ Open the CLIProxyAPI Management Center (or EasyCLIProxyAPI desktop app), go to *
 
 ### Option 2: Download Prebuilt Binary from GitHub Releases
 1. Download the archive for your platform from [Releases](https://github.com/rapro-lab/cpa-plugin-gemini-web2api-plus/releases):
-   - macOS Apple Silicon: `gemini-web2api-plus_1.2.0_darwin_arm64.zip`
-   - macOS Intel: `gemini-web2api-plus_1.2.0_darwin_amd64.zip`
-   - Linux x86_64: `gemini-web2api-plus_1.2.0_linux_amd64.zip`
-   - Linux ARM64: `gemini-web2api-plus_1.2.0_linux_arm64.zip`
-   - Windows x86_64: `gemini-web2api-plus_1.2.0_windows_amd64.zip`
-   - Windows ARM64: `gemini-web2api-plus_1.2.0_windows_arm64.zip`
+   - macOS Apple Silicon: `gemini-web2api-plus_1.2.1_darwin_arm64.zip`
+   - macOS Intel: `gemini-web2api-plus_1.2.1_darwin_amd64.zip`
+   - Linux x86_64: `gemini-web2api-plus_1.2.1_linux_amd64.zip`
+   - Linux ARM64: `gemini-web2api-plus_1.2.1_linux_arm64.zip`
+   - Windows x86_64: `gemini-web2api-plus_1.2.1_windows_amd64.zip`
+   - Windows ARM64: `gemini-web2api-plus_1.2.1_windows_arm64.zip`
 2. Extract `gemini-web2api-plus.{dylib,so,dll}` into CLIProxyAPI's plugin directory:
    ```text
    plugins/<goos>/<goarch>/gemini-web2api-plus.{dylib,so,dll}

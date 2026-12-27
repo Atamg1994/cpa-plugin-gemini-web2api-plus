@@ -62,14 +62,14 @@ func (m *Manager) requestProxyCheck() {
 	}
 }
 
-// watchProxies probes the proxy pool on startup and then periodically or on demand until the manager stops.
-func (m *Manager) watchProxies() {
+// watchProxies probes the proxy pool on startup and then periodically or on demand until the manager stops or pauses.
+func (m *Manager) watchProxies(ctx context.Context) {
 	ticker := time.NewTicker(proxyCheckInterval)
 	defer ticker.Stop()
 	for {
-		m.CheckProxies(m.ctx)
+		m.CheckProxies(ctx)
 		select {
-		case <-m.ctx.Done():
+		case <-ctx.Done():
 			return
 		case <-ticker.C:
 		case <-m.proxyCheck:
@@ -138,13 +138,18 @@ func (m *Manager) applyProxyCheckEffects(statuses []proxypool.Status, moved []st
 
 // moveAccounts concurrently rebinds pool proxies for accounts and guest, reinitializing those whose proxy changed.
 func (m *Manager) moveAccounts(ids []string) {
+	if m.isPaused() {
+		return
+	}
 	var wait sync.WaitGroup
 	for _, id := range ids {
 		wait.Add(1)
 		go func() {
 			defer wait.Done()
 			if id == gemini.GuestID {
-				m.relaunchGuest()
+				if m.isGuestEnabled() && !m.isPaused() {
+					m.relaunchGuest()
+				}
 				return
 			}
 			m.rebind(id)
@@ -203,8 +208,9 @@ func (m *Manager) rebind(accountID string) {
 	defer m.operate(accountID)()
 	m.mu.Lock()
 	entry := m.accounts[accountID]
+	paused := m.paused
 	m.mu.Unlock()
-	if entry == nil || entry.account.Disabled || !usesGlobalProxy(entry.account) {
+	if paused || entry == nil || entry.account.Disabled || !usesGlobalProxy(entry.account) {
 		return
 	}
 	previous := entry.account.ProxyURL
@@ -225,6 +231,10 @@ func (m *Manager) relaunchGuest() {
 	m.guestMu.Lock()
 	defer m.guestMu.Unlock()
 	m.mu.Lock()
+	if !m.guestEnabled || m.paused {
+		m.mu.Unlock()
+		return
+	}
 	previous := m.guest
 	m.mu.Unlock()
 	_ = m.await(func(firstDone func()) { m.launchGuest(previous, firstDone) })

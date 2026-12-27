@@ -122,27 +122,31 @@ func (p *Plugin) buildInternalHTTPRequest(
 	for k, v := range req.Query {
 		targetQuery[k] = append([]string(nil), v...)
 	}
+	if alt := strings.TrimSpace(req.Alt); alt != "" && targetQuery.Get("alt") == "" {
+		targetQuery.Set("alt", alt)
+	}
 
 	switch format {
 	case "gemini":
 		if cleanModel == "" {
 			cleanModel = "gemini-3.8-flash"
 		}
+		escapedModel := url.PathEscape(cleanModel)
 		lowerModel := strings.ToLower(cleanModel)
 		switch {
 		case gjson.GetBytes(body, "instances").Exists():
 			if strings.Contains(lowerModel, "veo") || strings.Contains(lowerModel, "video") {
-				targetPath = "/v1beta/models/" + cleanModel + ":predictLongRunning"
+				targetPath = "/v1beta/models/" + escapedModel + ":predictLongRunning"
 			} else {
-				targetPath = "/v1beta/models/" + cleanModel + ":predict"
+				targetPath = "/v1beta/models/" + escapedModel + ":predict"
 			}
 		case stream:
-			targetPath = "/v1beta/models/" + cleanModel + ":streamGenerateContent"
+			targetPath = "/v1beta/models/" + escapedModel + ":streamGenerateContent"
 			if targetQuery.Get("alt") == "" {
 				targetQuery.Set("alt", "sse")
 			}
 		default:
-			targetPath = "/v1beta/models/" + cleanModel + ":generateContent"
+			targetPath = "/v1beta/models/" + escapedModel + ":generateContent"
 		}
 
 	case "claude", "anthropic":
@@ -225,6 +229,9 @@ func (p *Plugin) buildInternalHTTPRequest(
 			httpReq.Header.Add(k, v)
 		}
 	}
+	if host := strings.TrimSpace(httpReq.Header.Get("Host")); host != "" {
+		httpReq.Host = host
+	}
 	httpReq.Header.Del("Origin")
 	if httpReq.Header.Get("Content-Type") == "" {
 		httpReq.Header.Set("Content-Type", "application/json")
@@ -238,7 +245,7 @@ func (p *Plugin) handleExecutorExecute(raw []byte) (any, error) {
 		return nil, fmt.Errorf("decode executor.execute request: %w", err)
 	}
 
-	execCtx, cancelExec := context.WithCancel(p.ctx)
+	execCtx, cancelExec := context.WithCancel(p.baseContext())
 	defer cancelExec()
 	reqCtx, rt, err := p.prepareExecutionContext(execCtx, req.StorageJSON, req.AuthMetadata, req.AuthAttributes)
 	if err != nil {
@@ -271,7 +278,8 @@ func (p *Plugin) handleExecutorExecuteStream(raw []byte) (any, error) {
 		return nil, fmt.Errorf("decode executor.execute_stream request: %w", err)
 	}
 
-	reqCtx, rt, err := p.prepareExecutionContext(p.ctx, req.StorageJSON, req.AuthMetadata, req.AuthAttributes)
+	baseCtx := p.baseContext()
+	reqCtx, rt, err := p.prepareExecutionContext(baseCtx, req.StorageJSON, req.AuthMetadata, req.AuthAttributes)
 	if err != nil {
 		return nil, err
 	}
@@ -287,7 +295,7 @@ func (p *Plugin) handleExecutorExecuteStream(raw []byte) (any, error) {
 	// Only buffer inline when no StreamID or host callback is available; when streaming to the host,
 	// adapter.SetResponseModes(..., FakeStream) handles content buffering while liveStreamResponseWriter
 	// returns headers first so host.stream.emit cannot deadlock on the host's bounded stream queue.
-	if strings.TrimSpace(req.StreamID) == "" || p.hostCall == nil {
+	if strings.TrimSpace(req.StreamID) == "" || !p.hasHostCall() {
 		defer cancelStream()
 		rec := httptest.NewRecorder()
 		rt.Handler.ServeHTTP(rec, httpReq)
@@ -302,7 +310,7 @@ func (p *Plugin) handleExecutorExecuteStream(raw []byte) (any, error) {
 		}, nil
 	}
 
-	sw := newLiveStreamResponseWriter(p, streamCtx, req.StreamID, cancelStream)
+	sw := newLiveStreamResponseWriter(p, baseCtx, streamCtx, req.StreamID, cancelStream)
 	defer close(sw.rpcReturned)
 	go func() {
 		var panicErr *pluginabi.Error
@@ -331,7 +339,7 @@ func (p *Plugin) handleExecutorExecuteStream(raw []byte) (any, error) {
 		if !errors.Is(context.Cause(streamCtx), errStreamHandlerDone) {
 			return nil, pluginabi.NewError("request_canceled", "stream canceled before response headers", 499)
 		}
-	case <-p.ctx.Done():
+	case <-baseCtx.Done():
 		cancelStream()
 		<-sw.done
 		return nil, pluginabi.NewError("service_shutting_down", "plugin shutting down", http.StatusServiceUnavailable)
@@ -342,7 +350,7 @@ func (p *Plugin) handleExecutorExecuteStream(raw []byte) (any, error) {
 	}
 	if sw.statusCode >= 400 {
 		<-sw.done
-		return nil, extractHTTPError(sw.statusCode, sw.header, sw.errBuf.Bytes())
+		return nil, extractHTTPError(sw.statusCode, sw.clonedHeaders(), sw.errBuf.Bytes())
 	}
 
 	return rpcExecutorStreamResponse{
@@ -352,10 +360,13 @@ func (p *Plugin) handleExecutorExecuteStream(raw []byte) (any, error) {
 
 type liveStreamResponseWriter struct {
 	plugin      *Plugin
+	pluginCtx   context.Context
 	ctx         context.Context
 	streamID    string
 	cancel      context.CancelFunc
+	headerMu    sync.Mutex
 	header      http.Header
+	headerSnap  http.Header
 	statusCode  int
 	headerOnce  sync.Once
 	headerReady chan struct{}
@@ -366,9 +377,10 @@ type liveStreamResponseWriter struct {
 
 var errStreamHandlerDone = errors.New("stream handler finished")
 
-func newLiveStreamResponseWriter(plugin *Plugin, ctx context.Context, streamID string, cancel context.CancelFunc) *liveStreamResponseWriter {
+func newLiveStreamResponseWriter(plugin *Plugin, pluginCtx context.Context, ctx context.Context, streamID string, cancel context.CancelFunc) *liveStreamResponseWriter {
 	return &liveStreamResponseWriter{
 		plugin:      plugin,
+		pluginCtx:   pluginCtx,
 		ctx:         ctx,
 		streamID:    streamID,
 		cancel:      cancel,
@@ -386,7 +398,10 @@ func (w *liveStreamResponseWriter) Header() http.Header {
 
 func (w *liveStreamResponseWriter) WriteHeader(statusCode int) {
 	w.headerOnce.Do(func() {
+		w.headerMu.Lock()
 		w.statusCode = statusCode
+		w.headerSnap = cloneHTTPHeader(w.header)
+		w.headerMu.Unlock()
 		close(w.headerReady)
 	})
 }
@@ -418,28 +433,29 @@ func (w *liveStreamResponseWriter) Flush() {
 }
 
 func (w *liveStreamResponseWriter) clonedHeaders() http.Header {
-	return cloneHTTPHeader(w.header)
+	w.headerMu.Lock()
+	defer w.headerMu.Unlock()
+	return cloneHTTPHeader(w.headerSnap)
 }
 
 func (w *liveStreamResponseWriter) finishHandler(streamErr *pluginabi.Error) {
 	w.WriteHeader(http.StatusOK)
 	defer close(w.done)
-	if w.statusCode >= 400 && streamErr == nil {
+	if w.statusCode >= 400 {
 		return
 	}
 	select {
 	case <-w.rpcReturned:
 		_ = w.plugin.closeStream(w.streamID, streamErr)
-	default:
+	case <-w.ctx.Done():
 		if streamErr != nil {
-			return
+			select {
+			case <-w.rpcReturned:
+				_ = w.plugin.closeStream(w.streamID, streamErr)
+			default:
+			}
 		}
-		select {
-		case <-w.rpcReturned:
-			_ = w.plugin.closeStream(w.streamID, nil)
-		case <-w.ctx.Done():
-		case <-w.plugin.ctx.Done():
-		}
+	case <-w.pluginCtx.Done():
 	}
 }
 
@@ -470,7 +486,7 @@ func (p *Plugin) handleExecutorCountTokens(raw []byte) (any, error) {
 		return nil, fmt.Errorf("decode executor.count_tokens request: %w", err)
 	}
 
-	reqCtx, rt, err := p.prepareExecutionContext(p.ctx, req.StorageJSON, req.AuthMetadata, req.AuthAttributes)
+	reqCtx, rt, err := p.prepareExecutionContext(p.baseContext(), req.StorageJSON, req.AuthMetadata, req.AuthAttributes)
 	if err != nil {
 		return nil, err
 	}
@@ -500,7 +516,7 @@ func (p *Plugin) handleExecutorCountTokens(raw []byte) (any, error) {
 	case "openai-response", "openai_response", "responses", "openai-responses", "openai_responses":
 		targetPath = "/v1/responses/input_tokens"
 	case "gemini":
-		targetPath = "/v1beta/models/" + cleanModel + ":countTokens"
+		targetPath = "/v1beta/models/" + url.PathEscape(cleanModel) + ":countTokens"
 	default:
 		text := extractMessagesText(body)
 		if text == "" {
@@ -527,7 +543,18 @@ func (p *Plugin) handleExecutorCountTokens(raw []byte) (any, error) {
 		return nil, err
 	}
 	httpReq.RemoteAddr = "127.0.0.1:0"
-	httpReq.Header.Set("Content-Type", "application/json")
+	for k, vals := range req.Headers {
+		for _, v := range vals {
+			httpReq.Header.Add(k, v)
+		}
+	}
+	if strings.TrimSpace(httpReq.Header.Get("Content-Type")) == "" {
+		httpReq.Header.Set("Content-Type", "application/json")
+	}
+	if host := strings.TrimSpace(httpReq.Header.Get("Host")); host != "" {
+		httpReq.Host = host
+	}
+	httpReq.Header.Del("Origin")
 
 	rec := httptest.NewRecorder()
 	rt.Handler.ServeHTTP(rec, httpReq)
@@ -548,7 +575,7 @@ func (p *Plugin) handleExecutorHTTPRequest(raw []byte) (any, error) {
 		return nil, fmt.Errorf("decode executor.http_request: %w", err)
 	}
 
-	reqCtx, rt, err := p.prepareExecutionContext(p.ctx, req.StorageJSON, req.Metadata, req.Attributes)
+	reqCtx, rt, err := p.prepareExecutionContext(p.baseContext(), req.StorageJSON, req.Metadata, req.Attributes)
 	if err != nil {
 		return nil, err
 	}
@@ -561,8 +588,9 @@ func (p *Plugin) handleExecutorHTTPRequest(raw []byte) (any, error) {
 	if targetURL == "" {
 		targetURL = "/v1/models"
 	}
-	if strings.HasPrefix(targetURL, "/") {
-		targetURL = "http://gemini-web2api-plus.local" + targetURL
+	lowerURL := strings.ToLower(targetURL)
+	if !strings.HasPrefix(lowerURL, "http://") && !strings.HasPrefix(lowerURL, "https://") {
+		targetURL = "http://gemini-web2api-plus.local/" + strings.TrimLeft(targetURL, "/")
 	}
 
 	httpReq, err := http.NewRequestWithContext(reqCtx, method, targetURL, bytes.NewReader(req.Body))
@@ -574,6 +602,9 @@ func (p *Plugin) handleExecutorHTTPRequest(raw []byte) (any, error) {
 		for _, v := range vals {
 			httpReq.Header.Add(k, v)
 		}
+	}
+	if host := strings.TrimSpace(httpReq.Header.Get("Host")); host != "" {
+		httpReq.Host = host
 	}
 	httpReq.Header.Del("Origin")
 

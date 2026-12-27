@@ -25,7 +25,7 @@ import (
 
 const dataDir = "data"
 
-var pluginVersion = "1.2.0"
+var pluginVersion = "1.2.1"
 
 // Version returns the plugin runtime version.
 func Version() string {
@@ -132,6 +132,11 @@ func NewPluginRuntime(ctx context.Context, cfg config.Config, runtimeDataDir str
 	config.SetHiddenModels(cfg.HiddenModels)
 	adapter.ConfigureSessionTTL(cfg.SessionTTL)
 	pool := balancer.NewAccountPool(cfg.AccountCooldown, cfg.SessionTTL)
+	pool.OnDetach(func(_ string, client *gemini.Client) {
+		if client != nil {
+			client.CloseIdleConnections()
+		}
+	})
 	pool.SetStrategy(cfg.RoutingStrategy)
 	pool.SetAccountOrder(cfg.AccountOrder)
 	pool.SetModelAccounts(cfg.ModelAccounts)
@@ -150,6 +155,7 @@ func NewPluginRuntime(ctx context.Context, cfg config.Config, runtimeDataDir str
 		SaveHistory:   cfg.SaveHistory,
 		AuthDir:       authDirectory,
 		Concurrency:   cfg.PerAccountConcurrency,
+		GuestEnabled:  guestEnabled,
 	})
 
 	stopping := make(chan struct{})
@@ -206,10 +212,8 @@ func (rt *PluginRuntime) StartBackground(guestEnabled bool) {
 	}
 	logging.SetSourceWidth(ids)
 
+	rt.Accounts.SetGuestEnabled(guestEnabled)
 	rt.Accounts.Start(loaded)
-	if !guestEnabled {
-		rt.Accounts.StopGuest()
-	}
 }
 
 // ApplyConfig updates runtime settings in place when the plugin is reloaded.
@@ -225,6 +229,8 @@ func (rt *PluginRuntime) ApplyConfig(next config.Config, guestEnabled bool) {
 	rt.Pool.SetTimings(next.AccountCooldown, next.SessionTTL)
 	adapter.ConfigureSessionTTL(next.SessionTTL)
 	logging.SetLevel(logging.Level(next.LogLevel))
+	logPath := filepath.Join(rt.DataDir, "gemini-web2api-plus.log")
+	_ = logging.SetFile(logPath, next.LogFile, next.LogMaxTotalMB)
 	rt.Store.SetBodyCapture(next.RequestBodyLog)
 	rt.Pool.SetStrategy(next.RoutingStrategy)
 	rt.Pool.SetAccountOrder(next.AccountOrder)
@@ -244,6 +250,7 @@ func (rt *PluginRuntime) ApplyConfig(next config.Config, guestEnabled bool) {
 		SaveHistory:   next.SaveHistory,
 		AuthDir:       rt.AuthDir,
 		Concurrency:   next.PerAccountConcurrency,
+		GuestEnabled:  guestEnabled,
 	})
 	if !guestEnabled {
 		rt.Accounts.StopGuest()
@@ -286,12 +293,17 @@ func (rt *PluginRuntime) Close() error {
 	if rt.cancel != nil {
 		rt.cancel()
 	}
+	if rt.Accounts != nil {
+		rt.Accounts.Close()
+	}
+	var closeErr error
 	if rt.Store != nil {
 		adapter.DetachStorage(rt.Store)
 		gemini.DetachModelNameStore(rt.Store)
-		return rt.Store.Close()
+		closeErr = rt.Store.Close()
 	}
-	return nil
+	_ = logging.SetFile("", false, 0)
+	return closeErr
 }
 
 // ReadAccountStorageState reads the raw storage-state.json bytes for an account ID.
@@ -302,6 +314,9 @@ func (rt *PluginRuntime) ReadAccountStorageState(accountID string) ([]byte, *aut
 	accountID = strings.TrimSpace(accountID)
 	if accountID == "" {
 		return nil, nil, fmt.Errorf("account_id is empty")
+	}
+	if strings.ContainsAny(accountID, `/\`) || accountID == "." || accountID == ".." || filepath.Base(accountID) != accountID {
+		return nil, nil, fmt.Errorf("invalid account_id %q", accountID)
 	}
 	path := filepath.Join(rt.AuthDir, accountID, "storage-state.json")
 	raw, err := os.ReadFile(path)

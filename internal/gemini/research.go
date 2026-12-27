@@ -17,6 +17,27 @@ var turnPollInterval = 30 * time.Second
 // turnMissingPolls is the number of consecutive polls missing the current turn before giving up.
 const turnMissingPolls = 4
 
+// turnPollDelay returns the wait duration before the nth background poll:
+// ramps progressively (1/10, 1/6, 1/3, 1/2 of base -> 3s, 5s, 10s, 15s, 30s at 30s base)
+// to speed up stream interruption recovery and short-task completion.
+func turnPollDelay(polls int, base time.Duration) time.Duration {
+	if base < time.Second {
+		return base
+	}
+	switch polls {
+	case 1:
+		return base / 10
+	case 2:
+		return base / 6
+	case 3:
+		return base / 3
+	case 4:
+		return base / 2
+	default:
+		return base
+	}
+}
+
 // deepResearch follows the Gemini Web flow: sends a research plan turn, confirms using the plan card's button label, and polls the conversation until the report finishes; plan, confirmation reply, and research progress are emitted as thoughts, and the final report/reply as body text (if no plan card is returned, the plan turn itself is the answer).
 func (c *Client) deepResearch(ctx context.Context, request GenerateRequest, model Model, emit func(Event) error) error {
 	if request.Conversation == nil {
@@ -155,15 +176,18 @@ func (c *Client) awaitTurn(ctx context.Context, state *ConversationState, decode
 	if err != nil {
 		return err
 	}
-	ticker := time.NewTicker(turnPollInterval)
-	defer ticker.Stop()
+	timer := time.NewTimer(turnPollDelay(1, turnPollInterval))
+	defer timer.Stop()
 	started := time.Now()
 	missing := 0
 	for polls := 1; ; polls++ {
+		if polls > 1 {
+			timer.Reset(turnPollDelay(polls, turnPollInterval))
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-ticker.C:
+		case <-timer.C:
 		}
 		bootstrap, err := c.bootstrapSnapshot()
 		if err != nil {

@@ -1738,11 +1738,14 @@ async function loadLogs() {
     }
     box.innerHTML = logs.slice(-80).reverse().map(l => {
       const lvl = String(l.level || 'INFO').toUpperCase();
+      const fieldsText = Array.isArray(l.fields) && l.fields.length
+        ? ' | ' + l.fields.map(f => (f && f.key ? (f.key + '=' + f.value) : (f ? f.value : ''))).filter(Boolean).join(' | ')
+        : '';
       return '<div class="log-line">' +
         '<span class="log-time">' + escapeHtml(formatLogTime(l.time)) + '</span>' +
         '<span class="log-lvl ' + escapeHtml(lvl) + '">' + escapeHtml(lvl) + '</span>' +
         '<span class="log-src">[' + escapeHtml(l.source || 'service') + ']</span>' +
-        '<span class="log-msg">' + escapeHtml(l.message || '') + '</span>' +
+        '<span class="log-msg">' + escapeHtml((l.message || '') + fieldsText) + '</span>' +
       '</div>';
     }).join('');
   } catch (_) {}

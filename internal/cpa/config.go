@@ -2,6 +2,7 @@ package cpa
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,66 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/config"
 	"gopkg.in/yaml.v3"
 )
+
+// ModelMappingValue accepts both YAML/JSON maps (e.g. {"alias": "target"}) and
+// comma-separated "alias:target" strings for backwards compatibility.
+type ModelMappingValue map[string]string
+
+func (m *ModelMappingValue) UnmarshalYAML(value *yaml.Node) error {
+	if value == nil || value.Tag == "!!null" {
+		*m = nil
+		return nil
+	}
+	if value.Kind == yaml.ScalarNode {
+		trimmed := strings.TrimSpace(value.Value)
+		if trimmed == "" {
+			*m = nil
+			return nil
+		}
+		parsed, err := config.ParseModelMapping(trimmed)
+		if err != nil {
+			return err
+		}
+		*m = parsed
+		return nil
+	}
+	var dict map[string]string
+	if err := value.Decode(&dict); err != nil {
+		return err
+	}
+	*m = dict
+	return nil
+}
+
+func (m *ModelMappingValue) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		*m = nil
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "\"") {
+		var s string
+		if err := json.Unmarshal(data, &s); err != nil {
+			return err
+		}
+		if strings.TrimSpace(s) == "" {
+			*m = nil
+			return nil
+		}
+		parsed, err := config.ParseModelMapping(s)
+		if err != nil {
+			return err
+		}
+		*m = parsed
+		return nil
+	}
+	var dict map[string]string
+	if err := json.Unmarshal(data, &dict); err != nil {
+		return err
+	}
+	*m = dict
+	return nil
+}
 
 const (
 	PluginID   = "gemini-web2api-plus"
@@ -28,7 +89,7 @@ type PluginConfig struct {
 	SaveHistory           *bool             `json:"save_history" yaml:"save_history"`
 	ContinueSession       *bool             `json:"continue_session" yaml:"continue_session"`
 	GuestEnabled          *bool             `json:"guest_enabled" yaml:"guest_enabled"`
-	ModelMapping          string            `json:"model_mapping" yaml:"model_mapping"`
+	ModelMapping          ModelMappingValue `json:"model_mapping" yaml:"model_mapping"`
 	ModelAliases          map[string]string `json:"model_aliases" yaml:"model_aliases"`
 	HiddenModels          *string           `json:"hidden_models" yaml:"hidden_models"`
 	AccountCooldown       string            `json:"account_cooldown" yaml:"account_cooldown"`
@@ -77,8 +138,10 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 	var pcfg PluginConfig
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed != "" && trimmed != "null" && trimmed != "{}" {
-		if err := yaml.Unmarshal(raw, &pcfg); err != nil {
-			_ = json.Unmarshal(raw, &pcfg)
+		if yamlErr := yaml.Unmarshal(raw, &pcfg); yamlErr != nil {
+			if jsonErr := json.Unmarshal(raw, &pcfg); jsonErr != nil {
+				return PluginConfig{}, config.Config{}, "", fmt.Errorf("parse plugin config: %w", yamlErr)
+			}
 		}
 		if pcfg.Options != nil {
 			opt := *pcfg.Options
@@ -100,7 +163,7 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 			if pcfg.GuestEnabled == nil {
 				pcfg.GuestEnabled = opt.GuestEnabled
 			}
-			if pcfg.ModelMapping == "" {
+			if len(pcfg.ModelMapping) == 0 {
 				pcfg.ModelMapping = opt.ModelMapping
 			}
 			if len(pcfg.ModelAliases) == 0 {
@@ -281,11 +344,11 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 	}
 
 	modelMapping := make(map[string]string)
-	if s := strings.TrimSpace(pcfg.ModelMapping); s != "" {
-		if parsed, err := config.ParseModelMapping(s); err == nil {
-			for k, v := range parsed {
-				modelMapping[k] = v
-			}
+	for k, v := range pcfg.ModelMapping {
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		if k != "" && v != "" {
+			modelMapping[k] = v
 		}
 	}
 	for k, v := range pcfg.ModelAliases {
@@ -345,7 +408,7 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 		SaveHistory:           boolOrDefault(pcfg.SaveHistory, false),
 		ContinueSession:       boolOrDefault(pcfg.ContinueSession, false),
 		TaskThinking:          boolOrDefault(pcfg.TaskThinking, false),
-		NonstreamKeepalive:    true,
+		NonstreamKeepalive:    false, // In-process httptest.NewRecorder buffers responses; keepalive newlines lock status 200 after 10s
 		FakeStream:            boolOrDefault(pcfg.FakeStream, false),
 		LogLevel:              logLevel,
 		RequestBodyLog:        boolOrDefault(pcfg.RequestBodyLog, false),

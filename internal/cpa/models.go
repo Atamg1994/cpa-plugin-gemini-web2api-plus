@@ -180,7 +180,7 @@ func (p *Plugin) collectCatalogModelsForAccount(accountID string) []pluginapi.Mo
 	if rt, err := p.Runtime(); err == nil {
 		if accountID != "" && accountID != gemini.GuestID {
 			if st := findPoolAccountStatus(rt, accountID); st != nil && st.State == "initializing" {
-				rt.Accounts.WaitFirstInit(p.ctx, st.AccountID)
+				rt.Accounts.WaitFirstInit(p.baseContext(), st.AccountID)
 			}
 			if client := rt.Pool.Client(accountID); client != nil {
 				byID := make(map[string]adapter.CatalogModel)

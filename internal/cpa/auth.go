@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"testing"
 	"time"
 
 	"github.com/Mag1cFall/Gemini-Web2API/internal/app"
@@ -109,7 +110,7 @@ func (p *Plugin) handleAuthParse(raw []byte) (any, error) {
 		return pluginapi.AuthParseResponse{Handled: false}, nil
 	}
 
-	authData, err := p.parseAndSyncAuthPayload(p.ctx, req.FileName, req.RawJSON, payload)
+	authData, err := p.parseAndSyncAuthPayload(p.baseContext(), req.FileName, req.RawJSON, payload)
 	if err != nil {
 		return nil, err
 	}
@@ -358,7 +359,7 @@ func (p *Plugin) upsertAccountInRuntime(
 	if targetID != "" {
 		if actualID, stateName, _, exists := rt.Pool.LookupAccount(targetID); exists && stateName != balancer.StateAuthRequired {
 			if stateName == balancer.StateInitializing {
-				rt.Accounts.WaitFirstInit(p.ctx, actualID)
+				rt.Accounts.WaitFirstInit(p.baseContext(), actualID)
 			}
 			return actualID, nil
 		}
@@ -439,7 +440,7 @@ func (p *Plugin) handleAuthLoginStart(raw []byte) (any, error) {
 	p.loginStates[stateID] = session
 	p.loginStateMu.Unlock()
 
-	proxyURL := strings.TrimSpace(p.appCfg.ProxyURL)
+	proxyURL := strings.TrimSpace(p.AppConfig().ProxyURL)
 	if proxyURL == "" {
 		proxyURL = strings.TrimSpace(req.Host.ProxyURL)
 	}
@@ -450,6 +451,7 @@ func (p *Plugin) handleAuthLoginStart(raw []byte) (any, error) {
 	if os.Getenv("GEMINI_WEB2API_PLUS_NO_AUTO_BROWSER") == "" && os.Getenv("GEMINI_WEB2API_NO_AUTO_BROWSER") == "" {
 		if browserStatus.SelectedBinary != "" && p.chromeLogin.TryLock() {
 			loginReq := p.buildIsolatedLoginRequest(rt, proxyURL, "", "")
+			loginCtx := p.baseContext()
 			go func(state string, reqParams chromeauth.IsolatedLoginRequest, cbID string) {
 				defer p.chromeLogin.Unlock()
 				defer func() {
@@ -463,7 +465,7 @@ func (p *Plugin) handleAuthLoginStart(raw []byte) (any, error) {
 					}
 				}()
 
-				res, loginErr := chromeauth.RunIncognitoLogin(p.ctx, reqParams)
+				res, loginErr := chromeauth.RunIncognitoLogin(loginCtx, reqParams)
 				var importedID string
 				if loginErr == nil {
 					if stateBytes, mErr := json.MarshalIndent(res.StorageState, "", "  "); mErr == nil {
@@ -672,7 +674,7 @@ func (p *Plugin) buildAuthDataForAccountID(rt *app.PluginRuntime, accountID stri
 	}
 	accStatus := findPoolAccountStatus(rt, accountID)
 	if accStatus != nil && accStatus.State == balancer.StateInitializing {
-		rt.Accounts.WaitFirstInit(p.ctx, accStatus.AccountID)
+		rt.Accounts.WaitFirstInit(p.baseContext(), accStatus.AccountID)
 		accStatus = findPoolAccountStatus(rt, accountID)
 	}
 	cleanID := strings.ToLower(strings.TrimSpace(accountID))
@@ -798,14 +800,40 @@ func (p *Plugin) SyncAccountIDToHostAuth(callbackID string, accountID string) er
 	return diskErr
 }
 
-func writeAuthDataToDefaultHostDir(authData pluginapi.AuthData) error {
+var initialUserHomeDir = func() string {
+	h, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Clean(strings.TrimSpace(h))
+}()
+
+func resolveDefaultHostAuthDir() (string, error) {
+	if override := strings.TrimSpace(os.Getenv("CLIPROXY_AUTH_DIR")); override != "" {
+		if info, err := os.Stat(override); err != nil || !info.IsDir() {
+			return "", fmt.Errorf("host auth dir %s not found", override)
+		}
+		return override, nil
+	}
 	home, err := os.UserHomeDir()
 	if err != nil || strings.TrimSpace(home) == "" {
-		return fmt.Errorf("resolve home dir: %w", err)
+		return "", fmt.Errorf("resolve home dir: %w", err)
 	}
-	authDir := filepath.Join(home, ".cli-proxy-api")
+	cleanHome := filepath.Clean(strings.TrimSpace(home))
+	if testing.Testing() && initialUserHomeDir != "" && strings.EqualFold(cleanHome, initialUserHomeDir) {
+		return "", fmt.Errorf("skipping real user host auth dir during unit tests")
+	}
+	authDir := filepath.Join(cleanHome, ".cli-proxy-api")
 	if info, err := os.Stat(authDir); err != nil || !info.IsDir() {
-		return fmt.Errorf("host auth dir %s not found", authDir)
+		return "", fmt.Errorf("host auth dir %s not found", authDir)
+	}
+	return authDir, nil
+}
+
+func writeAuthDataToDefaultHostDir(authData pluginapi.AuthData) error {
+	authDir, err := resolveDefaultHostAuthDir()
+	if err != nil {
+		return err
 	}
 	target := filepath.Join(authDir, filepath.Base(authData.FileName))
 	return os.WriteFile(target, authData.StorageJSON, 0o600)
@@ -832,11 +860,10 @@ func (p *Plugin) setHostAuthFilesDisabled(rt *app.PluginRuntime, forceDisabled b
 			}
 		}
 	}
-	home, err := os.UserHomeDir()
-	if err != nil || strings.TrimSpace(home) == "" {
+	authDir, err := resolveDefaultHostAuthDir()
+	if err != nil {
 		return
 	}
-	authDir := filepath.Join(home, ".cli-proxy-api")
 	entries, err := os.ReadDir(authDir)
 	if err != nil {
 		return
@@ -888,12 +915,12 @@ func (p *Plugin) setHostAuthFilesDisabled(rt *app.PluginRuntime, forceDisabled b
 }
 
 func (p *Plugin) RemoveAccountFromHostAuth(accountID string) {
-	home, err := os.UserHomeDir()
-	if err != nil || strings.TrimSpace(home) == "" {
+	authDir, err := resolveDefaultHostAuthDir()
+	if err != nil {
 		return
 	}
 	fileName := fmt.Sprintf("gemini-web2api-plus-%s.json", sanitizeFileComponent(strings.ToLower(strings.TrimSpace(accountID))))
-	_ = os.Remove(filepath.Join(home, ".cli-proxy-api", fileName))
+	_ = os.Remove(filepath.Join(authDir, fileName))
 }
 
 func extractAccountIDFromAuth(storageJSON []byte, metadata map[string]any, attributes map[string]string) string {
