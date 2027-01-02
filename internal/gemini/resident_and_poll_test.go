@@ -511,10 +511,10 @@ func (m *mockResidentRuntime) Send(_ context.Context, _ string, body string) (in
 	m.sendCalls.Add(1)
 	m.mu.Lock()
 	m.sendBodies = append(m.sendBodies, body)
-	m.mu.Unlock()
 	if m.sendDone != nil && strings.Contains(body, "ofs=1") {
 		m.sendOnce.Do(func() { close(m.sendDone) })
 	}
+	m.mu.Unlock()
 	return http.StatusOK, nil
 }
 
@@ -606,8 +606,10 @@ func TestStreamWithResidentBotGuardAndTransport(t *testing.T) {
 	}
 
 	// Non-branching continuation must pass CID but clear prqid/prsid (per official _.fxe rule).
+	mock.mu.Lock()
 	mock.sendDone = make(chan struct{})
 	mock.sendOnce = sync.Once{}
+	mock.mu.Unlock()
 	conv := NewConversationStateFrom(ConversationSnapshot{CID: "c_res", RID: "r_prev", RCID: "rc_prev"})
 	if err := client.Stream(context.Background(), GenerateRequest{Prompt: "follow up", Model: "gemini-4-neon", Conversation: conv}, func(Event) error {
 		return nil
@@ -622,8 +624,10 @@ func TestStreamWithResidentBotGuardAndTransport(t *testing.T) {
 	}
 
 	// Branching continuation must pass CID, RID, and RCID.
+	mock.mu.Lock()
 	mock.sendDone = make(chan struct{})
 	mock.sendOnce = sync.Once{}
+	mock.mu.Unlock()
 	convBranch := NewConversationStateFrom(ConversationSnapshot{CID: "c_res", RID: "r_prev", RCID: "rc_prev"})
 	if err := client.Stream(context.Background(), GenerateRequest{Prompt: "branch edit", Model: "gemini-4-neon", Conversation: convBranch, Branch: true}, func(Event) error {
 		return nil

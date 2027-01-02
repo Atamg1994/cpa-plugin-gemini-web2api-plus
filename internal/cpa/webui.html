@@ -2029,7 +2029,7 @@ function copyText(text, label) {
   showToast('Copy failed' + sizeLabel + ' — select text manually', true);
 }
 
-function downloadRequestSection(kind) {
+async function downloadRequestSection(kind) {
   if (!activeRequestDetail) return;
   const d = activeRequestDetail;
   const r = d.record || {};
@@ -2048,7 +2048,14 @@ function downloadRequestSection(kind) {
     const key = getKey();
     const qs = new URLSearchParams({ id, part: kind });
     if (key) qs.set('key', key);
-    const url = '/v0/management/gemini-web2api-plus/request-download?' + qs.toString();
+    let base = MGMT_V0_BASE + '/' + PLUGIN_ID + '/request-download';
+    if (key) {
+      try {
+        const ctx = await resolvePluginContext(key);
+        base = resolveMgmtRequestUrl(ctx, 'GET', 'request-download');
+      } catch (_) {}
+    }
+    const url = base + '?' + qs.toString();
     showToast('Starting download: ' + id + '-' + kind + '.txt', false);
     const a = document.createElement('a');
     a.href = url;
@@ -2196,7 +2203,7 @@ async function openRequestDetail(idx) {
   };
 
   try {
-    const detail = await apiCall('/v0/management/gemini-web2api-plus/request-detail?id=' + encodeURIComponent(r.id || ''));
+    const detail = await apiCall('request-detail?id=' + encodeURIComponent(r.id || ''));
     if (!activeRequestDetail || activeRequestDetail.record.id !== r.id) return;
     const body = detail && detail.body ? detail.body : null;
     if (body && body.response) {
