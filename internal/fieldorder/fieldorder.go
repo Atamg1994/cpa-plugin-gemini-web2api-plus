@@ -1,37 +1,46 @@
-// Package fieldorder encodes dynamic objects using the official field ordering of each public protocol.
+// Package fieldorder 按各公开协议官方输出的字段顺序编码动态对象
 package fieldorder
 
 import (
-	"bytes"
 	_ "embed"
 	"encoding/json"
-	"maps"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/gin-gonic/gin"
 )
 
-// fieldOrderJSON holds the official field order tables for each public protocol output object.
+// fieldOrderJSON 是各公开协议输出对象的官方字段顺序表
 //
 //go:embed field_order.json
 var fieldOrderJSON []byte
 
-// fieldOrder defines the official field ordering for a public protocol output object: Global sets protocol-wide order, Kinds orders by object kind, and TypeFirst puts type first followed by alphabetical order.
+// fieldOrder 是一个公开协议输出对象的官方字段顺序：Global 为全协议统一的先后，Kinds 按对象种类给出先后，TypeFirst 为 type 在前、其余按字母序
 type fieldOrder struct {
 	Global    []string            `json:"global"`
 	Kinds     map[string][]string `json:"kinds"`
 	TypeFirst bool                `json:"typeFirst"`
 	Opaque    []string            `json:"opaque"`
+	opaque    map[string]struct{}
 	global    map[string]int
 	kinds     map[string]map[string]int
 	protocol  string
 }
 
-// fieldOrders holds field orders for gemini, chat, responses, anthropic, interactions, and openai outputs.
+var keysPool = sync.Pool{
+	New: func() any {
+		s := make([]string, 0, 16)
+		return &s
+	},
+}
+
+// fieldOrders 是 gemini、chat、responses、anthropic、interactions 与 openai 输出的字段顺序
 var fieldOrders = loadFieldOrders()
 
-// topLevel defines fixed field ordering for top-level resources and Gemini candidates, taking precedence over Global and Kinds.
+// topLevel 是各协议顶层资源与 Gemini 候选的固定字段先后，优先于 Global 与 Kinds
 var topLevel = map[string]map[string]int{
 	"chat.completion":       fieldRanks([]string{"id", "object", "created", "model", "choices", "usage", "service_tier", "provider_model", "system_fingerprint"}),
 	"chat.completion.chunk": fieldRanks([]string{"id", "object", "created", "model", "system_fingerprint", "choices", "provider_model", "usage"}),
@@ -43,7 +52,7 @@ var topLevel = map[string]map[string]int{
 	"model":                 fieldRanks([]string{"id", "object", "created", "owned_by", "shutdown_date", "access_modes", "capabilities", "capability_options", "channels", "context_length", "default_reasoning_level", "description", "input_modalities", "input_token_limit", "max_completion_tokens", "name", "output_token_limit", "paid", "supported_generation_methods", "supported_reasoning_levels"}),
 }
 
-// loadFieldOrders parses the embedded field order table.
+// loadFieldOrders 解析内嵌的字段顺序表
 func loadFieldOrders() map[string]*fieldOrder {
 	var orders map[string]*fieldOrder
 	if err := json.Unmarshal(fieldOrderJSON, &orders); err != nil {
@@ -56,11 +65,17 @@ func loadFieldOrders() map[string]*fieldOrder {
 		for kind, keys := range order.Kinds {
 			order.kinds[kind] = fieldRanks(keys)
 		}
+		if len(order.Opaque) > 0 {
+			order.opaque = make(map[string]struct{}, len(order.Opaque))
+			for _, name := range order.Opaque {
+				order.opaque[name] = struct{}{}
+			}
+		}
 	}
 	return orders
 }
 
-// fieldRanks builds a map from field name to sort position.
+// fieldRanks 返回字段名到先后位置的映射
 func fieldRanks(keys []string) map[string]int {
 	if len(keys) == 0 {
 		return nil
@@ -72,104 +87,199 @@ func fieldRanks(keys []string) map[string]int {
 	return ranks
 }
 
-// Official returns a value encoded in the official field order for protocol (gemini, chat, responses, anthropic, interactions, or openai); nested dynamic objects are ordered recursively, while structs and raw JSON pass through unchanged.
+// Official 返回按协议官方字段顺序编码的值：protocol 为 gemini、chat、responses、anthropic、interactions 或 openai，嵌套的动态对象逐层排列，结构体与原始 JSON 原样编码
 func Official(protocol string, value any) any {
-	return fieldOrders[protocol].value(value, "")
+	order := fieldOrders[protocol]
+	if order == nil {
+		return value
+	}
+	return order.value(value, "")
 }
 
-// orderedJSON is a dynamic object encoded in official field order.
+// orderedJSON 是按官方字段顺序零拷贝编码的动态对象
 type orderedJSON struct {
 	fields map[string]any
 	ranks  map[string]int
 	order  *fieldOrder
 }
 
-// value prepares nested dynamic objects for ordering, delegating other values to encoding/json.
+// orderedTypedMap 是按官方字段顺序零拷贝编码的类型化字符串键对象
+type orderedTypedMap[T any] struct {
+	fields map[string]T
+	ranks  map[string]int
+	order  *fieldOrder
+}
+
+// orderedSliceJSON 是按官方字段顺序零拷贝编码的切片包装
+type orderedSliceJSON[T any] struct {
+	items  []T
+	parent string
+	order  *fieldOrder
+}
+
+// value 为动态字段准备嵌套对象，其余值交给 encoding/json
 func (order *fieldOrder) value(value any, parent string) any {
-	if slices.Contains(order.Opaque, parent) {
+	if _, opaque := order.opaque[parent]; opaque {
 		return value
 	}
 	switch value := value.(type) {
 	case nil:
-		return json.RawMessage("null")
+		return nil
 	case gin.H:
-		return order.mapValue(value, parent)
+		if value == nil {
+			return nil
+		}
+		return order.object(value, parent)
 	case map[string]any:
-		return order.mapValue(value, parent)
+		if value == nil {
+			return nil
+		}
+		return order.object(value, parent)
 	case map[string]string:
-		return orderedMap(order, value, parent)
+		if value == nil {
+			return nil
+		}
+		return orderedTypedMap[string]{fields: value, ranks: order.ranksForTyped(value, parent), order: order}
 	case map[string]json.RawMessage:
-		return orderedMap(order, value, parent)
+		if value == nil {
+			return nil
+		}
+		return orderedTypedMap[json.RawMessage]{fields: value, ranks: order.ranksForRaw(value, parent), order: order}
 	case []gin.H:
-		return orderedSlice(order, value, parent)
+		if value == nil {
+			return nil
+		}
+		return orderedSliceJSON[gin.H]{items: value, parent: parent, order: order}
 	case []map[string]any:
-		return orderedSlice(order, value, parent)
+		if value == nil {
+			return nil
+		}
+		return orderedSliceJSON[map[string]any]{items: value, parent: parent, order: order}
 	case []any:
-		return orderedSlice(order, value, parent)
+		if value == nil {
+			return nil
+		}
+		return orderedSliceJSON[any]{items: value, parent: parent, order: order}
 	}
 	return value
 }
 
-// orderedMap orders a string-keyed map by field order, returning nil as-is to encode as null.
-func orderedMap[T any](order *fieldOrder, value map[string]T, parent string) any {
-	if value == nil {
-		return value
+func (order *fieldOrder) ranksForTyped(object map[string]string, parent string) map[string]int {
+	if order.global != nil {
+		return order.global
 	}
-	fields := make(map[string]any, len(value))
-	for key, item := range value {
-		fields[key] = item
+	if order.TypeFirst {
+		return nil
 	}
-	return order.object(fields, parent)
+	if name := object["type"]; name != "" {
+		return order.kinds["type:"+name]
+	}
+	if name := object["object"]; name != "" {
+		return order.kinds["object:"+name]
+	}
+	return order.kinds["key:"+parent]
 }
 
-// orderedSlice orders nested values within a slice, returning nil as-is to encode as null.
-func orderedSlice[T any](order *fieldOrder, value []T, parent string) any {
-	if value == nil {
-		return value
+func (order *fieldOrder) ranksForRaw(object map[string]json.RawMessage, parent string) map[string]int {
+	if order.global != nil {
+		return order.global
 	}
-	items := make([]any, len(value))
-	for index, item := range value {
-		items[index] = order.value(item, parent)
+	if order.TypeFirst {
+		return nil
 	}
-	return items
+	for _, field := range [2]string{"type", "object"} {
+		if raw, ok := object[field]; ok {
+			var name string
+			if json.Unmarshal(raw, &name) == nil && name != "" {
+				return order.kinds[field+":"+name]
+			}
+		}
+	}
+	return order.kinds["key:"+parent]
 }
 
-// mapValue orders nested values within a dynamic object.
-func (order *fieldOrder) mapValue(value map[string]any, parent string) any {
-	if value == nil {
-		return value
+// MarshalJSONTo 按官方字段顺序向 encoder 流式写出当前动态对象
+func (o orderedJSON) MarshalJSONTo(encoder *jsontext.Encoder) error {
+	keysPtr := keysPool.Get().(*[]string)
+	keys := (*keysPtr)[:0]
+	for key := range o.fields {
+		keys = append(keys, key)
 	}
-	fields := make(map[string]any, len(value))
-	for key, item := range value {
-		fields[key] = order.value(item, key)
-	}
-	return order.object(fields, parent)
-}
-
-// MarshalJSON sorts only the keys of the current dynamic object, letting encoding/json encode field values.
-func (o orderedJSON) MarshalJSON() ([]byte, error) {
-	keys := slices.Collect(maps.Keys(o.fields))
 	slices.SortFunc(keys, func(a, b string) int { return o.order.compare(o.ranks, a, b) })
-	var buffer bytes.Buffer
-	buffer.WriteByte('{')
-	for index, key := range keys {
-		if index > 0 {
-			buffer.WriteByte(',')
-		}
-		name, _ := json.Marshal(key)
-		item, err := json.Marshal(o.fields[key])
-		if err != nil {
-			return nil, err
-		}
-		buffer.Write(name)
-		buffer.WriteByte(':')
-		buffer.Write(item)
+	defer func() {
+		clear(keys)
+		*keysPtr = keys[:0]
+		keysPool.Put(keysPtr)
+	}()
+
+	if err := encoder.WriteToken(jsontext.BeginObject); err != nil {
+		return err
 	}
-	buffer.WriteByte('}')
-	return buffer.Bytes(), nil
+	for _, key := range keys {
+		if err := encoder.WriteToken(jsontext.String(key)); err != nil {
+			return err
+		}
+		val := o.order.value(o.fields[key], key)
+		if val == nil {
+			if err := encoder.WriteToken(jsontext.Null); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := jsonv2.MarshalEncode(encoder, val); err != nil {
+			return err
+		}
+	}
+	return encoder.WriteToken(jsontext.EndObject)
 }
 
-// object returns a dynamic field object, using fixed topLevel ordering for top-level resources and Gemini candidates.
+func (m orderedTypedMap[T]) MarshalJSONTo(encoder *jsontext.Encoder) error {
+	keysPtr := keysPool.Get().(*[]string)
+	keys := (*keysPtr)[:0]
+	for key := range m.fields {
+		keys = append(keys, key)
+	}
+	slices.SortFunc(keys, func(a, b string) int { return m.order.compare(m.ranks, a, b) })
+	defer func() {
+		clear(keys)
+		*keysPtr = keys[:0]
+		keysPool.Put(keysPtr)
+	}()
+
+	if err := encoder.WriteToken(jsontext.BeginObject); err != nil {
+		return err
+	}
+	for _, key := range keys {
+		if err := encoder.WriteToken(jsontext.String(key)); err != nil {
+			return err
+		}
+		if err := jsonv2.MarshalEncode(encoder, m.fields[key]); err != nil {
+			return err
+		}
+	}
+	return encoder.WriteToken(jsontext.EndObject)
+}
+
+func (s orderedSliceJSON[T]) MarshalJSONTo(encoder *jsontext.Encoder) error {
+	if err := encoder.WriteToken(jsontext.BeginArray); err != nil {
+		return err
+	}
+	for _, item := range s.items {
+		val := s.order.value(item, s.parent)
+		if val == nil {
+			if err := encoder.WriteToken(jsontext.Null); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := jsonv2.MarshalEncode(encoder, val); err != nil {
+			return err
+		}
+	}
+	return encoder.WriteToken(jsontext.EndArray)
+}
+
+// object 返回动态字段对象，顶层资源与 Gemini 候选用 topLevel 的固定先后
 func (order *fieldOrder) object(fields map[string]any, parent string) any {
 	ranks := order.ranksFor(fields, parent)
 	switch object := mapString(fields, "object"); {
@@ -187,7 +297,7 @@ func (order *fieldOrder) object(fields map[string]any, parent string) any {
 	return orderedJSON{fields: fields, ranks: ranks, order: order}
 }
 
-// ranksFor returns the field order for an object's kind: Global takes precedence, otherwise looks up Kinds by type, object, or enclosing field name.
+// ranksFor 返回对象所属种类的字段先后：Global 优先，否则按 type、object 或所在字段名查 Kinds
 func (order *fieldOrder) ranksFor(object map[string]any, parent string) map[string]int {
 	if order.global != nil {
 		return order.global
@@ -203,7 +313,7 @@ func (order *fieldOrder) ranksFor(object map[string]any, parent string) map[stri
 	return order.kinds["key:"+parent]
 }
 
-// compare compares two fields within the same object: fields in the rank table appear in table order first, and remaining fields are sorted alphabetically.
+// compare 比较同一对象中的两个字段：表中的字段按表的先后在前，其余按字母序
 func (order *fieldOrder) compare(ranks map[string]int, a, b string) int {
 	if order.TypeFirst && (a == "type") != (b == "type") {
 		if a == "type" {
@@ -224,7 +334,7 @@ func (order *fieldOrder) compare(ranks map[string]int, a, b string) int {
 	return strings.Compare(a, b)
 }
 
-// mapString reads a string field from an object, unmarshaling raw JSON fields as JSON strings.
+// mapString 读取对象中字符串字段的值，原始 JSON 字段按 JSON 字符串解析
 func mapString(object map[string]any, field string) string {
 	switch value := object[field].(type) {
 	case string:

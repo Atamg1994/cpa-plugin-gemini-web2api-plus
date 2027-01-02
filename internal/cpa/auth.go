@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"testing"
 	"time"
 
 	"github.com/Mag1cFall/Gemini-Web2API/internal/app"
@@ -83,6 +84,9 @@ func (p *Plugin) handleAuthParse(raw []byte) (any, error) {
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, fmt.Errorf("decode auth.parse request: %w", err)
 	}
+	if len(req.Host.OAuthModelAlias) > 0 {
+		p.setHostModelAliases(req.Host.OAuthModelAlias)
+	}
 
 	var payload AuthFilePayload
 	if len(req.RawJSON) > 0 {
@@ -109,7 +113,7 @@ func (p *Plugin) handleAuthParse(raw []byte) (any, error) {
 		return pluginapi.AuthParseResponse{Handled: false}, nil
 	}
 
-	authData, err := p.parseAndSyncAuthPayload(p.ctx, req.FileName, req.RawJSON, payload)
+	authData, err := p.parseAndSyncAuthPayload(p.baseContext(), req.FileName, req.RawJSON, payload)
 	if err != nil {
 		return nil, err
 	}
@@ -142,12 +146,30 @@ func (p *Plugin) parseAndSyncAuthPayload(ctx context.Context, fileName string, r
 		inStartupWindow = true
 	}
 
+	// Use plugin-local storage-state.json Metadata.Disabled as the authoritative record
+	// of whether the user manually disabled this account, so restarting/re-enabling the
+	// plugin restores host-stopped accounts without resurrecting user-disabled accounts.
+	hasLocalState := false
+	localDisabled := false
+	if rtErr == nil && accountID != "" {
+		if _, localSt, err := rt.ReadAccountStorageState(accountID); err == nil && localSt != nil {
+			hasLocalState = true
+			localDisabled = localSt.Metadata.Disabled
+		}
+	}
+
 	var importedStatus *balancer.AccountStatus
 	wantEnabled := true
 	if serviceStopped {
 		wantEnabled = false
 	} else if prevServiceStopped || inStartupWindow {
-		wantEnabled = true
+		if hasLocalState {
+			wantEnabled = !localDisabled
+		} else if hasState {
+			wantEnabled = !state.Metadata.Disabled
+		} else {
+			wantEnabled = true
+		}
 	} else if prevDisabled != nil {
 		wantEnabled = !*prevDisabled
 	}
@@ -183,6 +205,13 @@ func (p *Plugin) parseAndSyncAuthPayload(ctx context.Context, fileName string, r
 		}
 	}
 
+	if rtErr == nil && !hasLocalState && accountID != "" {
+		if _, localSt, err := rt.ReadAccountStorageState(accountID); err == nil && localSt != nil {
+			hasLocalState = true
+			localDisabled = localSt.Metadata.Disabled
+		}
+	}
+
 	if rtErr == nil && importedStatus == nil && accountID != "" {
 		importedStatus = findPoolAccountStatus(rt, accountID)
 	}
@@ -190,10 +219,19 @@ func (p *Plugin) parseAndSyncAuthPayload(ctx context.Context, fileName string, r
 	if serviceStopped {
 		disabled = true
 	} else if prevServiceStopped || inStartupWindow {
-		disabled = false
-		if rtErr == nil && importedStatus != nil && !importedStatus.Enabled {
-			_ = rt.Accounts.SetEnabled(importedStatus.AccountID, true)
-			importedStatus = findPoolAccountStatus(rt, importedStatus.AccountID)
+		if hasLocalState {
+			disabled = localDisabled
+		} else if hasState {
+			disabled = state.Metadata.Disabled
+		} else {
+			disabled = false
+		}
+		if rtErr == nil && importedStatus != nil {
+			targetEnabled := !disabled
+			if importedStatus.Enabled != targetEnabled {
+				_ = rt.Accounts.SetEnabled(importedStatus.AccountID, targetEnabled)
+				importedStatus = findPoolAccountStatus(rt, importedStatus.AccountID)
+			}
 		}
 	} else if prevDisabled != nil {
 		disabled = *prevDisabled
@@ -347,8 +385,12 @@ func (p *Plugin) upsertAccountInRuntime(
 			state.Metadata.ID = chromeauth.AccountID(payload.Email)
 		}
 	}
-	if state.Metadata.Proxy == "" && strings.TrimSpace(payload.Proxy) != "" {
-		state.Metadata.Proxy = strings.TrimSpace(payload.Proxy)
+	if state.Metadata.Proxy == "" {
+		if candidateProxy := strings.TrimSpace(payload.Proxy); candidateProxy != "" && !isRedactedProxyString(candidateProxy) {
+			state.Metadata.Proxy = candidateProxy
+		}
+	} else if isRedactedProxyString(state.Metadata.Proxy) {
+		state.Metadata.Proxy = ""
 	}
 	if payload.Disabled != nil {
 		state.Metadata.Disabled = *payload.Disabled
@@ -358,11 +400,24 @@ func (p *Plugin) upsertAccountInRuntime(
 	if targetID != "" {
 		if actualID, stateName, _, exists := rt.Pool.LookupAccount(targetID); exists && stateName != balancer.StateAuthRequired {
 			if stateName == balancer.StateInitializing {
-				rt.Accounts.WaitFirstInit(p.ctx, actualID)
+				rt.Accounts.WaitFirstInit(p.baseContext(), actualID)
 			}
-			return actualID, nil
-		}
-		if existing := findPoolAccountStatus(rt, targetID); existing != nil && existing.State == balancer.StateAuthRequired {
+			_, existingState, readErr := rt.ReadAccountStorageState(actualID)
+			if readErr != nil || existingState == nil {
+				return actualID, nil
+			}
+			cookiesChanged := hasCoreAuthCookies(state) && !sameCoreAuthCookies(*existingState, state)
+			proxyChanged := state.Metadata.Proxy != "" && state.Metadata.Proxy != existingState.Metadata.Proxy
+			if !cookiesChanged && !proxyChanged {
+				return actualID, nil
+			}
+			if !cookiesChanged && len(existingState.Cookies) > 0 {
+				state.Cookies = existingState.Cookies
+			}
+			if !proxyChanged && existingState.Metadata.Proxy != "" {
+				state.Metadata.Proxy = existingState.Metadata.Proxy
+			}
+		} else if existing := findPoolAccountStatus(rt, targetID); existing != nil && existing.State == balancer.StateAuthRequired {
 			if _, existingState, err := rt.ReadAccountStorageState(targetID); err == nil && existingState != nil {
 				if sameCoreAuthCookies(*existingState, state) {
 					return existing.AccountID, nil
@@ -375,7 +430,30 @@ func (p *Plugin) upsertAccountInRuntime(
 	if err != nil {
 		return "", err
 	}
+	p.invalidateCatalogCache()
 	return rt.Accounts.ImportState(raw)
+}
+
+func hasCoreAuthCookies(st auth.StorageState) bool {
+	for _, c := range st.Cookies {
+		if (c.Name == "SAPISID" || c.Name == "__Secure-1PSID") && strings.TrimSpace(c.Value) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func isRedactedProxyString(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.User == nil {
+		return false
+	}
+	pw, hasPW := parsed.User.Password()
+	return hasPW && pw == "xxxxx"
 }
 
 func sameCoreAuthCookies(a, b auth.StorageState) bool {
@@ -439,7 +517,7 @@ func (p *Plugin) handleAuthLoginStart(raw []byte) (any, error) {
 	p.loginStates[stateID] = session
 	p.loginStateMu.Unlock()
 
-	proxyURL := strings.TrimSpace(p.appCfg.ProxyURL)
+	proxyURL := strings.TrimSpace(p.AppConfig().ProxyURL)
 	if proxyURL == "" {
 		proxyURL = strings.TrimSpace(req.Host.ProxyURL)
 	}
@@ -447,9 +525,11 @@ func (p *Plugin) handleAuthLoginStart(raw []byte) (any, error) {
 
 	// Immediately launch an isolated local browser window (Camoufox if installed locally,
 	// falling back to Chrome) when the user clicks "Start Login" in CPA/ECPA.
-	if os.Getenv("GEMINI_WEB2API_PLUS_NO_AUTO_BROWSER") == "" && os.Getenv("GEMINI_WEB2API_NO_AUTO_BROWSER") == "" {
-		if browserStatus.SelectedBinary != "" && p.chromeLogin.TryLock() {
+	browserBusy := false
+	if os.Getenv("GEMINI_WEB2API_PLUS_NO_AUTO_BROWSER") == "" && os.Getenv("GEMINI_WEB2API_NO_AUTO_BROWSER") == "" && browserStatus.SelectedBinary != "" {
+		if p.chromeLogin.TryLock() {
 			loginReq := p.buildIsolatedLoginRequest(rt, proxyURL, "", "")
+			loginCtx := p.baseContext()
 			go func(state string, reqParams chromeauth.IsolatedLoginRequest, cbID string) {
 				defer p.chromeLogin.Unlock()
 				defer func() {
@@ -463,7 +543,7 @@ func (p *Plugin) handleAuthLoginStart(raw []byte) (any, error) {
 					}
 				}()
 
-				res, loginErr := chromeauth.RunIncognitoLogin(p.ctx, reqParams)
+				res, loginErr := chromeauth.RunIncognitoLogin(loginCtx, reqParams)
 				var importedID string
 				if loginErr == nil {
 					if stateBytes, mErr := json.MarshalIndent(res.StorageState, "", "  "); mErr == nil {
@@ -492,22 +572,29 @@ func (p *Plugin) handleAuthLoginStart(raw []byte) (any, error) {
 				p.loginStateMu.Unlock()
 
 				if loginErr == nil && importedID != "" {
+					p.invalidateCatalogCache()
 					_ = p.SyncAccountIDToHostAuth(cbID, importedID)
 				}
 			}(stateID, loginReq, hostCallbackID)
+		} else {
+			browserBusy = true
 		}
 	}
 
 	origin := resolveHostOrigin(req.BaseURL)
-	loginURL := origin + "/v0/resource/plugins/gemini-web2api-plus/accounts"
+	loginURL := origin + p.resourceBasePathValue() + "/accounts"
 	var instructions string
-	switch browserStatus.SelectedEngine {
-	case chromeauth.BrowserEngineCamoufox:
-		instructions = "Local Camoufox isolated-fingerprint window has been launched for Google Gemini Web login. Complete sign-in there, or open " + loginURL + " to import cookies."
-	case chromeauth.BrowserEngineChrome:
-		instructions = "Local Chrome isolated window has been launched for Google Gemini Web login (Camoufox not detected locally; install Camoufox for hardware fingerprint isolation). Complete sign-in there, or open " + loginURL + " to import cookies."
-	default:
-		instructions = "No local Camoufox or Chrome browser detected. Open " + loginURL + " to paste Cookie / StorageState for import."
+	if browserBusy {
+		instructions = "Another local isolated browser login window is already in progress. Complete or close that window, or open " + loginURL + " to import cookies."
+	} else {
+		switch browserStatus.SelectedEngine {
+		case chromeauth.BrowserEngineCamoufox:
+			instructions = "Local Camoufox isolated-fingerprint window has been launched for Google Gemini Web login. Complete sign-in there, or open " + loginURL + " to import cookies."
+		case chromeauth.BrowserEngineChrome:
+			instructions = "Local Chrome isolated window has been launched for Google Gemini Web login (Camoufox not detected locally; install Camoufox for hardware fingerprint isolation). Complete sign-in there, or open " + loginURL + " to import cookies."
+		default:
+			instructions = "No local Camoufox or Chrome browser detected. Open " + loginURL + " to paste Cookie / StorageState for import."
+		}
 	}
 	return pluginapi.AuthLoginStartResponse{
 		Provider:  ProviderID,
@@ -521,6 +608,7 @@ func (p *Plugin) handleAuthLoginStart(raw []byte) (any, error) {
 			"isolation_level":    browserStatus.IsolationLevel,
 			"camoufox_available": browserStatus.CamoufoxAvailable,
 			"chrome_available":   browserStatus.ChromeAvailable,
+			"browser_busy":       browserBusy,
 		},
 	}, nil
 }
@@ -550,6 +638,13 @@ func (p *Plugin) handleAuthLoginPoll(raw []byte) (any, error) {
 		}
 	}
 	p.loginStateMu.Unlock()
+
+	if !exists || session == nil {
+		return pluginapi.AuthLoginPollResponse{
+			Status:  "error",
+			Message: "login session not found or expired",
+		}, nil
+	}
 
 	if doneAccountID != "" {
 		if authData, err := p.buildAuthDataForAccountID(rt, doneAccountID); err == nil {
@@ -672,7 +767,7 @@ func (p *Plugin) buildAuthDataForAccountID(rt *app.PluginRuntime, accountID stri
 	}
 	accStatus := findPoolAccountStatus(rt, accountID)
 	if accStatus != nil && accStatus.State == balancer.StateInitializing {
-		rt.Accounts.WaitFirstInit(p.ctx, accStatus.AccountID)
+		rt.Accounts.WaitFirstInit(p.baseContext(), accStatus.AccountID)
 		accStatus = findPoolAccountStatus(rt, accountID)
 	}
 	cleanID := strings.ToLower(strings.TrimSpace(accountID))
@@ -681,11 +776,13 @@ func (p *Plugin) buildAuthDataForAccountID(rt *app.PluginRuntime, accountID stri
 	if accStatus != nil {
 		cleanID = strings.ToLower(strings.TrimSpace(accStatus.AccountID))
 		enabled = accStatus.Enabled
-		proxyURL = accStatus.Proxy
 		tier = formatTierDisplay(accStatus.Tier)
 		stateStr = accStatus.State
 		sourceStr = accStatus.Source
 		profileStr = accStatus.Profile
+	}
+	if realProxy, proxySource, ok := rt.Pool.AccountProxy(accountID); ok && realProxy != "" && proxySource != "direct" {
+		proxyURL = realProxy
 	}
 
 	email := cleanID
@@ -798,17 +895,74 @@ func (p *Plugin) SyncAccountIDToHostAuth(callbackID string, accountID string) er
 	return diskErr
 }
 
-func writeAuthDataToDefaultHostDir(authData pluginapi.AuthData) error {
+var initialUserHomeDir = func() string {
+	h, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Clean(strings.TrimSpace(h))
+}()
+
+func resolveDefaultHostAuthDir() (string, error) {
+	if override := strings.TrimSpace(os.Getenv("CLIPROXY_AUTH_DIR")); override != "" {
+		if info, err := os.Stat(override); err != nil || !info.IsDir() {
+			return "", fmt.Errorf("host auth dir %s not found", override)
+		}
+		return override, nil
+	}
 	home, err := os.UserHomeDir()
 	if err != nil || strings.TrimSpace(home) == "" {
-		return fmt.Errorf("resolve home dir: %w", err)
+		return "", fmt.Errorf("resolve home dir: %w", err)
 	}
-	authDir := filepath.Join(home, ".cli-proxy-api")
+	cleanHome := filepath.Clean(strings.TrimSpace(home))
+	if testing.Testing() && initialUserHomeDir != "" && strings.EqualFold(cleanHome, initialUserHomeDir) {
+		return "", fmt.Errorf("skipping real user host auth dir during unit tests")
+	}
+	authDir := filepath.Join(cleanHome, ".cli-proxy-api")
 	if info, err := os.Stat(authDir); err != nil || !info.IsDir() {
-		return fmt.Errorf("host auth dir %s not found", authDir)
+		return "", fmt.Errorf("host auth dir %s not found", authDir)
+	}
+	return authDir, nil
+}
+
+func writeFileAtomic(target string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(target)
+	tmp, err := os.CreateTemp(dir, ".gemini-web2api-plus-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	success := false
+	defer func() {
+		if !success {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
+		return err
+	}
+	success = true
+	return nil
+}
+
+func writeAuthDataToDefaultHostDir(authData pluginapi.AuthData) error {
+	authDir, err := resolveDefaultHostAuthDir()
+	if err != nil {
+		return err
 	}
 	target := filepath.Join(authDir, filepath.Base(authData.FileName))
-	return os.WriteFile(target, authData.StorageJSON, 0o600)
+	return writeFileAtomic(target, authData.StorageJSON, 0o600)
 }
 
 func (p *Plugin) SyncAllAccountsToHostDir(rt *app.PluginRuntime) {
@@ -832,11 +986,10 @@ func (p *Plugin) setHostAuthFilesDisabled(rt *app.PluginRuntime, forceDisabled b
 			}
 		}
 	}
-	home, err := os.UserHomeDir()
-	if err != nil || strings.TrimSpace(home) == "" {
+	authDir, err := resolveDefaultHostAuthDir()
+	if err != nil {
 		return
 	}
-	authDir := filepath.Join(home, ".cli-proxy-api")
 	entries, err := os.ReadDir(authDir)
 	if err != nil {
 		return
@@ -882,18 +1035,18 @@ func (p *Plugin) setHostAuthFilesDisabled(rt *app.PluginRuntime, forceDisabled b
 		}
 		doc["updated_at"] = time.Now().UTC().Format(time.RFC3339)
 		if updated, err := json.Marshal(doc); err == nil {
-			_ = os.WriteFile(fullPath, updated, 0o600)
+			_ = writeFileAtomic(fullPath, updated, 0o600)
 		}
 	}
 }
 
 func (p *Plugin) RemoveAccountFromHostAuth(accountID string) {
-	home, err := os.UserHomeDir()
-	if err != nil || strings.TrimSpace(home) == "" {
+	authDir, err := resolveDefaultHostAuthDir()
+	if err != nil {
 		return
 	}
 	fileName := fmt.Sprintf("gemini-web2api-plus-%s.json", sanitizeFileComponent(strings.ToLower(strings.TrimSpace(accountID))))
-	_ = os.Remove(filepath.Join(home, ".cli-proxy-api", fileName))
+	_ = os.Remove(filepath.Join(authDir, fileName))
 }
 
 func extractAccountIDFromAuth(storageJSON []byte, metadata map[string]any, attributes map[string]string) string {

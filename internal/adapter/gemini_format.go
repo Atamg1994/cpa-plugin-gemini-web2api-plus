@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 )
@@ -120,7 +121,9 @@ func convertGeminiSchema(node any) any {
 			}
 		default:
 			if count, ok := value.(string); ok && geminiSchemaCounts[key] {
-				value = json.Number(count)
+				if _, err := strconv.ParseInt(count, 10, 64); err == nil {
+					value = json.Number(count)
+				}
 			}
 		}
 		converted[key] = value
@@ -277,6 +280,9 @@ func geminiJSONName(name string) string {
 			char, upper = unicode.ToUpper(char), false
 		}
 		builder.WriteRune(char)
+	}
+	if builder.Len() == 0 {
+		return name
 	}
 	return builder.String()
 }

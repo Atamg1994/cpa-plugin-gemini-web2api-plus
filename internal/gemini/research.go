@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -14,8 +15,38 @@ import (
 // turnPollInterval is the polling interval for reading background generation results from a conversation.
 var turnPollInterval = 30 * time.Second
 
+// turnPollMaxWait caps total polling duration for normal stream interruption recovery to prevent infinite polling on stalled upstream turns.
+var turnPollMaxWait = 3 * time.Minute
+
+// turnPollLongMaxWait caps total polling duration for genuinely long background tasks such as Deep Research, Video, and Task.
+var turnPollLongMaxWait = 35 * time.Minute
+
+// turnStallPolls stops normal stream recovery polling after this many consecutive unchanged candidate polls.
+var turnStallPolls = 4
+
 // turnMissingPolls is the number of consecutive polls missing the current turn before giving up.
 const turnMissingPolls = 4
+
+// turnPollDelay returns the wait duration before the nth background poll:
+// ramps progressively (1/10, 1/6, 1/3, 1/2 of base -> 3s, 5s, 10s, 15s, 30s at 30s base)
+// to speed up stream interruption recovery and short-task completion.
+func turnPollDelay(polls int, base time.Duration) time.Duration {
+	if base < time.Second {
+		return base
+	}
+	switch polls {
+	case 1:
+		return base / 10
+	case 2:
+		return base / 6
+	case 3:
+		return base / 3
+	case 4:
+		return base / 2
+	default:
+		return base
+	}
+}
 
 // deepResearch follows the Gemini Web flow: sends a research plan turn, confirms using the plan card's button label, and polls the conversation until the report finishes; plan, confirmation reply, and research progress are emitted as thoughts, and the final report/reply as body text (if no plan card is returned, the plan turn itself is the answer).
 func (c *Client) deepResearch(ctx context.Context, request GenerateRequest, model Model, emit func(Event) error) error {
@@ -50,7 +81,7 @@ func (c *Client) deepResearch(ctx context.Context, request GenerateRequest, mode
 	if err := c.stream(ctx, confirm, thoughts.turn, true); err != nil {
 		return err
 	}
-	return c.awaitTurn(ctx, request.Conversation, nil, model, model.thinkingLevel(request.ThinkingLevel), thoughts.progress, nil, newReportFailureTextGuard(emit).Emit)
+	return c.awaitTurn(ctx, request.Conversation, nil, model, model.thinkingLevel(request.ThinkingLevel), true, thoughts.progress, nil, newReportFailureTextGuard(emit).Emit)
 }
 
 // researchThoughts converts body text and progress updates from Deep Research plan/confirm turns into thought deltas.
@@ -118,10 +149,35 @@ type turnDecodedError struct {
 func (e *turnDecodedError) Error() string { return e.err.Error() }
 func (e *turnDecodedError) Unwrap() error { return e.err }
 
-// awaitTurn polls the conversation's turn via hNvQHb and decodes it through the stream decoder: yields the account request slot during polling when still held by the caller (reacquiring and invoking restore before returning) or keeps it yielded if already released while waiting for the first event; returns a retryable error after turnMissingPolls consecutive missing polls; decoder may be nil to emit from the start; progress receives in-progress candidates and researchConfirm receives the plan card confirmation button label if non-nil.
-func (c *Client) awaitTurn(ctx context.Context, state *ConversationState, decoder *FrameDecoder, model Model, level ThinkingLevel, progress func([]any) error, researchConfirm *string, emit func(Event) error) error {
+// candidatePollFingerprint returns a snapshot fingerprint of an in-progress candidate to detect stalled or frozen upstream turns.
+func candidatePollFingerprint(values []any, phase int) string {
+	text, _ := stringAt(values, 1, 0)
+	thought := extractCandidateThought(values)
+	rcid, _ := stringAt(values, 0)
+	rawLen := 0
+	if len(values) > 0 {
+		if encoded, err := json.Marshal(values); err == nil {
+			rawLen = len(encoded)
+		}
+	}
+	return rcid + "|" + strconv.Itoa(phase) + "|" + strconv.Itoa(len(text)) + ":" + strconv.Itoa(len(thought)) + ":" + strconv.Itoa(rawLen)
+}
+
+// awaitTurn polls the conversation's turn via hNvQHb and decodes it through the stream decoder: yields the account request slot during polling when still held by the caller (reacquiring and invoking restore before returning) or keeps it yielded if already released while waiting for the first event; longBackground=true selects the long task deadline (video/deep research/task), whereas false enforces turnPollMaxWait and stall detection to avoid infinite polling.
+func (c *Client) awaitTurn(ctx context.Context, state *ConversationState, decoder *FrameDecoder, model Model, level ThinkingLevel, longBackground bool, progress func([]any) error, researchConfirm *string, emit func(Event) error) error {
 	trace := logging.FromContext(ctx)
 	trace.Background(model.ID)
+	maxWait := turnPollMaxWait
+	if longBackground {
+		maxWait = turnPollLongMaxWait
+	}
+	pollCtx := ctx
+	cancelPoll := func() {}
+	if maxWait > 0 {
+		pollCtx, cancelPoll = context.WithTimeout(ctx, maxWait)
+	}
+	defer cancelPoll()
+
 	alreadyReleased := false
 	hasCtrl := false
 	restore := func() {}
@@ -129,12 +185,12 @@ func (c *Client) awaitTurn(ctx context.Context, state *ConversationState, decode
 		restore, alreadyReleased = ctrl()
 		hasCtrl = true
 	}
-	if alreadyReleased {
-		defer restore()
-	} else {
-		c.releaseRequest()
-		defer func() {
-			if hasCtrl {
+	if hasCtrl {
+		if alreadyReleased {
+			defer restore()
+		} else {
+			c.releaseRequest()
+			defer func() {
 				if ctx.Err() != nil {
 					return
 				}
@@ -144,42 +200,57 @@ func (c *Client) awaitTurn(ctx context.Context, state *ConversationState, decode
 					return
 				}
 				restore()
-				return
-			}
-			c.busy.Add(1)
-			_ = c.requestSlot.Acquire(context.Background(), 1)
-		}()
+			}()
+		}
 	}
 	session := state.Snapshot()
-	request, err := json.Marshal([]any{session.CID, 10, nil, 1, []any{0}, []any{4, 12}, nil, 1})
+	request, err := json.Marshal([]any{session.CID, 10, nil, 1, []any{0}, []any{4, 12}, nil, c.requestSource()})
 	if err != nil {
 		return err
 	}
-	ticker := time.NewTicker(turnPollInterval)
-	defer ticker.Stop()
+	timer := time.NewTimer(turnPollDelay(1, turnPollInterval))
+	defer timer.Stop()
+	const maxTurnTransportErrors = 12
 	started := time.Now()
 	missing := 0
+	transportErrors := 0
+	stalled := 0
+	lastFingerprint := ""
 	for polls := 1; ; polls++ {
+		if polls > 1 {
+			timer.Reset(turnPollDelay(polls, turnPollInterval))
+		}
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
+		case <-pollCtx.Done():
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return retryableProtocolError("background generation poll timed out before completion", pollCtx.Err())
+		case <-timer.C:
 		}
 		bootstrap, err := c.bootstrapSnapshot()
 		if err != nil {
 			return err
 		}
-		payload, err := c.batchExecute(ctx, bootstrap, batchRequest{
+		payload, err := c.batchExecute(pollCtx, bootstrap, batchRequest{
 			rpcID: "hNvQHb", payload: string(request), sourcePath: "/app/" + strings.TrimPrefix(session.CID, "c_"),
 			language: bootstrap.Language, extension: "[0]", mode: model.Mode, variant: model.Variant, level: level,
 		})
-		if err != nil && errors.Is(err, ErrTransport) && ctx.Err() == nil {
+		if err != nil && errors.Is(err, ErrTransport) && pollCtx.Err() == nil {
+			transportErrors++
+			if transportErrors >= maxTurnTransportErrors {
+				return err
+			}
 			trace.Stage("background generation poll network error; retrying next interval", "attempt", polls, "reason", err)
 			continue
 		}
 		if err != nil {
+			if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+				return retryableProtocolError("background generation poll timed out before completion", err)
+			}
 			return err
 		}
+		transportErrors = 0
 		turns, _ := arrayAt(payload, 0)
 		if !slices.ContainsFunc(turns, func(turn any) bool { rid, _ := stringAt(turn, 0, 1); return rid == session.RID }) {
 			if missing++; missing >= turnMissingPolls {
@@ -194,11 +265,28 @@ func (c *Client) awaitTurn(ctx context.Context, state *ConversationState, decode
 			}
 			candidate, _ := valueAt(turn, 3, 0, 0)
 			values, _ := candidate.([]any)
-			if phase, _ := intAt(candidate, 8, 0); Phase(phase) != PhaseComplete {
-				trace.Stage("polling background generation", "attempt", polls, "elapsed", time.Since(started).Truncate(time.Second))
+			phase, _ := intAt(candidate, 8, 0)
+			if Phase(phase) != PhaseComplete {
+				trace.Stage("polling background generation", "attempt", polls, "elapsed", time.Since(started).Truncate(time.Second), "phase", phase)
 				if progress != nil {
 					if err := progress(values); err != nil {
 						return err
+					}
+				}
+				if !longBackground {
+					// For normal chat recovery, exit immediately on terminal error phases (> PhaseComplete except PhaseToolComplete) or repeated stagnant polls.
+					if phase > int(PhaseComplete) && Phase(phase) != PhaseToolComplete {
+						return retryableProtocolError("upstream background reply terminated incomplete; stopping poll", nil)
+					}
+					fp := candidatePollFingerprint(values, phase)
+					if fp == lastFingerprint {
+						stalled++
+						if turnStallPolls > 0 && stalled >= turnStallPolls {
+							return retryableProtocolError("background generation poll stalled with no progress; stopping wait", nil)
+						}
+					} else {
+						lastFingerprint = fp
+						stalled = 1
 					}
 				}
 				break

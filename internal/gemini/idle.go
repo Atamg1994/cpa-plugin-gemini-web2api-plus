@@ -17,41 +17,66 @@ var upstreamIdleTimeout = 600 * time.Second
 // errUpstreamIdle indicates an upstream request had no I/O activity for too long.
 var errUpstreamIdle = errors.New("upstream connection idle timeout")
 
+// idleGuard synchronizes concurrent Reset and Close calls so a stopped AfterFunc timer cannot be re-armed.
+type idleGuard struct {
+	mu     sync.Mutex
+	closed bool
+	timer  *time.Timer
+	cancel context.CancelCauseFunc
+}
+
+func (g *idleGuard) reset(d time.Duration) {
+	g.mu.Lock()
+	if !g.closed {
+		g.timer.Reset(d)
+	}
+	g.mu.Unlock()
+}
+
+func (g *idleGuard) stop() {
+	g.mu.Lock()
+	if !g.closed {
+		g.closed = true
+		g.timer.Stop()
+		g.cancel(nil)
+	}
+	g.mu.Unlock()
+}
+
 // doIdle executes do and cancels the request if no data is sent or received for idle duration.
 func doIdle(do func(*http.Request) (*http.Response, error), req *http.Request, idle time.Duration) (*http.Response, error) {
 	ctx, cancel := context.WithCancelCause(req.Context())
-	timer := time.AfterFunc(idle, func() { cancel(errUpstreamIdle) })
+	guard := &idleGuard{
+		timer:  time.AfterFunc(idle, func() { cancel(errUpstreamIdle) }),
+		cancel: cancel,
+	}
 	req = req.WithContext(ctx)
 	if req.Body != nil && req.Body != http.NoBody {
-		req.Body = &idleReader{ReadCloser: req.Body, ctx: ctx, timer: timer, idle: idle}
+		req.Body = &idleReader{ReadCloser: req.Body, ctx: ctx, guard: guard, idle: idle}
 	}
 	resp, err := do(req)
 	if err != nil {
-		timer.Stop()
-		cancel(nil)
+		guard.stop()
 		return nil, idleError(ctx, idle, err)
 	}
-	timer.Reset(idle)
-	resp.Body = &idleReader{ReadCloser: resp.Body, ctx: ctx, timer: timer, idle: idle, done: func() {
-		timer.Stop()
-		cancel(nil)
-	}}
+	guard.reset(idle)
+	resp.Body = &idleReader{ReadCloser: resp.Body, ctx: ctx, guard: guard, idle: idle, stopOnClose: true}
 	return resp, nil
 }
 
-// idleReader wraps a request or response body to reset the timer on each read; done stops the timer when the response body closes.
+// idleReader wraps a request or response body to reset the timer on each read; stopOnClose stops the timer when closed.
 type idleReader struct {
 	io.ReadCloser
-	ctx   context.Context
-	timer *time.Timer
-	idle  time.Duration
-	done  func()
+	ctx         context.Context
+	guard       *idleGuard
+	idle        time.Duration
+	stopOnClose bool
 }
 
 func (r *idleReader) Read(p []byte) (int, error) {
 	n, err := r.ReadCloser.Read(p)
 	if n > 0 {
-		r.timer.Reset(r.idle)
+		r.guard.reset(r.idle)
 	}
 	if err != nil && err != io.EOF {
 		err = idleError(r.ctx, r.idle, err)
@@ -60,8 +85,8 @@ func (r *idleReader) Read(p []byte) (int, error) {
 }
 
 func (r *idleReader) Close() error {
-	if r.done != nil {
-		r.done()
+	if r.stopOnClose {
+		r.guard.stop()
 	}
 	return r.ReadCloser.Close()
 }

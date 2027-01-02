@@ -49,6 +49,14 @@ func misreportsTools(text string) bool {
 	return len([]rune(text)) <= toolRefusalMaxRunes && toolRefusalPredicate.MatchString(text) && toolRefusalTarget.MatchString(text)
 }
 
+// toolSuspiciousOpeningCue matches opening cues that may evolve into a tool-quota claim or refusal; clean openings release quickly to improve TTFT.
+var toolSuspiciousOpeningCue = regexp.MustCompile(`(?i)无法|不能|没法|没有办法|不具备|没有权限|无权|抱歉|对不起|很遗憾|额度|配额|上限|限额|次数|用尽|耗尽|剩余|\b(cannot|can't|can not|unable|no longer able|do not have|don't have|have no|sorry|apolog|unfortunately|limit|quota|budget|allowance|exhausted|used up|run out|ran out|maximum|max |reached|exceeded|no more|zero |0 remaining)\b|вичерпа|досягн|закінчи|використа|ліміт|кількіст|квот|исчерпа|достигн|законч|израсходова|лимит`)
+
+// suspiciousToolOpening reports whether the response opening contains potential tool-unavailability or quota-limit cues.
+func suspiciousToolOpening(text string) bool {
+	return toolSuspiciousOpeningCue.MatchString(text)
+}
+
 type toolCorrectionKind uint8
 
 const (

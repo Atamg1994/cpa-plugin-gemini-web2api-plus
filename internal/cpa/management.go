@@ -33,18 +33,38 @@ type rpcManagementRegistrationResponse struct {
 	Resources []pluginapi.ResourceRoute   `json:"resources,omitempty"`
 }
 
+const browserDetectionCacheTTL = 30 * time.Second
+
 func (p *Plugin) detectLoginBrowser(preferredOverride string) chromeauth.BrowserStatus {
 	cfg := p.Config()
 	preferred := strings.TrimSpace(preferredOverride)
 	if preferred == "" {
 		preferred = cfg.LoginBrowser
 	}
-	return chromeauth.DetectBrowserStatus(chromeauth.BrowserDetectionOptions{
+	opts := chromeauth.BrowserDetectionOptions{
 		Preferred:    preferred,
 		CamoufoxPath: cfg.CamoufoxPath,
 		ChromePath:   cfg.ChromePath,
 		DataDir:      cfg.DataDir,
-	})
+	}
+	now := time.Now()
+	p.browserCacheMu.Lock()
+	if p.browserCache != nil && p.browserCache.key == opts && now.Before(p.browserCache.expiresAt) {
+		status := p.browserCache.status
+		p.browserCacheMu.Unlock()
+		return status
+	}
+	p.browserCacheMu.Unlock()
+
+	status := chromeauth.DetectBrowserStatus(opts)
+	p.browserCacheMu.Lock()
+	p.browserCache = &browserCacheEntry{
+		key:       opts,
+		status:    status,
+		expiresAt: time.Now().Add(browserDetectionCacheTTL),
+	}
+	p.browserCacheMu.Unlock()
+	return status
 }
 
 func (p *Plugin) buildIsolatedLoginRequest(rt *app.PluginRuntime, proxy string, accountID string, preferredEngine string) chromeauth.IsolatedLoginRequest {
@@ -102,7 +122,7 @@ func (p *Plugin) handleCLIRun(raw []byte) (any, error) {
 	}
 
 	if flag, ok := req.TriggeredFlags["gemini-web2api-plus-login"]; ok && flag.Set && strings.EqualFold(flag.Value, "true") {
-		res, err := chromeauth.RunIncognitoLogin(p.ctx, p.buildIsolatedLoginRequest(rt, p.appCfg.ProxyURL, "", ""))
+		res, err := chromeauth.RunIncognitoLogin(p.baseContext(), p.buildIsolatedLoginRequest(rt, p.AppConfig().ProxyURL, "", ""))
 		if err != nil {
 			return pluginapi.CommandLineExecutionResponse{
 				ExitCode: 1,
@@ -143,33 +163,58 @@ func (p *Plugin) handleCLIRun(raw []byte) (any, error) {
 	return pluginapi.CommandLineExecutionResponse{ExitCode: 0}, nil
 }
 
-func (p *Plugin) handleManagementRegister() (any, error) {
+type rpcManagementRegisterRequest struct {
+	BasePath              string `json:"base_path"`
+	BasePathSnake         string `json:"basePath"`
+	ResourceBasePath      string `json:"resource_base_path"`
+	ResourceBasePathSnake string `json:"resourceBasePath"`
+}
+
+func (p *Plugin) handleManagementRegister(raw []byte) (any, error) {
+	if len(raw) > 0 {
+		var req rpcManagementRegisterRequest
+		if err := json.Unmarshal(raw, &req); err == nil {
+			basePath := strings.TrimSpace(req.BasePath)
+			if basePath == "" {
+				basePath = strings.TrimSpace(req.BasePathSnake)
+			}
+			resourceBasePath := strings.TrimSpace(req.ResourceBasePath)
+			if resourceBasePath == "" {
+				resourceBasePath = strings.TrimSpace(req.ResourceBasePathSnake)
+			}
+			p.setManagementPaths(basePath, resourceBasePath)
+		}
+	}
+	routePrefix := p.managementBasePath()
+	if !strings.HasSuffix(routePrefix, "/"+PluginID) {
+		routePrefix += "/" + PluginID
+	}
 	return rpcManagementRegistrationResponse{
 		Routes: []pluginapi.ManagementRoute{
-			{Method: http.MethodGet, Path: "/v0/management/gemini-web2api-plus/status", Description: "Get Gemini-Web2API runtime status, accounts, models, guest session, and cooldowns"},
-			{Method: http.MethodPost, Path: "/v0/management/gemini-web2api-plus/service/start", Description: "Start Gemini-Web2API generation service"},
-			{Method: http.MethodPost, Path: "/v0/management/gemini-web2api-plus/service/stop", Description: "Stop Gemini-Web2API generation service"},
-			{Method: http.MethodPost, Path: "/v0/management/gemini-web2api-plus/guest/relaunch", Description: "Start or relaunch anonymous Gemini Web guest session"},
-			{Method: http.MethodPost, Path: "/v0/management/gemini-web2api-plus/guest/stop", Description: "Stop anonymous Gemini Web guest session"},
-			{Method: http.MethodGet, Path: "/v0/management/gemini-web2api-plus/accounts", Description: "List Gemini-Web2API accounts"},
-			{Method: http.MethodPost, Path: "/v0/management/gemini-web2api-plus/accounts", Description: "Import Gemini-Web2API account from Cookie header, Netscape cookies.txt, or StorageState JSON"},
-			{Method: http.MethodPost, Path: "/v0/management/gemini-web2api-plus/accounts/login-browser", Description: "Launch isolated local browser (Camoufox if installed, else Chrome) to sign in to Google Gemini Web and auto-import account"},
-			{Method: http.MethodPost, Path: "/v0/management/gemini-web2api-plus/accounts/relogin", Description: "Re-authenticate an existing Gemini-Web2API account via isolated local browser (Camoufox if installed, else Chrome)"},
-			{Method: http.MethodPost, Path: "/v0/management/gemini-web2api-plus/accounts/refresh", Description: "Verify and refresh an account's model catalog and usage quota"},
-			{Method: http.MethodPost, Path: "/v0/management/gemini-web2api-plus/accounts/update", Description: "Update account settings (enabled, proxy)"},
-			{Method: http.MethodPost, Path: "/v0/management/gemini-web2api-plus/accounts/delete", Description: "Delete an account"},
-			{Method: http.MethodPost, Path: "/v0/management/gemini-web2api-plus/accounts/sync-auth", Description: "Sync all Gemini-Web2API accounts to CLIProxyAPI auths/ directory"},
-			{Method: http.MethodPost, Path: "/v0/management/gemini-web2api-plus/accounts/usage-refresh", Description: "Refresh official 5h/weekly usage quotas across all ready accounts"},
-			{Method: http.MethodPost, Path: "/v0/management/gemini-web2api-plus/proxies/probe", Description: "Probe connectivity, latency, exit IP, and /sorry status for a proxy or account"},
-			{Method: http.MethodPost, Path: "/v0/management/gemini-web2api-plus/cooldowns/clear", Description: "Clear account cooldowns"},
-			{Method: http.MethodGet, Path: "/v0/management/gemini-web2api-plus/stats", Description: "Get 24h request statistics and recent request records from SQLite store"},
-			{Method: http.MethodGet, Path: "/v0/management/gemini-web2api-plus/request-detail", Description: "Get captured request/response body and logs for a specific request ID"},
-			{Method: http.MethodGet, Path: "/v0/management/gemini-web2api-plus/request-download", Description: "Download captured request/response body or logs as a .txt file"},
-			{Method: http.MethodPost, Path: "/v0/management/gemini-web2api-plus/mcp", Description: "Embedded Gemini-Web2API MCP Streamable HTTP endpoint (JSON-RPC POST)"},
-			{Method: http.MethodGet, Path: "/v0/management/gemini-web2api-plus/mcp", Description: "Embedded Gemini-Web2API MCP Streamable HTTP endpoint (GET)"},
-			{Method: http.MethodDelete, Path: "/v0/management/gemini-web2api-plus/mcp", Description: "Embedded Gemini-Web2API MCP Streamable HTTP endpoint (DELETE)"},
-			{Method: http.MethodGet, Path: "/v0/management/gemini-web2api-plus/models", Description: "List discovered Gemini Web models"},
-			{Method: http.MethodGet, Path: "/v0/management/gemini-web2api-plus/logs", Description: "List recent Gemini-Web2API logs"},
+			{Method: http.MethodGet, Path: routePrefix + "/status", Description: "Get Gemini-Web2API Plus runtime status, accounts, models, guest session, and cooldowns"},
+			{Method: http.MethodPost, Path: routePrefix + "/service/start", Description: "Start Gemini-Web2API Plus generation service"},
+			{Method: http.MethodPost, Path: routePrefix + "/service/stop", Description: "Stop Gemini-Web2API Plus generation service"},
+			{Method: http.MethodPost, Path: routePrefix + "/guest/relaunch", Description: "Start or relaunch anonymous Gemini Web guest session"},
+			{Method: http.MethodPost, Path: routePrefix + "/guest/stop", Description: "Stop anonymous Gemini Web guest session"},
+			{Method: http.MethodGet, Path: routePrefix + "/accounts", Description: "List Gemini-Web2API Plus accounts"},
+			{Method: http.MethodPost, Path: routePrefix + "/accounts", Description: "Import Gemini-Web2API Plus account from Cookie header, Netscape cookies.txt, or StorageState JSON"},
+			{Method: http.MethodPost, Path: routePrefix + "/accounts/login-browser", Description: "Launch isolated local browser (Camoufox if installed, else Chrome) to sign in to Google Gemini Web and auto-import account"},
+			{Method: http.MethodPost, Path: routePrefix + "/accounts/relogin", Description: "Re-authenticate an existing Gemini-Web2API Plus account via isolated local browser (Camoufox if installed, else Chrome)"},
+			{Method: http.MethodPost, Path: routePrefix + "/accounts/refresh", Description: "Verify and refresh an account's model catalog and usage quota"},
+			{Method: http.MethodPost, Path: routePrefix + "/accounts/update", Description: "Update account settings (enabled, proxy)"},
+			{Method: http.MethodPost, Path: routePrefix + "/accounts/delete", Description: "Delete an account"},
+			{Method: http.MethodPost, Path: routePrefix + "/accounts/sync-auth", Description: "Sync all Gemini-Web2API Plus accounts to CLIProxyAPI auths/ directory"},
+			{Method: http.MethodPost, Path: routePrefix + "/accounts/usage-refresh", Description: "Refresh official 5h/weekly usage quotas across all ready accounts"},
+			{Method: http.MethodPost, Path: routePrefix + "/proxies/probe", Description: "Probe connectivity, latency, exit IP, and /sorry status for a proxy or account"},
+			{Method: http.MethodPost, Path: routePrefix + "/cooldowns/clear", Description: "Clear account cooldowns"},
+			{Method: http.MethodGet, Path: routePrefix + "/stats", Description: "Get 24h request statistics and recent request records from SQLite store"},
+			{Method: http.MethodGet, Path: routePrefix + "/request-detail", Description: "Get captured request/response body and logs for a specific request ID"},
+			{Method: http.MethodGet, Path: routePrefix + "/request-download", Description: "Download captured request/response body or logs as a .txt file"},
+			{Method: http.MethodPost, Path: routePrefix + "/mcp", Description: "Embedded Gemini-Web2API MCP Streamable HTTP endpoint (JSON-RPC POST)"},
+			{Method: http.MethodGet, Path: routePrefix + "/mcp", Description: "Embedded Gemini-Web2API MCP Streamable HTTP endpoint (GET)"},
+			{Method: http.MethodDelete, Path: routePrefix + "/mcp", Description: "Embedded Gemini-Web2API MCP Streamable HTTP endpoint (DELETE)"},
+			{Method: http.MethodGet, Path: routePrefix + "/models", Description: "List discovered Gemini Web models"},
+			{Method: http.MethodGet, Path: routePrefix + "/logs", Description: "List recent Gemini-Web2API logs"},
 		},
 		Resources: []pluginapi.ResourceRoute{
 			{
@@ -179,6 +224,81 @@ func (p *Plugin) handleManagementRegister() (any, error) {
 			},
 		},
 	}, nil
+}
+
+func hasPathPrefix(path, prefix string) bool {
+	if prefix == "" {
+		return false
+	}
+	return path == prefix || strings.HasPrefix(path, prefix+"/")
+}
+
+func isPluginResourcePath(method, rawPath, resourceBasePath string) bool {
+	if method != http.MethodGet && method != http.MethodHead {
+		return false
+	}
+	path := normalizeRoutePrefix(rawPath)
+	if path == "" {
+		return true
+	}
+	if path == "/accounts" || path == "/webui" || path == "/" {
+		return true
+	}
+	if hasPathPrefix(path, normalizeRoutePrefix(resourceBasePath)) {
+		return true
+	}
+	if idx := strings.Index(path, "/resource/plugins/"+PluginID); idx >= 0 {
+		rest := path[idx+len("/resource/plugins/"+PluginID):]
+		return rest == "" || strings.HasPrefix(rest, "/")
+	}
+	return false
+}
+
+func normalizeManagementSubpath(rawPath, basePath string) string {
+	path := normalizeRoutePrefix(rawPath)
+	if path == "" {
+		return "/"
+	}
+	pluginSuffix := "/" + PluginID
+	if base := normalizeRoutePrefix(basePath); base != "" && hasPathPrefix(path, base+pluginSuffix) {
+		rest := strings.TrimPrefix(path, base+pluginSuffix)
+		if rest == "" {
+			return "/"
+		}
+		return rest
+	}
+	if hasPathPrefix(path, defaultManagementBasePath+pluginSuffix) {
+		rest := strings.TrimPrefix(path, defaultManagementBasePath+pluginSuffix)
+		if rest == "" {
+			return "/"
+		}
+		return rest
+	}
+	if hasPathPrefix(path, "/v8/management/plugin-routes"+pluginSuffix) {
+		rest := strings.TrimPrefix(path, "/v8/management/plugin-routes"+pluginSuffix)
+		if rest == "" {
+			return "/"
+		}
+		return rest
+	}
+	if hasPathPrefix(path, "/v8/management"+pluginSuffix) {
+		rest := strings.TrimPrefix(path, "/v8/management"+pluginSuffix)
+		if rest == "" {
+			return "/"
+		}
+		return rest
+	}
+	if idx := strings.Index(path, pluginSuffix+"/"); idx >= 0 {
+		return path[idx+len(pluginSuffix):]
+	}
+	if hasPathPrefix(path, pluginSuffix) {
+		rest := strings.TrimPrefix(path, pluginSuffix)
+		if rest == "" {
+			return "/"
+		}
+		return rest
+	}
+	return path
 }
 
 type adminAccountView struct {
@@ -228,7 +348,7 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 	}
 
 	// Serve static Web Resource UI only
-	if path == "/accounts" || path == "/webui" || path == "/" || strings.HasPrefix(path, "/v0/resource/plugins/gemini-web2api-plus") {
+	if isPluginResourcePath(method, path, p.resourceBasePathValue()) {
 		return pluginapi.ManagementResponse{
 			StatusCode: http.StatusOK,
 			Headers: http.Header{
@@ -238,59 +358,58 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 			Body: []byte(webUIDashboardHTML),
 		}, nil
 	}
-	if strings.HasPrefix(path, "/gemini-web2api-plus/") {
-		path = "/v0/management" + path
-	}
+	subpath := normalizeManagementSubpath(path, p.managementBasePath())
 
-	// Allow runtime access even when serviceStopped is true for management routes
-	p.mu.RLock()
-	rt := p.runtime
-	p.mu.RUnlock()
-	if rt == nil {
-		var err error
-		wasStopped := p.serviceStopped.Swap(false)
-		rt, err = p.Runtime()
-		if wasStopped {
-			p.serviceStopped.Store(true)
-		}
-		if err != nil {
-			return jsonManagementResponse(http.StatusInternalServerError, map[string]any{
-				"error": err.Error(),
-			}), nil
-		}
+	// Allow runtime access even when serviceStopped is true without toggling serviceStopped
+	// or auto-starting background account/guest workers while stopped.
+	rt, err := p.ensureRuntime(true)
+	if err != nil {
+		return jsonManagementResponse(http.StatusInternalServerError, map[string]any{
+			"error": err.Error(),
+		}), nil
 	}
 
 	switch {
-	case method == http.MethodGet && path == "/v0/management/gemini-web2api-plus/status":
+	case method == http.MethodGet && subpath == "/status":
 		return p.buildStatusManagementResponse(rt), nil
 
-	case method == http.MethodPost && path == "/v0/management/gemini-web2api-plus/service/start":
+	case method == http.MethodPost && subpath == "/service/start":
 		p.serviceStopped.Store(false)
-		go rt.StartBackground(boolOrDefault(p.Config().GuestEnabled, true))
+		guestEnabled := boolOrDefault(p.Config().GuestEnabled, true)
+		go func() {
+			rt.StartBackground(guestEnabled)
+			if rt.Accounts != nil {
+				rt.Accounts.Resume(guestEnabled)
+			}
+		}()
 		if boolOrDefault(p.Config().SyncAuthFiles, true) {
 			p.setHostAuthFilesDisabled(rt, false)
 		}
 		return p.buildStatusManagementResponse(rt), nil
 
-	case method == http.MethodPost && path == "/v0/management/gemini-web2api-plus/service/stop":
+	case method == http.MethodPost && subpath == "/service/stop":
 		p.serviceStopped.Store(true)
+		if rt.Accounts != nil {
+			rt.Accounts.Pause()
+		}
 		if boolOrDefault(p.Config().SyncAuthFiles, true) {
 			p.setHostAuthFilesDisabled(rt, true)
 		}
 		return p.buildStatusManagementResponse(rt), nil
 
-	case method == http.MethodPost && path == "/v0/management/gemini-web2api-plus/guest/relaunch":
+	case method == http.MethodPost && subpath == "/guest/relaunch":
 		rt.Accounts.RelaunchGuest()
 		return p.buildStatusManagementResponse(rt), nil
 
-	case method == http.MethodPost && path == "/v0/management/gemini-web2api-plus/guest/stop":
+	case method == http.MethodPost && subpath == "/guest/stop":
 		rt.Accounts.StopGuest()
 		return p.buildStatusManagementResponse(rt), nil
-	case method == http.MethodGet && path == "/v0/management/gemini-web2api-plus/accounts":
+
+	case method == http.MethodGet && subpath == "/accounts":
 		views, _ := p.buildAccountsAndCooldowns(rt)
 		return jsonManagementResponse(http.StatusOK, map[string]any{"accounts": views}), nil
 
-	case method == http.MethodPost && path == "/v0/management/gemini-web2api-plus/accounts/login-browser":
+	case method == http.MethodPost && subpath == "/accounts/login-browser":
 		if !p.chromeLogin.TryLock() {
 			return jsonManagementResponse(http.StatusConflict, map[string]any{"error": "An isolated browser login window is already open; finish signing in or close it and try again"}), nil
 		}
@@ -303,11 +422,17 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		if len(req.Body) > 0 {
 			_ = json.Unmarshal(req.Body, &body)
 		}
-		proxy := strings.TrimSpace(body.Proxy)
-		if proxy == "" {
-			proxy = p.appCfg.ProxyURL
+		proxy, _ := resolveSubmittedProxy(rt, body.AccountID, body.Proxy)
+		if proxy == "" || isRedactedProxyString(proxy) {
+			if realProxy, src, ok := rt.Pool.AccountProxy(body.AccountID); ok && realProxy != "" && src != "direct" {
+				proxy = realProxy
+			} else if _, st, rErr := rt.ReadAccountStorageState(body.AccountID); rErr == nil && st != nil && st.Metadata.Proxy != "" {
+				proxy = st.Metadata.Proxy
+			} else {
+				proxy = p.AppConfig().ProxyURL
+			}
 		}
-		res, err := chromeauth.RunIncognitoLogin(p.ctx, p.buildIsolatedLoginRequest(rt, proxy, body.AccountID, body.Browser))
+		res, err := chromeauth.RunIncognitoLogin(p.baseContext(), p.buildIsolatedLoginRequest(rt, proxy, body.AccountID, body.Browser))
 		if err != nil {
 			return jsonManagementResponse(http.StatusBadRequest, map[string]any{"error": err.Error()}), nil
 		}
@@ -320,6 +445,9 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 			return jsonManagementResponse(http.StatusBadRequest, map[string]any{"error": err.Error()}), nil
 		}
 		p.serviceStopped.Store(false)
+		if rt.Accounts != nil {
+			rt.Accounts.Resume(boolOrDefault(p.Config().GuestEnabled, true))
+		}
 		_ = p.SyncAccountIDToHostAuth(req.HostCallbackID, importedID)
 		return jsonManagementResponse(http.StatusCreated, map[string]any{
 			"account": map[string]any{
@@ -333,10 +461,11 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 				"fallback_reason":     res.FallbackReason,
 				"fingerprint_applied": res.FingerprintApplied,
 				"fingerprint_reused":  res.FingerprintReused,
+				"profile_reused":      res.ProfileReused,
 			},
 		}), nil
 
-	case method == http.MethodPost && path == "/v0/management/gemini-web2api-plus/accounts/relogin":
+	case method == http.MethodPost && subpath == "/accounts/relogin":
 		if !p.chromeLogin.TryLock() {
 			return jsonManagementResponse(http.StatusConflict, map[string]any{"error": "An isolated browser login window is already open; finish signing in or close it and try again"}), nil
 		}
@@ -350,13 +479,15 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 			_ = json.Unmarshal(req.Body, &body)
 		}
 		targetAccountID := strings.TrimSpace(body.AccountID)
-		explicitProxy := strings.TrimSpace(body.Proxy)
-		if strings.Contains(explicitProxy, "*****") {
+		explicitProxy, unchanged := resolveSubmittedProxy(rt, targetAccountID, body.Proxy)
+		if isRedactedProxyString(explicitProxy) {
 			explicitProxy = ""
 		}
 		loginProxy := explicitProxy
 		if loginProxy == "" && targetAccountID != "" {
-			if _, existingState, readErr := rt.ReadAccountStorageState(targetAccountID); readErr == nil && existingState != nil {
+			if realProxy, src, ok := rt.Pool.AccountProxy(targetAccountID); ok && realProxy != "" && src != "direct" {
+				loginProxy = realProxy
+			} else if _, existingState, readErr := rt.ReadAccountStorageState(targetAccountID); readErr == nil && existingState != nil {
 				savedProxy := strings.TrimSpace(existingState.Metadata.Proxy)
 				if !strings.EqualFold(savedProxy, "direct") {
 					loginProxy = savedProxy
@@ -364,17 +495,17 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 			}
 		}
 		if loginProxy == "" {
-			loginProxy = p.appCfg.ProxyURL
+			loginProxy = p.AppConfig().ProxyURL
 		}
 		if strings.EqualFold(loginProxy, "direct") {
 			loginProxy = ""
 		}
-		res, err := chromeauth.RunIncognitoLogin(p.ctx, p.buildIsolatedLoginRequest(rt, loginProxy, targetAccountID, body.Browser))
+		res, err := chromeauth.RunIncognitoLogin(p.baseContext(), p.buildIsolatedLoginRequest(rt, loginProxy, targetAccountID, body.Browser))
 		if err != nil {
 			return jsonManagementResponse(http.StatusBadRequest, map[string]any{"error": err.Error()}), nil
 		}
 		// Preserve existing account proxy/disabled metadata via auth.Inherit unless an explicit new proxy was provided.
-		if explicitProxy == "" {
+		if explicitProxy == "" || unchanged {
 			res.StorageState.Metadata.Proxy = ""
 		} else {
 			res.StorageState.Metadata.Proxy = explicitProxy
@@ -390,6 +521,9 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		_ = rt.Pool.ClearCooldown(importedID, "")
 		p.notifyHostCooldownReset(req.HostCallbackID, "", importedID, "")
 		p.serviceStopped.Store(false)
+		if rt.Accounts != nil {
+			rt.Accounts.Resume(boolOrDefault(p.Config().GuestEnabled, true))
+		}
 		_ = p.SyncAccountIDToHostAuth(req.HostCallbackID, importedID)
 		return jsonManagementResponse(http.StatusOK, map[string]any{
 			"account": map[string]any{
@@ -403,10 +537,11 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 				"fallback_reason":     res.FallbackReason,
 				"fingerprint_applied": res.FingerprintApplied,
 				"fingerprint_reused":  res.FingerprintReused,
+				"profile_reused":      res.ProfileReused,
 			},
 		}), nil
 
-	case method == http.MethodPost && path == "/v0/management/gemini-web2api-plus/accounts":
+	case method == http.MethodPost && subpath == "/accounts":
 		var body struct {
 			Label        string             `json:"label"`
 			Email        string             `json:"email"`
@@ -440,7 +575,7 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 			rawState, _ := json.MarshalIndent(st, "", "  ")
 			importedID, err = rt.Accounts.ImportState(rawState)
 		} else if strings.TrimSpace(body.Cookies) != "" {
-			importedID, err = rt.Accounts.ImportCookie(p.ctx, body.Cookies, accID, strings.TrimSpace(body.Proxy), body.AuthUser)
+			importedID, err = rt.Accounts.ImportCookie(p.baseContext(), body.Cookies, accID, strings.TrimSpace(body.Proxy), body.AuthUser)
 		} else {
 			return jsonManagementResponse(http.StatusBadRequest, map[string]any{"error": "cookies or storage_state is required"}), nil
 		}
@@ -450,12 +585,15 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		_ = rt.Pool.ClearCooldown(importedID, "")
 		p.notifyHostCooldownReset(req.HostCallbackID, "", importedID, "")
 		p.serviceStopped.Store(false)
+		if rt.Accounts != nil {
+			rt.Accounts.Resume(boolOrDefault(p.Config().GuestEnabled, true))
+		}
 		_ = p.SyncAccountIDToHostAuth(req.HostCallbackID, importedID)
 		return jsonManagementResponse(http.StatusCreated, map[string]any{
 			"account": map[string]any{"id": importedID},
 		}), nil
 
-	case method == http.MethodPost && path == "/v0/management/gemini-web2api-plus/accounts/refresh":
+	case method == http.MethodPost && subpath == "/accounts/refresh":
 		var body struct {
 			AccountID string `json:"account_id"`
 		}
@@ -471,7 +609,7 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		models := p.collectCatalogModelsForAccount(accID)
 		return jsonManagementResponse(http.StatusOK, map[string]any{"models_count": len(models), "models": models}), nil
 
-	case method == http.MethodPost && path == "/v0/management/gemini-web2api-plus/accounts/update":
+	case method == http.MethodPost && subpath == "/accounts/update":
 		var body struct {
 			AccountID string  `json:"account_id"`
 			Enabled   *bool   `json:"enabled"`
@@ -485,8 +623,14 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 			return jsonManagementResponse(http.StatusBadRequest, map[string]any{"error": "account_id is required"}), nil
 		}
 		if body.Proxy != nil {
-			if err := rt.Accounts.SetProxy(accID, strings.TrimSpace(*body.Proxy)); err != nil {
-				return jsonManagementResponse(http.StatusBadRequest, map[string]any{"error": err.Error()}), nil
+			resolvedProxy, unchanged := resolveSubmittedProxy(rt, accID, *body.Proxy)
+			if !unchanged {
+				if isRedactedProxyString(resolvedProxy) {
+					return jsonManagementResponse(http.StatusBadRequest, map[string]any{"error": "Detected redacted proxy password (xxxxx); enter the complete proxy password or leave blank to use the proxy pool"}), nil
+				}
+				if err := rt.Accounts.SetProxy(accID, resolvedProxy); err != nil {
+					return jsonManagementResponse(http.StatusBadRequest, map[string]any{"error": err.Error()}), nil
+				}
 			}
 		}
 		if body.Enabled != nil {
@@ -497,7 +641,7 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		_ = p.SyncAccountIDToHostAuth(req.HostCallbackID, accID)
 		return jsonManagementResponse(http.StatusOK, map[string]any{"account": map[string]any{"id": accID}}), nil
 
-	case method == http.MethodPost && path == "/v0/management/gemini-web2api-plus/accounts/delete":
+	case method == http.MethodPost && subpath == "/accounts/delete":
 		var body struct {
 			AccountID string `json:"account_id"`
 		}
@@ -511,7 +655,7 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		p.RemoveAccountFromHostAuth(accID)
 		return jsonManagementResponse(http.StatusOK, map[string]any{"deleted": accID}), nil
 
-	case method == http.MethodPost && path == "/v0/management/gemini-web2api-plus/accounts/sync-auth":
+	case method == http.MethodPost && subpath == "/accounts/sync-auth":
 		poolStatus := rt.Pool.Status()
 		synced := 0
 		var syncErrors []string
@@ -527,7 +671,7 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 			"errors": syncErrors,
 		}), nil
 
-	case method == http.MethodPost && path == "/v0/management/gemini-web2api-plus/cooldowns/clear":
+	case method == http.MethodPost && subpath == "/cooldowns/clear":
 		var body struct {
 			AccountID string `json:"account_id"`
 			Scope     string `json:"scope"`
@@ -556,7 +700,7 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		p.notifyHostCooldownReset(req.HostCallbackID, "", accountID, scope)
 		return jsonManagementResponse(http.StatusOK, map[string]any{"cleared": true, "account_id": accountID}), nil
 
-	case method == http.MethodPost && path == "/v0/management/gemini-web2api-plus/accounts/usage-refresh":
+	case method == http.MethodPost && subpath == "/accounts/usage-refresh":
 		refreshCtx, cancel := context.WithTimeout(p.ctx, 15*time.Second)
 		defer cancel()
 		usage := rt.Pool.Usage(refreshCtx, true)
@@ -564,7 +708,7 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 			"usage": usage,
 		}), nil
 
-	case method == http.MethodPost && path == "/v0/management/gemini-web2api-plus/proxies/probe":
+	case method == http.MethodPost && subpath == "/proxies/probe":
 		var body struct {
 			AccountID string `json:"account_id"`
 			Proxy     string `json:"proxy"`
@@ -619,10 +763,10 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 			"captcha":    false,
 		}), nil
 
-	case method == http.MethodGet && path == "/v0/management/gemini-web2api-plus/stats":
+	case method == http.MethodGet && subpath == "/stats":
 		return p.buildStatsManagementResponse(rt), nil
 
-	case method == http.MethodGet && path == "/v0/management/gemini-web2api-plus/request-detail":
+	case method == http.MethodGet && subpath == "/request-detail":
 		reqID := ""
 		if parsed, err := url.Parse(rawPath); err == nil {
 			reqID = strings.TrimSpace(parsed.Query().Get("id"))
@@ -634,7 +778,7 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		}
 		return p.buildRequestDetailResponse(rt, reqID), nil
 
-	case method == http.MethodGet && path == "/v0/management/gemini-web2api-plus/request-download":
+	case method == http.MethodGet && subpath == "/request-download":
 		reqID, part := "", "response"
 		if parsed, err := url.Parse(rawPath); err == nil {
 			reqID = strings.TrimSpace(parsed.Query().Get("id"))
@@ -652,14 +796,14 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		}
 		return p.buildRequestDownloadResponse(rt, reqID, part), nil
 
-	case path == "/v0/management/gemini-web2api-plus/mcp":
+	case subpath == "/mcp":
 		if p.serviceStopped.Load() {
 			return jsonManagementResponse(http.StatusServiceUnavailable, map[string]any{
 				"jsonrpc": "2.0",
 				"error":   map[string]any{"code": -32000, "message": "gemini-web2api-plus service is stopped"},
 			}), nil
 		}
-		mcpReq, err := http.NewRequestWithContext(p.ctx, method, "http://gemini-web2api-plus.local/mcp", bytes.NewReader(req.Body))
+		mcpReq, err := http.NewRequestWithContext(p.baseContext(), method, "http://gemini-web2api-plus.local/mcp", bytes.NewReader(req.Body))
 		if err != nil {
 			return jsonManagementResponse(http.StatusInternalServerError, map[string]any{"error": err.Error()}), nil
 		}
@@ -684,11 +828,11 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 			Body:       rec.Body.Bytes(),
 		}, nil
 
-	case method == http.MethodGet && path == "/v0/management/gemini-web2api-plus/models":
+	case method == http.MethodGet && subpath == "/models":
 		models := p.collectCatalogModelsForAccount("")
 		return jsonManagementResponse(http.StatusOK, map[string]any{"models": models}), nil
 
-	case method == http.MethodGet && path == "/v0/management/gemini-web2api-plus/logs":
+	case method == http.MethodGet && subpath == "/logs":
 		logs, _, cancel := logging.Subscribe(500)
 		cancel()
 		return jsonManagementResponse(http.StatusOK, map[string]any{"logs": logs}), nil
@@ -709,6 +853,26 @@ func redactProxyURLString(raw string) string {
 		return trimmed
 	}
 	return parsed.Redacted()
+}
+
+// resolveSubmittedProxy recognizes redacted proxy strings echoed by the UI so masked passwords (xxxxx)
+// do not overwrite existing fixed proxies or pool bindings.
+func resolveSubmittedProxy(rt *app.PluginRuntime, accountID string, submitted string) (proxy string, unchanged bool) {
+	trimmed := strings.TrimSpace(submitted)
+	if trimmed == "" || rt == nil || strings.TrimSpace(accountID) == "" {
+		return trimmed, false
+	}
+	if _, st, err := rt.ReadAccountStorageState(accountID); err == nil && st != nil && st.Metadata.Proxy != "" {
+		if trimmed == st.Metadata.Proxy || trimmed == redactProxyURLString(st.Metadata.Proxy) {
+			return st.Metadata.Proxy, true
+		}
+	}
+	if realProxy, src, ok := rt.Pool.AccountProxy(accountID); ok && realProxy != "" && src != "direct" {
+		if trimmed == redactProxyURLString(realProxy) {
+			return realProxy, true
+		}
+	}
+	return trimmed, false
 }
 
 func (p *Plugin) buildAccountsAndCooldowns(rt *app.PluginRuntime) ([]adminAccountView, []adminCooldownItemView) {
@@ -805,7 +969,7 @@ func (p *Plugin) buildStatusManagementResponse(rt *app.PluginRuntime) pluginapi.
 	var reqSummary *requestdb.UsageStats
 	if rt.Store != nil {
 		now := time.Now()
-		statsCtx, cancel := context.WithTimeout(p.ctx, 2*time.Second)
+		statsCtx, cancel := context.WithTimeout(p.baseContext(), 2*time.Second)
 		if report, err := rt.Store.Usage(statsCtx, requestdb.UsageQuery{
 			From:     now.Add(-24 * time.Hour),
 			To:       now,
@@ -819,17 +983,30 @@ func (p *Plugin) buildStatusManagementResponse(rt *app.PluginRuntime) pluginapi.
 	}
 
 	mcpEndpoint, mcpListening, mcpErr := p.mcpSrv.Status()
+	pluginCfg := p.Config()
+	appCfg := p.AppConfig()
+	var residentStatus any
+	if rt != nil && rt.Accounts != nil {
+		residentStatus = rt.Accounts.ResidentStatus()
+	}
 
 	return jsonManagementResponse(http.StatusOK, map[string]any{
 		"status": map[string]any{
-			"state":            stateStr,
-			"running":          !isStopped,
-			"ready":            poolStatus.Ready() && !isStopped,
-			"guest_state":      guestState,
-			"routing_strategy": p.appCfg.RoutingStrategy,
-			"mcp_endpoint":     mcpEndpoint,
-			"mcp_listening":    mcpListening,
-			"mcp_error":        mcpErr,
+			"state":                    stateStr,
+			"running":                  !isStopped,
+			"ready":                    poolStatus.Ready() && !isStopped,
+			"guest_state":              guestState,
+			"routing_strategy":         appCfg.RoutingStrategy,
+			"client_profile":           appCfg.ClientProfile,
+			"resident_worker":          appCfg.ResidentWorker,
+			"warm_workers":             appCfg.WarmWorkers,
+			"max_active_workers":       appCfg.MaxActiveWorkers,
+			"warm_startup_concurrency": appCfg.WarmStartupConcurrency,
+			"waa_shards":               appCfg.WAAShards,
+			"resident_browser":         appCfg.ResidentBrowser,
+			"mcp_endpoint":             mcpEndpoint,
+			"mcp_listening":            mcpListening,
+			"mcp_error":                mcpErr,
 			"accounts": map[string]any{
 				"total":         poolStatus.Total,
 				"ready":         poolStatus.Available,
@@ -840,15 +1017,17 @@ func (p *Plugin) buildStatusManagementResponse(rt *app.PluginRuntime) pluginapi.
 				"unavailable":   poolStatus.Unavailable,
 				"disabled":      poolStatus.Disabled,
 			},
+			"resident": residentStatus,
 		},
-		"accounts":         accounts,
-		"guest":            poolStatus.Guest,
-		"cooldowns":        cooldowns,
-		"request_stats":    reqSummary,
-		"active_requests":  logging.ActiveRequests(),
+		"resident": residentStatus,
+		"accounts":           accounts,
+		"guest":              poolStatus.Guest,
+		"cooldowns":          cooldowns,
+		"request_stats":      reqSummary,
+		"active_requests":    logging.ActiveRequests(),
 		"models_count":       len(models),
-		"data_dir":           p.pluginCfg.DataDir,
-		"accounts_dir":       p.pluginCfg.AccountsDir,
+		"data_dir":           pluginCfg.DataDir,
+		"accounts_dir":       pluginCfg.AccountsDir,
 		"camoufox_available": browserStatus.CamoufoxAvailable,
 		"camoufox_binary":    browserStatus.CamoufoxBinary,
 		"camoufox_version":   browserStatus.CamoufoxVersion,

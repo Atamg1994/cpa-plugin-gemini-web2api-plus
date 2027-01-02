@@ -19,6 +19,9 @@ import (
 // geminiCacheTTL is the default explicit cache TTL when neither ttl nor expireTime is specified, matching the Gemini API default of 1 hour
 const geminiCacheTTL = time.Hour
 
+// maxGeminiCaches caps in-memory explicit cache entries, evicting soonest-to-expire entries first.
+const maxGeminiCaches = 256
+
 // geminiCache holds an explicit cache: cached system instruction, contents, tools, and resource metadata
 type geminiCache struct {
 	name        string
@@ -206,6 +209,19 @@ func GeminiCacheCreateHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 		}
 		geminiCaches.Lock()
 		maps.DeleteFunc(geminiCaches.items, func(_ string, item *geminiCache) bool { return !now.Before(item.expires) })
+		for len(geminiCaches.items) >= maxGeminiCaches {
+			var oldestKey string
+			var oldestExp time.Time
+			for k, item := range geminiCaches.items {
+				if oldestKey == "" || item.expires.Before(oldestExp) {
+					oldestKey, oldestExp = k, item.expires
+				}
+			}
+			if oldestKey == "" {
+				break
+			}
+			delete(geminiCaches.items, oldestKey)
+		}
 		geminiCaches.items[cache.name] = cache
 		object := cache.object()
 		geminiCaches.Unlock()

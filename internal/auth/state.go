@@ -250,20 +250,30 @@ func (f *File) Metadata() Metadata {
 	return f.state.Metadata
 }
 
-// SetDisabled updates the account's disabled flag and writes it back to disk.
+// SetDisabled updates the account's disabled flag and writes it back to disk, restoring in-memory state on write failure.
 func (f *File) SetDisabled(disabled bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	prev := f.state.Metadata.Disabled
 	f.state.Metadata.Disabled = disabled
-	return f.writeLocked()
+	if err := f.writeLocked(); err != nil {
+		f.state.Metadata.Disabled = prev
+		return err
+	}
+	return nil
 }
 
-// SetProxy updates the account's fixed proxy and writes it back to disk; empty assigns from the proxy pool, "direct" connects directly.
+// SetProxy updates the account's fixed proxy and writes it back to disk; empty assigns from the proxy pool, "direct" connects directly; restores in-memory state on write failure.
 func (f *File) SetProxy(proxy string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	prev := f.state.Metadata.Proxy
 	f.state.Metadata.Proxy = strings.TrimSpace(proxy)
-	return f.writeLocked()
+	if err := f.writeLocked(); err != nil {
+		f.state.Metadata.Proxy = prev
+		return err
+	}
+	return nil
 }
 
 // SetOAuthAndBound updates OAuth renewal material, DBSC bound session, and source profile, then writes them back.

@@ -28,6 +28,8 @@ type AccountSource struct {
 	AuthUser int
 	// Chrome is the pinned Chrome major version for the account; 0 selects the latest version in the pool.
 	Chrome int
+	// ClientProfile selects the upstream request identity ("web" or "desktop"); empty defaults to "web".
+	ClientProfile string
 	// Save is called serially under the client's save lock, receiving the latest cookie snapshot taken after acquiring the lock.
 	Save    func([]Cookie) error
 	Refresh func(context.Context) ([]Cookie, error)

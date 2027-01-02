@@ -75,6 +75,8 @@ type IsolatedLoginResult struct {
 	FingerprintPath    string
 	FingerprintReused  bool
 	FingerprintApplied bool
+	ProfileDir         string
+	ProfileReused      bool
 }
 
 // FindLocalChromeBinary locates an installed Chrome / Chromium / Edge / Brave executable on the host.
@@ -435,6 +437,7 @@ func runChromeIncognitoLogin(ctx context.Context, req IsolatedLoginRequest, chro
 		storagePath = filepath.Join(req.OutputDir, accountID, storageFileName)
 		state.Metadata = auth.Inherit(storagePath, state.Metadata)
 	}
+	state.Metadata.Email = strings.ToLower(strings.TrimSpace(verifiedEmail))
 	if storagePath != "" {
 		file, err := auth.New(storagePath, state)
 		if err != nil {

@@ -127,8 +127,14 @@ func canCorrectBeforeOutput(visible bool, regenerated int, key string, newSessio
 	return !visible && regenerated < regenerations && (key == "" || newSession || rebuildable)
 }
 
-// toolOpeningHoldBytes is the number of opening body bytes held for tool-enabled replies until verified free of refusal or quota-claim predicates before streaming live
+// toolOpeningHoldBytes is the max opening body bytes held when suspicious refusal/quota cues appear.
 const toolOpeningHoldBytes = 600
+
+// toolOpeningFastReleaseBytes releases normal non-suspicious openings once past this threshold to reduce TTFT.
+const toolOpeningFastReleaseBytes = 96
+
+// toolOpeningClauseReleaseBytes allows early release once a sentence/newline clause boundary appears cleanly.
+const toolOpeningClauseReleaseBytes = 48
 
 func (e *outputMismatchError) Error() string { return e.err.Error() }
 func (e *outputMismatchError) Unwrap() error { return e.err }
@@ -166,7 +172,9 @@ type streamProjection struct {
 
 func newStreamProjection(bridge ToolBridge, includeThought bool) *streamProjection {
 	disallowHostedTools := bridge.disallowsHostedTools()
-	holdAll := len(bridge.JSONSchema) > 0 || len(bridge.Enum) > 0 || bridge.WebSearch || bridge.RequireImageGeneration || bridge.RequireCodeExecution || bridge.RequireHostedTool || disallowHostedTools || fakeStream.Load()
+	// Hold all body text only when RequireWebSearch is active; when web_search is merely optional alongside client tools,
+	// stream live past the short opening hold and switch to buffered mode only if EventCitations arrives.
+	holdAll := len(bridge.JSONSchema) > 0 || len(bridge.Enum) > 0 || bridge.RequireWebSearch || bridge.RequireImageGeneration || bridge.RequireCodeExecution || bridge.RequireHostedTool || disallowHostedTools || fakeStream.Load()
 	return &streamProjection{
 		bridge:         bridge,
 		bufferText:     len(bridge.Definitions) > 0 || holdAll,
@@ -198,7 +206,7 @@ func (p *streamProjection) project(event gemini.Event, emit func(gemini.Event) e
 	if event.Candidate != 0 {
 		return nil
 	}
-	if event.Kind == gemini.EventCode || event.Kind == gemini.EventMedia || event.Kind == gemini.EventMCPTool {
+	if event.Kind == gemini.EventCode || event.Kind == gemini.EventMedia || event.Kind == gemini.EventMCPTool || (event.Kind == gemini.EventCitations && p.bridge.WebSearch) {
 		p.bufferText = true
 		p.gateCalls = false
 		return nil
@@ -218,7 +226,7 @@ func (p *streamProjection) project(event gemini.Event, emit func(gemini.Event) e
 	if event.Kind == gemini.EventText && p.gateCalls {
 		safe, held, call := splitCallGate(p.sentText.String(), p.heldText+event.Delta)
 		p.gateCalls = !call
-		if opening := safe + held; p.holdOpening && !call && (p.quotaClaim || len(opening) < toolOpeningHoldBytes || p.excuseOpening(opening)) {
+		if opening := safe + held; p.holdOpening && !call && p.shouldHoldOpening(opening) {
 			p.heldText = opening
 			return nil
 		}
@@ -248,6 +256,32 @@ func (p *streamProjection) project(event gemini.Event, emit func(gemini.Event) e
 	return p.send(event, emit)
 }
 
+// shouldHoldOpening reports whether a tool-enabled opening should remain held:
+// hold indefinitely when a quota/refusal predicate is present, hold up to toolOpeningHoldBytes on suspicious cues,
+// or release early once a clean clause boundary appears.
+func (p *streamProjection) shouldHoldOpening(opening string) bool {
+	if p.quotaClaim || p.excuseOpening(opening) {
+		return true
+	}
+	if len(opening) >= toolOpeningHoldBytes {
+		return false
+	}
+	if (p.bridge.readRequested && bareReadPromise(opening)) || suspiciousToolOpening(opening) {
+		return true
+	}
+	if len(opening) >= toolOpeningFastReleaseBytes {
+		return false
+	}
+	return len(opening) < toolOpeningClauseReleaseBytes || !hasClauseBoundary(opening)
+}
+
+func hasClauseBoundary(text string) bool {
+	return strings.ContainsAny(text, "\n。！？；") ||
+		strings.Contains(text, ". ") ||
+		strings.Contains(text, "! ") ||
+		strings.Contains(text, "? ")
+}
+
 // excuseOpening reports whether the held opening contains a quota claim or a refusal predicate within toolRefusalMaxRunes runes, recording quotaClaim if matched
 func (p *streamProjection) excuseOpening(opening string) bool {
 	p.quotaClaim = matches(toolQuotaClaims, opening)
@@ -259,8 +293,10 @@ func (p *streamProjection) keepSentText(output *CandidateOutput) {
 	if !p.textRewritten {
 		return
 	}
+	sent := p.sentText.String()
 	text := []rune(output.Text)
-	output.Text = p.sentText.String() + string(text[min(p.textRunes, len(text)):])
+	output.Text = sent + string(text[min(p.textRunes, len(text)):])
+	p.textRunes = utf8.RuneCountInString(sent)
 }
 
 // send emits a delta and records the emitted content
@@ -317,11 +353,10 @@ func alignedLength(sent, snapshot []rune) (position int, aligned bool) {
 	}
 	text, expected := string(snapshot), len(string(sent))
 	distance := func(end int) int { return max(end-expected, expected-end) }
-	for size := min(len(sent), alignWindow); size >= alignMinimum; size-- {
-		tail := string(sent[len(sent)-size:])
+	searchIn := func(start, limit int, tail string) int {
 		best := -1
-		for offset := 0; ; {
-			index := strings.Index(text[offset:], tail)
+		for offset := start; offset < limit; {
+			index := strings.Index(text[offset:limit], tail)
 			if index < 0 {
 				break
 			}
@@ -329,6 +364,17 @@ func alignedLength(sent, snapshot []rune) (position int, aligned bool) {
 				best = end
 			}
 			offset += index + 1
+		}
+		return best
+	}
+	const localRadius = 4096
+	winStart := max(0, expected-localRadius)
+	winEnd := min(len(text), expected+localRadius)
+	for size := min(len(sent), alignWindow); size >= alignMinimum; size-- {
+		tail := string(sent[len(sent)-size:])
+		best := searchIn(winStart, winEnd, tail)
+		if best < 0 && (winStart > 0 || winEnd < len(text)) {
+			best = searchIn(0, len(text), tail)
 		}
 		if best >= 0 {
 			return utf8.RuneCountInString(text[:best]), true
@@ -477,7 +523,7 @@ func runGenerationAttempts(
 		sessionKey = ""
 	}
 	releaseSession := func() {}
-	if policy == sessionCreate && sessionKey != "" {
+	if sessionKey != "" {
 		var err error
 		releaseSession, err = conversations.acquire(ctx, sessionKey)
 		if err != nil {
@@ -657,9 +703,9 @@ func runGenerationAttempts(
 			}
 		}
 		attemptSessionKey, attemptNewSession := sessionKey, newSession
-		var attemptLocalCalled atomic.Bool
+		var primaryLocalCalled, hedgeLocalCalled atomic.Bool
 		run := func(ctx context.Context, client *gemini.Client, accountID string, emit func(gemini.Event) error) (generationResult, error) {
-			return runGenerationWithClient(ctx, pool, client, accountID, attemptSessionKey, attemptNewSession, requestedModel, responseID, media, thinkingLevel, bridge, prepare, &attemptLocalCalled, emit)
+			return runGenerationWithClient(ctx, pool, client, accountID, attemptSessionKey, attemptNewSession, requestedModel, responseID, media, thinkingLevel, bridge, prepare, &primaryLocalCalled, emit)
 		}
 		var target *hedgeTarget
 		// A slow continuation must not race an unrelated account or a fresh web chat.
@@ -667,11 +713,11 @@ func runGenerationAttempts(
 			if delay, ok := hedgeDelay(requestedModel); ok && bridge.correction != correctReadPromise && newSession && !sameAccountRebuild {
 				hedgeSessionKey := sessionKey
 				target = &hedgeTarget{delay: delay, excluded: excludedAccountIDs, run: func(ctx context.Context, client *gemini.Client, accountID string, emit func(gemini.Event) error) (generationResult, error) {
-					return runGenerationWithClient(ctx, pool, client, accountID, hedgeSessionKey, true, requestedModel, responseID, media, thinkingLevel, bridge, prepare, &attemptLocalCalled, emit)
+					return runGenerationWithClient(ctx, pool, client, accountID, hedgeSessionKey, true, requestedModel, responseID, media, thinkingLevel, bridge, prepare, &hedgeLocalCalled, emit)
 				}}
 			}
 		}
-		result, winnerID, err := raceFirstEvent(ctx, pool, requestedModel, client, accountID, releaseRequest, !localExclusive, run, onEvent, target)
+		result, winnerID, winnerWasHedge, err := raceFirstEvent(ctx, pool, requestedModel, client, accountID, releaseRequest, !localExclusive, run, onEvent, target)
 		accountID = winnerID
 		if err == nil {
 			recordBudgetGuardOutcome(sessionKey, requestedModel, nil)
@@ -697,7 +743,11 @@ func runGenerationAttempts(
 		if ctx.Err() != nil {
 			return generationResult{}, accountID, err
 		}
-		if attemptLocalCalled.Load() {
+		winnerLocalCalled := primaryLocalCalled.Load()
+		if winnerWasHedge {
+			winnerLocalCalled = hedgeLocalCalled.Load()
+		}
+		if winnerLocalCalled {
 			status := upstreamStatus(err)
 			if status < 400 {
 				status = http.StatusBadGateway
@@ -1188,7 +1238,7 @@ func runGenerationWithClient(
 			}
 		}
 	}
-	if err != nil && len(bridge.Definitions) > 0 && ctx.Err() == nil && callsComplete(accumulator.Primary().Text) {
+	if err != nil && len(bridge.Definitions) > 0 && ctx.Err() == nil && !errors.As(err, new(adapterEmitError)) && callsComplete(accumulator.Primary().Text) {
 		if _, calls, parseErr := bridge.Parse(accumulator.Primary().Text); parseErr == nil && len(calls) > 0 {
 			trace.AttemptFailed(accountID, upstreamStatus(err), err)
 			trace.Progress("WARN", accountID, "Upstream errored after completing function calls; finishing normally with received calls", "reason", err.Error())

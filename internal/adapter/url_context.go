@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
@@ -65,13 +66,24 @@ func urlContextPages(c *gin.Context, client *gemini.Client, text string, limit i
 		urls = urls[:limit]
 	}
 	pages := make([]fetchedPage, len(urls))
+	const urlContextConcurrency = 4
+	sem := make(chan struct{}, min(urlContextConcurrency, max(len(urls), 1)))
+	var wg sync.WaitGroup
+	ctx := c.Request.Context()
 	for index, address := range urls {
 		if !domainsPermit(address, allowed, blocked) {
 			pages[index] = fetchedPage{URL: address, Err: errURLNotAllowed, RetrievedAt: time.Now().UTC()}
 			continue
 		}
-		pages[index] = fetchPage(c.Request.Context(), client, address)
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(i int, addr string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			pages[i] = fetchPage(ctx, client, addr)
+		}(index, address)
 	}
+	wg.Wait()
 	c.Set(urlContextKey, pages)
 	return pages
 }

@@ -657,6 +657,8 @@
         <h1>Gemini-Web2API Plus Console</h1>
         <span id="stateBadge" class="badge"><span class="status-dot"></span>Loading</span>
         <span id="routingBadge" class="badge">Routing: -</span>
+        <span id="profileBadge" class="badge">Profile: -</span>
+        <span id="residentBadge" class="badge">WAA: -</span>
         <span id="mcpBadge" class="badge" style="display:none; cursor:pointer;" onclick="copyMcpUrl()" title="Click to copy MCP Streamable HTTP endpoint">MCP: -</span>
         <span id="guestBadge" class="badge accent">Guest Session: Checking</span>
         <button id="guestRelaunchBtn" class="secondary sm" onclick="relaunchGuestSession()" style="padding:3px 9px; font-size:11px;">Relaunch Guest</button>
@@ -950,7 +952,13 @@
 </div>
 
 <script>
+const PLUGIN_ID = 'gemini-web2api-plus';
+const MGMT_V0_BASE = '/v0/management';
+const MGMT_V8_BASE = '/v8/management';
+const MGMT_V8_PLUGIN_ROUTES_BASE = MGMT_V8_BASE + '/plugin-routes';
 let lastRejectedKey = null;
+let pluginV8Context = null;
+let pluginV8ContextPromise = null;
 let latestAccounts = [];
 let latestCooldowns = [];
 let latestBrowserStatus = null;
@@ -1030,6 +1038,8 @@ function getKey() {
 
 function saveKeyAndReload() {
   const k = document.getElementById('mgmtKey').value.trim();
+  pluginV8Context = null;
+  pluginV8ContextPromise = null;
   if (k) {
     localStorage.setItem('cpa_gemini_web2api_plus_key', k);
     if (lastRejectedKey === k) lastRejectedKey = null;
@@ -1057,40 +1067,229 @@ function showToast(msg, isErr) {
   toastTimer = setTimeout(() => { el.style.display = 'none'; }, 4800);
 }
 
-async function apiCall(path, method = 'GET', body = null) {
-  const headers = { 'Content-Type': 'application/json' };
-  const isMgmtRoute = path.startsWith('/v0/management/');
-  const key = getKey();
-  if (isMgmtRoute) {
-    if (!key) {
-      const input = document.getElementById('mgmtKey');
-      if (input) {
-        input.focus();
-        input.style.borderColor = 'var(--warning)';
-      }
-      throw new Error('Please enter the CPA management key in the top-right and click "Save Key" first');
+function stripPluginHostPrefix(rawPath) {
+  let p = String(rawPath || '').trim().split('?')[0];
+  if (!p) return '';
+  if (!p.startsWith('/')) p = '/' + p;
+  for (const base of [MGMT_V8_BASE, MGMT_V0_BASE]) {
+    const marker = base + '/';
+    const idx = p.indexOf(marker);
+    if (idx > 0) {
+      p = p.slice(idx);
+      break;
     }
-    if (lastRejectedKey !== null && key === lastRejectedKey) {
-      const input = document.getElementById('mgmtKey');
-      if (input) input.focus();
-      throw new Error('Management key authentication failed (401/403). Request blocked to prevent CPA IP ban; update the key and click "Save Key"');
-    }
-    headers['Authorization'] = 'Bearer ' + key;
-    headers['X-Management-Key'] = key;
   }
-  const opts = { method, headers };
-  if (body !== null) opts.body = JSON.stringify(body);
-  const res = await fetch(path, opts);
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    if (isMgmtRoute && (res.status === 401 || res.status === 403)) {
+  return p;
+}
+
+function canonicalPluginEndpoint(rawPath) {
+  let p = stripPluginHostPrefix(rawPath);
+  if (!p) return '';
+  p = p.replace(/\/+$/, '');
+  const prefixes = [
+    MGMT_V8_PLUGIN_ROUTES_BASE + '/' + PLUGIN_ID,
+    MGMT_V8_BASE,
+    MGMT_V0_BASE
+  ];
+  for (const prefix of prefixes) {
+    if (p === prefix) {
+      p = '';
+      break;
+    }
+    if (p.startsWith(prefix + '/')) {
+      p = p.slice(prefix.length);
+      break;
+    }
+  }
+  p = p.replace(/^\/+/, '');
+  if (p === PLUGIN_ID) return '';
+  if (p.startsWith(PLUGIN_ID + '/')) {
+    p = p.slice(PLUGIN_ID.length + 1);
+  }
+  return p;
+}
+
+function toV8PluginRouteUrl(rawPath) {
+  let p = stripPluginHostPrefix(rawPath);
+  if (!p) return '';
+  const scopedBase = MGMT_V8_PLUGIN_ROUTES_BASE + '/';
+  if (p.startsWith(scopedBase)) {
+    return p;
+  }
+  const v0Prefix = MGMT_V0_BASE + '/';
+  const v8Prefix = MGMT_V8_BASE + '/';
+  if (p.startsWith(v0Prefix)) {
+    p = p.slice(v0Prefix.length);
+  } else if (p.startsWith(v8Prefix)) {
+    p = p.slice(v8Prefix.length);
+  }
+  p = p.replace(/^\/+/, '');
+  if (!p) return '';
+  return scopedBase + PLUGIN_ID + '/' + p;
+}
+
+function buildPluginRouteMap(routes) {
+  const map = new Map();
+  if (!Array.isArray(routes)) return map;
+  for (const entry of routes) {
+    if (!entry || !entry.path) continue;
+    const canonical = canonicalPluginEndpoint(entry.path);
+    const proxyUrl = toV8PluginRouteUrl(entry.path);
+    if (!canonical || !proxyUrl) continue;
+    const m = String(entry.method || '*').trim().toUpperCase() || '*';
+    map.set(m + ' ' + canonical, proxyUrl);
+    if (!map.has('* ' + canonical)) {
+      map.set('* ' + canonical, proxyUrl);
+    }
+  }
+  return map;
+}
+
+async function parseResponsePayload(res) {
+  const rawText = await res.text().catch(() => '');
+  if (!rawText) return {};
+  try {
+    return JSON.parse(rawText);
+  } catch (_) {
+    return { message: rawText };
+  }
+}
+
+function isPluginGenerationMismatch(status, data) {
+  if (status !== 400 && status !== 409 && status !== 412) return false;
+  const text = [
+    data && data.code,
+    data && data.error,
+    data && data.message
+  ].filter(Boolean).join(' ').toLowerCase();
+  return text.includes('generation') || text.includes('sha256') || text.includes('plugin_generation');
+}
+
+async function resolvePluginContext(key, forceRefresh = false) {
+  if (!forceRefresh && pluginV8Context && pluginV8Context.key === key) {
+    return pluginV8Context;
+  }
+  if (!forceRefresh && pluginV8ContextPromise && pluginV8ContextPromise.key === key) {
+    return pluginV8ContextPromise.promise;
+  }
+  const pending = (async () => {
+    const res = await fetch(MGMT_V8_BASE + '/plugins', {
+      method: 'GET',
+      headers: {
+        'Authorization': 'Bearer ' + key,
+        'X-Management-Key': key
+      }
+    });
+    if (res.status === 401 || res.status === 403) {
       lastRejectedKey = key;
+      pluginV8Context = null;
       updateKeyBadge();
       throw new Error('Invalid CPA management key (HTTP ' + res.status + '). Repeated requests stopped to prevent IP ban; verify the management key');
     }
+    if (res.status === 404) {
+      const legacyCtx = { mode: 'v0', key, generation: '', sha256: '', routeMap: new Map() };
+      pluginV8Context = legacyCtx;
+      return legacyCtx;
+    }
+    const data = await parseResponsePayload(res);
+    if (!res.ok) {
+      throw new Error(data.error || data.message || ('Failed to load CPA v8 plugin metadata (HTTP ' + res.status + ')'));
+    }
+    const list = Array.isArray(data.plugins) ? data.plugins : (Array.isArray(data) ? data : []);
+    const item = list.find(p => String((p && (p.id || p.plugin_id || p.name)) || '') === PLUGIN_ID);
+    if (!item) {
+      throw new Error('Plugin ' + PLUGIN_ID + ' was not found in ' + MGMT_V8_BASE + '/plugins; verify it is loaded and enabled');
+    }
+    const generation = item.runtime_generation != null
+      ? String(item.runtime_generation).trim()
+      : (item.generation != null ? String(item.generation).trim() : '');
+    const sha256 = String(item.artifact_sha256 || item.sha256 || '').trim();
+    if (!generation) {
+      throw new Error('CPA v8 plugin metadata missing runtime_generation');
+    }
+    const ctx = {
+      mode: 'v8',
+      key,
+      generation,
+      sha256,
+      routeMap: buildPluginRouteMap(item.management_routes || item.routes || [])
+    };
+    pluginV8Context = ctx;
+    return ctx;
+  })();
+  const entry = { key, promise: pending };
+  pluginV8ContextPromise = entry;
+  try {
+    return await pending;
+  } finally {
+    if (pluginV8ContextPromise === entry) {
+      pluginV8ContextPromise = null;
+    }
+  }
+}
+
+function resolveMgmtRequestUrl(ctx, method, endpoint) {
+  const clean = canonicalPluginEndpoint(endpoint);
+  if (ctx.mode === 'v0') {
+    return MGMT_V0_BASE + '/' + PLUGIN_ID + '/' + clean;
+  }
+  const m = String(method || 'GET').toUpperCase();
+  if (ctx.routeMap && ctx.routeMap.size > 0) {
+    const mapped = ctx.routeMap.get(m + ' ' + clean) || ctx.routeMap.get('* ' + clean);
+    if (mapped) return mapped;
+  }
+  return MGMT_V8_PLUGIN_ROUTES_BASE + '/' + PLUGIN_ID + '/' + PLUGIN_ID + '/' + clean;
+}
+
+async function apiCall(endpoint, method = 'GET', body = null) {
+  const key = getKey();
+  if (!key) {
+    const input = document.getElementById('mgmtKey');
+    if (input) {
+      input.focus();
+      input.style.borderColor = 'var(--warning)';
+    }
+    throw new Error('Please enter the CPA management key in the top-right and click "Save Key" first');
+  }
+  if (lastRejectedKey !== null && key === lastRejectedKey) {
+    const input = document.getElementById('mgmtKey');
+    if (input) input.focus();
+    throw new Error('Management key authentication failed (401/403). Request blocked to prevent CPA IP ban; update the key and click "Save Key"');
+  }
+
+  const normalizedMethod = String(method || 'GET').toUpperCase();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const ctx = await resolvePluginContext(key, attempt > 0);
+    const url = resolveMgmtRequestUrl(ctx, normalizedMethod, endpoint);
+    const headers = {
+      'Content-Type': 'application/json',
+      'Authorization': 'Bearer ' + key,
+      'X-Management-Key': key
+    };
+    if (ctx.mode === 'v8') {
+      if (ctx.generation) headers['X-CPA-Plugin-Generation'] = ctx.generation;
+      if (ctx.sha256) headers['X-CPA-Plugin-SHA256'] = ctx.sha256;
+    }
+    const opts = { method: normalizedMethod, headers };
+    if (body !== null) opts.body = JSON.stringify(body);
+    const res = await fetch(url, opts);
+    const data = await parseResponsePayload(res);
+    if (res.ok) {
+      return data;
+    }
+    if (res.status === 401 || res.status === 403) {
+      lastRejectedKey = key;
+      pluginV8Context = null;
+      updateKeyBadge();
+      throw new Error('Invalid CPA management key (HTTP ' + res.status + '). Repeated requests stopped to prevent IP ban; verify the management key');
+    }
+    if (attempt === 0 && ctx.mode === 'v8' && isPluginGenerationMismatch(res.status, data)) {
+      pluginV8Context = null;
+      continue;
+    }
     throw new Error(data.error || data.message || ('HTTP ' + res.status));
   }
-  return data;
+  throw new Error('Plugin management API request failed');
 }
 
 async function loadStatus() {
@@ -1107,7 +1306,7 @@ async function loadStatus() {
     return;
   }
   try {
-    const data = await apiCall('/v0/management/gemini-web2api-plus/status');
+    const data = await apiCall('status');
     const st = data.status || {};
     const counts = st.accounts || {};
     const state = (st.state || 'STOPPED').toUpperCase();
@@ -1143,6 +1342,25 @@ async function loadStatus() {
       const strat = st.routing_strategy || 'round-robin';
       routingBadge.textContent = 'Routing: ' + strat;
       routingBadge.className = 'badge ' + (strat === 'least-used' ? 'accent' : '');
+    }
+    const profileBadge = document.getElementById('profileBadge');
+    if (profileBadge) {
+      const prof = st.client_profile || 'desktop';
+      profileBadge.textContent = 'Profile: ' + prof;
+      profileBadge.className = 'badge ' + (prof === 'desktop' ? 'accent' : '');
+    }
+    const residentBadge = document.getElementById('residentBadge');
+    if (residentBadge) {
+      const r = st.resident || data.resident || null;
+      if (r && r.mode && r.mode !== 'off') {
+        const readyN = r.ready_workers || r.active_workers || 0;
+        const label = String(r.mode).toUpperCase();
+        residentBadge.textContent = label + ': ' + readyN + ' active';
+        residentBadge.className = 'badge ' + (readyN > 0 ? 'success' : 'accent');
+      } else {
+        residentBadge.textContent = 'WAA: off';
+        residentBadge.className = 'badge';
+      }
     }
     const mcpBadge = document.getElementById('mcpBadge');
     if (mcpBadge) {
@@ -1512,7 +1730,7 @@ async function saveAccountProxy(accountId, overrideProxy) {
   }
   try {
     showToast('Updating proxy for account ' + accountId + '...', false);
-    await apiCall('/v0/management/gemini-web2api-plus/accounts/update', 'POST', {
+    await apiCall('accounts/update', 'POST', {
       account_id: accountId,
       proxy: proxy
     });
@@ -1538,7 +1756,7 @@ async function toggleService() {
 async function startService() {
   try {
     showToast('Starting Gemini-Web2API Plus service...', false);
-    await apiCall('/v0/management/gemini-web2api-plus/service/start', 'POST', {});
+    await apiCall('service/start', 'POST', {});
     showToast('Service started', false);
     await loadStatus();
     loadLogs();
@@ -1550,7 +1768,7 @@ async function startService() {
 
 async function stopService() {
   try {
-    await apiCall('/v0/management/gemini-web2api-plus/service/stop', 'POST', {});
+    await apiCall('service/stop', 'POST', {});
     showToast('Service stopped', false);
     await loadStatus();
   } catch (e) {
@@ -1562,7 +1780,7 @@ async function stopService() {
 async function relaunchGuestSession() {
   try {
     showToast('Initializing/relaunching guest session...', false);
-    await apiCall('/v0/management/gemini-web2api-plus/guest/relaunch', 'POST', {});
+    await apiCall('guest/relaunch', 'POST', {});
     showToast('Guest session relaunched', false);
     await loadStatus();
     loadLogs();
@@ -1573,7 +1791,7 @@ async function relaunchGuestSession() {
 
 async function stopGuestSession() {
   try {
-    await apiCall('/v0/management/gemini-web2api-plus/guest/stop', 'POST', {});
+    await apiCall('guest/stop', 'POST', {});
     showToast('Guest session stopped', false);
     await loadStatus();
     loadLogs();
@@ -1596,7 +1814,7 @@ async function loginWithChromeBrowser() {
   }
   try {
     showToast('Launching isolated local browser (Camoufox preferred, Chrome fallback). Sign in to Google and open Gemini Web...', false);
-    const res = await apiCall('/v0/management/gemini-web2api-plus/accounts/login-browser', 'POST', { proxy, browser });
+    const res = await apiCall('accounts/login-browser', 'POST', { proxy, browser });
     const accId = res.account ? res.account.id : '';
     const engine = (res.browser && res.browser.engine === 'camoufox') ? 'Camoufox (isolated fingerprint)' : 'Chrome isolated window';
     const fallbackNote = (res.browser && res.browser.fallback_from) ? ' (auto-fallback from Camoufox)' : '';
@@ -1619,9 +1837,10 @@ async function reloginAccount(id) {
   const browser = modeSel ? modeSel.value : 'auto';
   try {
     showToast('Launching isolated local browser for account ' + id + ' (reusing saved Camoufox hardware fingerprint and proxy settings when available)...', false);
-    const res = await apiCall('/v0/management/gemini-web2api-plus/accounts/relogin', 'POST', { account_id: id, browser });
+    const res = await apiCall('accounts/relogin', 'POST', { account_id: id, browser });
     const engine = (res.browser && res.browser.engine === 'camoufox') ? 'Camoufox' : 'Chrome';
-    showToast('Account ' + (res.account ? res.account.id : id) + ' re-authenticated via ' + engine + '!', false);
+    const profileNote = (res.browser && res.browser.profile_reused) ? ' (persisted profile reused)' : '';
+    showToast('Account ' + (res.account ? res.account.id : id) + ' re-authenticated via ' + engine + profileNote + '!', false);
     await loadStatus();
     loadLogs();
   } catch (e) {
@@ -1635,7 +1854,7 @@ async function refreshAllUsage(btn) {
     btn.textContent = 'Refreshing...';
   }
   try {
-    await apiCall('/v0/management/gemini-web2api-plus/accounts/usage-refresh', 'POST', {});
+    await apiCall('accounts/usage-refresh', 'POST', {});
     showToast('Refreshed 5h / weekly usage quotas across accounts', false);
     await loadStatus();
   } catch (e) {
@@ -1654,7 +1873,7 @@ async function probeAccountProxy(accountId, btn) {
     btn.textContent = '...';
   }
   try {
-    const res = await apiCall('/v0/management/gemini-web2api-plus/proxies/probe', 'POST', { account_id: accountId });
+    const res = await apiCall('proxies/probe', 'POST', { account_id: accountId });
     proxyProbeResults[accountId] = res;
     if (res.ok) {
       showToast('Proxy OK for ' + accountId + ' (' + res.latency_ms + 'ms' + (res.exit_ip ? ', IP ' + res.exit_ip : '') + ')', false);
@@ -1680,7 +1899,7 @@ async function probeGlobalProxy(btn) {
     btn.textContent = 'Testing...';
   }
   try {
-    const res = await apiCall('/v0/management/gemini-web2api-plus/proxies/probe', 'POST', {});
+    const res = await apiCall('proxies/probe', 'POST', {});
     if (res.ok) {
       showToast('Global egress (' + (res.proxy || 'direct') + ') OK · ' + res.latency_ms + 'ms' + (res.exit_ip ? ' · IP ' + res.exit_ip : ''), false);
     } else if (res.captcha) {
@@ -1708,7 +1927,7 @@ function formatCompactNumber(n) {
 async function loadStats() {
   if (!getKey()) return;
   try {
-    const data = await apiCall('/v0/management/gemini-web2api-plus/stats');
+    const data = await apiCall('stats');
     const totals = data.totals || {};
     const recent = data.recent || {};
     const records = data.records || [];
@@ -2056,7 +2275,7 @@ async function importCookieAccount() {
   const authUser = parseInt(document.getElementById('accAuthUser').value || '0', 10);
   try {
     showToast('Validating Cookie and importing account...', false);
-    const res = await apiCall('/v0/management/gemini-web2api-plus/accounts', 'POST', {
+    const res = await apiCall('accounts', 'POST', {
       label, proxy, auth_user: authUser, cookies
     });
     document.getElementById('accCookies').value = '';
@@ -2071,7 +2290,7 @@ async function importCookieAccount() {
 async function refreshAccount(id) {
   try {
     showToast('Re-validating session and model catalog for account ' + id + '...', false);
-    const res = await apiCall('/v0/management/gemini-web2api-plus/accounts/refresh', 'POST', { account_id: id });
+    const res = await apiCall('accounts/refresh', 'POST', { account_id: id });
     showToast('Validated successfully (' + (res.models_count || 0) + ' models)', false);
     loadStatus();
     loadLogs();
@@ -2082,7 +2301,7 @@ async function refreshAccount(id) {
 
 async function toggleAccount(id, enabled) {
   try {
-    await apiCall('/v0/management/gemini-web2api-plus/accounts/update', 'POST', {
+    await apiCall('accounts/update', 'POST', {
       account_id: id, enabled
     });
     loadStatus();
@@ -2094,7 +2313,7 @@ async function toggleAccount(id, enabled) {
 async function deleteAccount(id) {
   if (!confirm('Delete account ' + id + '?')) return;
   try {
-    await apiCall('/v0/management/gemini-web2api-plus/accounts/delete', 'POST', { account_id: id });
+    await apiCall('accounts/delete', 'POST', { account_id: id });
     showToast('Deleted account ' + id, false);
     loadStatus();
   } catch (e) {
@@ -2104,7 +2323,7 @@ async function deleteAccount(id) {
 
 async function syncAuthFiles() {
   try {
-    const res = await apiCall('/v0/management/gemini-web2api-plus/accounts/sync-auth', 'POST', {});
+    const res = await apiCall('accounts/sync-auth', 'POST', {});
     showToast('Synced ' + (res.synced || 0) + ' account(s) to CLIProxyAPI auth directory', false);
   } catch (e) {
     showToast('Sync failed: ' + e.message, true);
@@ -2129,7 +2348,7 @@ async function clearCooldowns(accountId, scope = '') {
     return;
   }
   try {
-    await apiCall('/v0/management/gemini-web2api-plus/cooldowns/clear', 'POST', {
+    await apiCall('cooldowns/clear', 'POST', {
       account_id: accountId,
       scope: scope || ''
     });
@@ -2157,7 +2376,7 @@ async function loadLogs() {
     return;
   }
   try {
-    const res = await apiCall('/v0/management/gemini-web2api-plus/logs');
+    const res = await apiCall('logs');
     const logs = res.logs || [];
     const box = document.getElementById('logsBox');
     if (!logs.length) {
@@ -2166,11 +2385,14 @@ async function loadLogs() {
     }
     box.innerHTML = logs.slice(-80).reverse().map(l => {
       const lvl = String(l.level || 'INFO').toUpperCase();
+      const fieldsText = Array.isArray(l.fields) && l.fields.length
+        ? ' | ' + l.fields.map(f => (f && f.key ? (f.key + '=' + f.value) : (f ? f.value : ''))).filter(Boolean).join(' | ')
+        : '';
       return '<div class="log-line">' +
         '<span class="log-time">' + escapeHtml(formatLogTime(l.time)) + '</span>' +
         '<span class="log-lvl ' + escapeHtml(lvl) + '">' + escapeHtml(lvl) + '</span>' +
         '<span class="log-src">[' + escapeHtml(l.source || 'service') + ']</span>' +
-        '<span class="log-msg">' + escapeHtml(l.message || '') + '</span>' +
+        '<span class="log-msg">' + escapeHtml((l.message || '') + fieldsText) + '</span>' +
       '</div>';
     }).join('');
   } catch (_) {}

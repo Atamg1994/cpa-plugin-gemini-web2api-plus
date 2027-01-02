@@ -25,6 +25,8 @@ type Model struct {
 	Default      bool
 	// ThinkingLevels lists the selectable thinking levels for this model in the web model menu.
 	ThinkingLevels []ThinkingLevel
+	// RoutingVariants stores the routingVariantId declared at index 13 of otAQ7b policy options per thinking level, written to model extension header field 26 (index 25).
+	RoutingVariants map[ThinkingLevel]string
 	// Feature is the web tool selected in generate requests for this ID; zero for standard chat models.
 	Feature Feature
 	// FormatOption is the forced option ID in the tool menu (e.g., 64 for GIF format); zero uses the default option.
@@ -427,18 +429,19 @@ func parseModelCatalog(payload []any) (ModelCatalog, error) {
 		}
 		subtitle, _ := stringAt(row, 12)
 		displayName, description := modelName(short, title, subtitle)
-		levels, _ := policyLevels(chatPolicy, mode, "")
+		levels, routingVariants, _ := policyOptions(chatPolicy, mode, "")
 		models = append(models, Model{
-			ID:             modelID(displayName),
-			DisplayName:    displayName,
-			ServedNames:    []string{displayName},
-			Description:    description,
-			Hash:           hash,
-			Capabilities:   []string{"generateContent", "streamGenerateContent"},
-			Mode:           mode,
-			Default:        mode == defaultMode,
-			ThinkingLevels: levels,
-			Position:       fmt.Sprintf("chat/%d", mode),
+			ID:              modelID(displayName),
+			DisplayName:     displayName,
+			ServedNames:     []string{displayName},
+			Description:     description,
+			Hash:            hash,
+			Capabilities:    []string{"generateContent", "streamGenerateContent"},
+			Mode:            mode,
+			Default:         mode == defaultMode,
+			ThinkingLevels:  levels,
+			RoutingVariants: routingVariants,
+			Position:        fmt.Sprintf("chat/%d", mode),
 		})
 	}
 	if len(models) == 0 {
@@ -458,16 +461,17 @@ func parseModelCatalog(payload []any) (ModelCatalog, error) {
 			continue
 		}
 		models = append(models, Model{
-			ID:             modelID(displayName),
-			DisplayName:    displayName,
-			ServedNames:    []string{displayName},
-			Description:    description,
-			Hash:           entry.variant,
-			Capabilities:   []string{"generateContent", "streamGenerateContent"},
-			Mode:           entry.mode,
-			ThinkingLevels: entry.levels,
-			Variant:        entry.variant,
-			Position:       fmt.Sprintf("chat/%d/%s", entry.mode, entry.variant),
+			ID:              modelID(displayName),
+			DisplayName:     displayName,
+			ServedNames:     []string{displayName},
+			Description:     description,
+			Hash:            entry.variant,
+			Capabilities:    []string{"generateContent", "streamGenerateContent"},
+			Mode:            entry.mode,
+			ThinkingLevels:  entry.levels,
+			RoutingVariants: cloneRoutingVariants(entry.routingVariants),
+			Variant:         entry.variant,
+			Position:        fmt.Sprintf("chat/%d/%s", entry.mode, entry.variant),
 		})
 	}
 
@@ -507,6 +511,7 @@ func parseModelCatalog(payload []any) (ModelCatalog, error) {
 		entry.ID, entry.DisplayName, entry.Description, entry.Default, entry.Feature, entry.FormatOption, entry.Position = tool.id, tool.displayName, tool.description, false, tool.feature, tool.formatOption, pos
 		if tool.feature == FeatureImage || tool.feature == FeatureVideo || tool.feature == FeatureMusic {
 			entry.ThinkingLevels = nil
+			entry.RoutingVariants = nil
 		}
 		if tool.feature == FeatureVideo && tool.formatOption == 0 {
 			entry.Capabilities = append(slices.Clone(entry.Capabilities), "predictLongRunning")
@@ -526,11 +531,11 @@ func parseModelCatalog(payload []any) (ModelCatalog, error) {
 	}
 	taskPolicy := parsePolicy(payload, 2)
 	for _, entry := range models {
-		levels, ok := policyLevels(taskPolicy, entry.Mode, entry.Variant)
+		levels, routingVariants, ok := policyOptions(taskPolicy, entry.Mode, entry.Variant)
 		if !ok {
 			continue
 		}
-		entry.ID, entry.DisplayName, entry.Default, entry.Feature, entry.ThinkingLevels, entry.Position = entry.ID+"-task", entry.DisplayName+" Task", false, FeatureTask, levels, "task/"+strings.TrimPrefix(entry.Position, "chat/")
+		entry.ID, entry.DisplayName, entry.Default, entry.Feature, entry.ThinkingLevels, entry.RoutingVariants, entry.Position = entry.ID+"-task", entry.DisplayName+" Task", false, FeatureTask, levels, routingVariants, "task/"+strings.TrimPrefix(entry.Position, "chat/")
 		catalog.add(entry)
 	}
 	return catalog, nil
@@ -708,6 +713,7 @@ type policyEntry struct {
 	upgrade                bool
 	short, title, subtitle string
 	levels                 []ThinkingLevel
+	routingVariants        map[ThinkingLevel]string
 }
 
 // parsePolicy reads payload[24] model policy entries for the given surface (1 for Chat, 2 for Task).
@@ -733,7 +739,14 @@ func parsePolicy(payload []any, surface int) []policyEntry {
 		for _, rawOption := range options {
 			option, _ := rawOption.([]any)
 			if level, ok := intAt(option, 0); ok {
-				item.levels = append(item.levels, ThinkingLevel(level))
+				tl := ThinkingLevel(level)
+				item.levels = append(item.levels, tl)
+				if rv, _ := stringAt(option, 13); rv != "" {
+					if item.routingVariants == nil {
+						item.routingVariants = make(map[ThinkingLevel]string)
+					}
+					item.routingVariants[tl] = rv
+				}
 			}
 		}
 		entries = append(entries, item)
@@ -741,14 +754,37 @@ func parsePolicy(payload []any, surface int) []policyEntry {
 	return entries
 }
 
+func cloneRoutingVariants(src map[ThinkingLevel]string) map[ThinkingLevel]string {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[ThinkingLevel]string, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
 // policyLevels returns the thinking levels for a given mode and variant key in the policy, or ok=false if absent.
 func policyLevels(entries []policyEntry, mode int, variant string) (levels []ThinkingLevel, ok bool) {
+	levels, _, ok = policyOptions(entries, mode, variant)
+	return levels, ok
+}
+
+func policyOptions(entries []policyEntry, mode int, variant string) (levels []ThinkingLevel, routingVariants map[ThinkingLevel]string, ok bool) {
 	for _, entry := range entries {
 		if entry.mode == mode && entry.variant == variant {
-			return entry.levels, true
+			return entry.levels, cloneRoutingVariants(entry.routingVariants), true
 		}
 	}
-	return nil, false
+	return nil, nil, false
+}
+
+func (m Model) routingVariant(level ThinkingLevel) string {
+	if len(m.RoutingVariants) == 0 || level == 0 {
+		return ""
+	}
+	return m.RoutingVariants[level]
 }
 
 // thinkingRank returns the relative strength rank of Low, Medium, High thinking levels.
@@ -799,17 +835,32 @@ func buildModelHeader(features []int, model Model, language string, chatMode any
 
 // withVariantAndTimezone returns a client header with variant key at slot 24 (when non-empty) and host IANA timezone at slot 27.
 func withVariantAndTimezone(header []any, variant string) []any {
+	return withVariantsAndTimezone(header, variant, "")
+}
+
+// withVariantsAndTimezone sets modeVariantId at slot 24 and routingVariantId at slot 25 (when non-empty) and appends host IANA timezone at slot 27.
+func withVariantsAndTimezone(header []any, variant string, routingVariant string) []any {
 	for len(header) < 27 {
 		header = append(header, nil)
 	}
 	if variant != "" {
 		header[24] = variant
 	}
+	if routingVariant != "" {
+		header[25] = routingVariant
+	}
 	return append(header, hostTimezone)
 }
 
 // buildGenericHeader builds the client header for batchexecute requests without slot 19 timing; mode and level slots are empty when zero, variant goes in slot 24 when non-empty, and host timezone goes in slot 27.
 func buildGenericHeader(features []int, language string, clientID string, buildLabel string, mode int, variant string, level ThinkingLevel) string {
+	return buildGenericHeaderWithSource(requestSourceBardWeb, features, language, clientID, buildLabel, mode, variant, level)
+}
+
+func buildGenericHeaderWithSource(requestSource int, features []int, language string, clientID string, buildLabel string, mode int, variant string, level ThinkingLevel) string {
+	if requestSource <= 0 {
+		requestSource = requestSourceBardWeb
+	}
 	var modeSlot, levelSlot any
 	if mode != 0 {
 		modeSlot = mode
@@ -817,18 +868,25 @@ func buildGenericHeader(features []int, language string, clientID string, buildL
 	if level != 0 {
 		levelSlot = int(level)
 	}
-	header, _ := json.Marshal(withVariantAndTimezone([]any{1, nil, nil, nil, nil, nil, language, nil, features, nil, nil, nil, nil, nil, modeSlot, levelSlot, clientID, []string{buildLabel}}, variant))
+	header, _ := json.Marshal(withVariantAndTimezone([]any{requestSource, nil, nil, nil, nil, nil, language, nil, features, nil, nil, nil, nil, nil, modeSlot, levelSlot, clientID, []string{buildLabel}}, variant))
 	return string(header)
 }
 
 // buildConversationHeader builds the client header for in-conversation batchexecute requests: slot 7 holds Temporary Chat state, model hash, tier, and slot 19 timing are omitted, and host timezone goes in slot 27.
 func buildConversationHeader(features []int, language string, clientID string, buildLabel string, temporaryChat bool, mode int, variant string, level ThinkingLevel) string {
+	return buildConversationHeaderWithSource(requestSourceBardWeb, features, language, clientID, buildLabel, temporaryChat, mode, variant, level)
+}
+
+func buildConversationHeaderWithSource(requestSource int, features []int, language string, clientID string, buildLabel string, temporaryChat bool, mode int, variant string, level ThinkingLevel) string {
+	if requestSource <= 0 {
+		requestSource = requestSourceBardWeb
+	}
 	chatMode := 0
 	if temporaryChat {
 		chatMode = 1
 	}
 	header, _ := json.Marshal(withVariantAndTimezone([]any{
-		1, nil, nil, nil, nil, nil, language, chatMode, slices.Concat(features, features),
+		requestSource, nil, nil, nil, nil, nil, language, chatMode, slices.Concat(features, features),
 		nil, nil, nil, nil, nil, mode, int(level), clientID, []string{buildLabel},
 	}, variant))
 	return string(header)

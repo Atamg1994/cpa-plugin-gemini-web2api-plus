@@ -12,7 +12,7 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/logging"
 )
 
-// TestLedgerRetention verifies ledger retention periods: 90 days for request records, 30 days for Responses (matching OpenAI Response retention), 48 hours for generated files (matching Gemini API video retention), expiration time for uploaded files, and oldest-first deletion when total file size exceeds 4 GiB.
+// TestLedgerRetention 验证账本保留期：请求记录 90 天，Responses 30 天（OpenAI 保存 Response 对象的期限），生成文件 48 小时（Gemini API 生成视频的保存期），上传文件按到期时间删除，文件总量超过 4 GiB 时从最早的文件起删除
 func TestLedgerRetention(t *testing.T) {
 	store, err := Open(filepath.Join(t.TempDir(), "requests.db"))
 	if err != nil {
@@ -48,24 +48,35 @@ func TestLedgerRetention(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	store.prune()
+	if err := store.pruneErr(); err != nil {
+		t.Fatalf("pruneErr failed: %v", err)
+	}
 	for id, kept := range map[string]bool{"request-old": false, "request-kept": true} {
 		var count int
 		if err := store.db.QueryRow(`SELECT COUNT(*) FROM requests WHERE id=?`, id).Scan(&count); err != nil {
 			t.Fatal(err)
 		}
 		if (count == 1) != kept {
-			t.Errorf("request record %s count = %d, want kept=%v", id, count, kept)
+			t.Errorf("请求记录 %s 存在 %d 条，应保留 %v", id, count, kept)
+		}
+	}
+	for _, table := range []string{"hours", "days"} {
+		var count int
+		if err := store.db.QueryRow(`SELECT COUNT(*) FROM ` + table).Scan(&count); err != nil {
+			t.Fatalf("count %s failed: %v", table, err)
+		}
+		if count != 1 {
+			t.Errorf("汇总表 %s 清理后应保留 1 条近期记录，实际 %d 条", table, count)
 		}
 	}
 	for id, kept := range map[string]bool{"resp_old": false, "resp_kept": true} {
 		if _, err := store.Response(ctx, id); errors.Is(err, ErrNotFound) == kept {
-			t.Errorf("Response %s: err=%v, want kept=%v", id, err, kept)
+			t.Errorf("Response %s: err=%v，应保留 %v", id, err, kept)
 		}
 	}
 	for id, kept := range map[string]bool{"generated-old": false, "generated-kept": true, "upload-expired": false, "upload-oldest": false, "upload-middle": true, "upload-newest": true} {
 		if _, err := store.File(ctx, id); errors.Is(err, ErrNotFound) == kept {
-			t.Errorf("file %s: err=%v, want kept=%v", id, err, kept)
+			t.Errorf("文件 %s: err=%v，应保留 %v", id, err, kept)
 		}
 	}
 }

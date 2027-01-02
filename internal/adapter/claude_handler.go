@@ -173,20 +173,42 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 				}
 				return nil
 			}
+			var pendingUsage *gemini.Event
+			openingEmitted := false
+			emitOpening := func() error {
+				if openingEmitted {
+					return nil
+				}
+				openingEmitted = true
+				stream.release()
+				if pendingUsage != nil {
+					ev := *pendingUsage
+					pendingUsage = nil
+					if err := processor.ProcessEvent(ev); err != nil {
+						return err
+					}
+				}
+				if !compactionSent && contextResult.compaction != nil {
+					compactionSent = true
+					return processor.EmitCompaction(contextResult.compaction.summary)
+				}
+				return nil
+			}
 			result, accountID, err := runGeneration(
 				c.Request.Context(), pool, sessionKey, policy, request.Model, responseID, generationMedia{thinkingExplicit: thinkingExplicit}, thinkingLevel, bridge,
 				prepare, func(event gemini.Event) error {
-					if !usageOnly(event) {
-						stream.release()
-					}
 					if event.Kind == gemini.EventMetadata && event.Usage != nil {
-						if err := processor.ProcessEvent(event); err != nil || compactionSent || contextResult.compaction == nil {
-							return err
+						evCopy := event
+						if openingEmitted {
+							return processor.ProcessEvent(evCopy)
 						}
-						compactionSent = true
-						return processor.EmitCompaction(contextResult.compaction.summary)
+						pendingUsage = &evCopy
+						return nil
 					}
 					return projection.project(event, func(event gemini.Event) error {
+						if err := emitOpening(); err != nil {
+							return err
+						}
 						if event.Kind == gemini.EventText && thinkingOpen {
 							if err := processor.FinishThinking(thinkingSignature(responseID, thinkingBlock)); err != nil {
 								return err
@@ -219,23 +241,38 @@ func ClaudeMessagesHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 			processor.SetModel(result.Model)
 			processor.SetProviderModel(result.ProviderModel)
 			if err := inlineResultMedia(c.Request.Context(), &result); err != nil {
-				_ = processor.EmitErrorType(claudeStreamErrorType(err), streamFailure(c, err))
+				if stream.reject() {
+					writeClaudeError(c, http.StatusBadGateway, "api_error", err.Error())
+				} else {
+					_ = processor.EmitErrorType(claudeStreamErrorType(err), streamFailure(c, err))
+				}
 				return
 			}
 			primary := result.Accumulator.Primary()
 			if err := validateHostedOutput(primary, bridge); err != nil {
-				_ = processor.EmitErrorType(claudeStreamErrorType(err), streamFailure(c, err))
+				if stream.reject() {
+					writeClaudeError(c, http.StatusBadGateway, "api_error", err.Error())
+				} else {
+					_ = processor.EmitErrorType(claudeStreamErrorType(err), streamFailure(c, err))
+				}
 				return
 			}
 			rememberHistory(c.Request.Context(), pool, result, system, bridge, turns, projection)
 			content, calls, err := bridge.truncated(result.Truncated).Parse(primary.Text)
 			if err != nil {
-				_ = processor.EmitErrorType(claudeStreamErrorType(err), streamFailure(c, err))
+				if stream.reject() {
+					writeClaudeError(c, http.StatusBadGateway, "api_error", err.Error())
+				} else {
+					_ = processor.EmitErrorType(claudeStreamErrorType(err), streamFailure(c, err))
+				}
 				return
 			}
 			conversations.rebindClaudeCompaction(pool, compactAlias, result.ResponseID)
 			calls = assignToolCallIDs(calls, responseID)
 			processor.SetConversationID(result.ConversationID)
+			if err := emitOpening(); err != nil {
+				return
+			}
 			if result.Accumulator.Usage != nil {
 				if err := processor.ProcessEvent(gemini.Event{Kind: gemini.EventMetadata, Usage: result.Accumulator.Usage}); err != nil {
 					return

@@ -25,7 +25,7 @@ import (
 
 const dataDir = "data"
 
-var pluginVersion = "1.2.7"
+var pluginVersion = "1.4.0"
 
 // Version returns the plugin runtime version.
 func Version() string {
@@ -132,6 +132,11 @@ func NewPluginRuntime(ctx context.Context, cfg config.Config, runtimeDataDir str
 	config.SetHiddenModels(cfg.HiddenModels)
 	adapter.ConfigureSessionTTL(cfg.SessionTTL)
 	pool := balancer.NewAccountPool(cfg.AccountCooldown, cfg.SessionTTL)
+	pool.OnDetach(func(_ string, client *gemini.Client) {
+		if client != nil {
+			client.CloseIdleConnections()
+		}
+	})
 	pool.SetStrategy(cfg.RoutingStrategy)
 	pool.SetAccountOrder(cfg.AccountOrder)
 	pool.SetModelAccounts(cfg.ModelAccounts)
@@ -146,12 +151,22 @@ func NewPluginRuntime(ctx context.Context, cfg config.Config, runtimeDataDir str
 	adapter.SetTaskThinking(cfg.TaskThinking)
 	adapter.SetAdaptiveResponseBudget(cfg.AdaptiveResponseBudget)
 	manager := accounts.New(runtimeCtx, pool, accounts.Settings{
-		InitTimeout:   cfg.InitTimeout,
-		RetryInterval: cfg.AccountCooldown,
-		Proxy:         cfg.ProxyURL,
-		SaveHistory:   cfg.SaveHistory,
-		AuthDir:       authDirectory,
-		Concurrency:   cfg.PerAccountConcurrency,
+		InitTimeout:            cfg.InitTimeout,
+		RetryInterval:          cfg.AccountCooldown,
+		Proxy:                  cfg.ProxyURL,
+		SaveHistory:            cfg.SaveHistory,
+		AuthDir:                authDirectory,
+		DataDir:                runtimeDataDir,
+		Concurrency:            cfg.PerAccountConcurrency,
+		ClientProfile:          cfg.ClientProfile,
+		ResidentWorker:         cfg.ResidentWorker,
+		WarmWorkers:            cfg.WarmWorkers,
+		MaxActiveWorkers:       cfg.MaxActiveWorkers,
+		WarmStartupConcurrency: cfg.WarmStartupConcurrency,
+		WAAShards:              cfg.WAAShards,
+		ResidentBrowser:        cfg.ResidentBrowser,
+		ChromePath:             cfg.ChromePath,
+		GuestEnabled:           guestEnabled,
 	})
 
 	stopping := make(chan struct{})
@@ -208,10 +223,8 @@ func (rt *PluginRuntime) StartBackground(guestEnabled bool) {
 	}
 	logging.SetSourceWidth(ids)
 
+	rt.Accounts.SetGuestEnabled(guestEnabled)
 	rt.Accounts.Start(loaded)
-	if !guestEnabled {
-		rt.Accounts.StopGuest()
-	}
 }
 
 // ApplyConfig updates runtime settings in place when the plugin is reloaded.
@@ -227,6 +240,8 @@ func (rt *PluginRuntime) ApplyConfig(next config.Config, guestEnabled bool) {
 	rt.Pool.SetTimings(next.AccountCooldown, next.SessionTTL)
 	adapter.ConfigureSessionTTL(next.SessionTTL)
 	logging.SetLevel(logging.Level(next.LogLevel))
+	logPath := filepath.Join(rt.DataDir, "gemini-web2api-plus.log")
+	_ = logging.SetFile(logPath, next.LogFile, next.LogMaxTotalMB)
 	rt.Store.SetBodyCapture(next.RequestBodyLog)
 	rt.Pool.SetStrategy(next.RoutingStrategy)
 	rt.Pool.SetAccountOrder(next.AccountOrder)
@@ -242,12 +257,22 @@ func (rt *PluginRuntime) ApplyConfig(next config.Config, guestEnabled bool) {
 	adapter.SetTaskThinking(next.TaskThinking)
 	adapter.SetAdaptiveResponseBudget(next.AdaptiveResponseBudget)
 	rt.Accounts.SetSettings(accounts.Settings{
-		InitTimeout:   next.InitTimeout,
-		RetryInterval: next.AccountCooldown,
-		Proxy:         next.ProxyURL,
-		SaveHistory:   next.SaveHistory,
-		AuthDir:       rt.AuthDir,
-		Concurrency:   next.PerAccountConcurrency,
+		InitTimeout:            next.InitTimeout,
+		RetryInterval:          next.AccountCooldown,
+		Proxy:                  next.ProxyURL,
+		SaveHistory:            next.SaveHistory,
+		AuthDir:                rt.AuthDir,
+		DataDir:                rt.DataDir,
+		Concurrency:            next.PerAccountConcurrency,
+		ClientProfile:          next.ClientProfile,
+		ResidentWorker:         next.ResidentWorker,
+		WarmWorkers:            next.WarmWorkers,
+		MaxActiveWorkers:       next.MaxActiveWorkers,
+		WarmStartupConcurrency: next.WarmStartupConcurrency,
+		WAAShards:              next.WAAShards,
+		ResidentBrowser:        next.ResidentBrowser,
+		ChromePath:             next.ChromePath,
+		GuestEnabled:           guestEnabled,
 	})
 	if !guestEnabled {
 		rt.Accounts.StopGuest()
@@ -262,7 +287,7 @@ func parseFirstEventHedge(cfg config.Config) adapter.FirstEventHedge {
 		return adapter.FirstEventHedge{Auto: false, After: 0, Models: cfg.FirstEventHedgeModels}
 	}
 	if mode == "" || strings.EqualFold(mode, "auto") {
-		return adapter.FirstEventHedge{Auto: true, Models: cfg.FirstEventHedgeModels}
+		return adapter.FirstEventHedge{Auto: false, After: 0, Models: cfg.FirstEventHedgeModels}
 	}
 	if seconds, err := strconv.Atoi(mode); err == nil && seconds > 0 {
 		return adapter.FirstEventHedge{After: time.Duration(seconds) * time.Second, Models: cfg.FirstEventHedgeModels}
@@ -270,7 +295,7 @@ func parseFirstEventHedge(cfg config.Config) adapter.FirstEventHedge {
 	if d, err := time.ParseDuration(mode); err == nil && d > 0 {
 		return adapter.FirstEventHedge{After: d, Models: cfg.FirstEventHedgeModels}
 	}
-	return adapter.FirstEventHedge{Auto: true, Models: cfg.FirstEventHedgeModels}
+	return adapter.FirstEventHedge{Auto: false, After: 0, Models: cfg.FirstEventHedgeModels}
 }
 
 // Close stops all account workers, deletes temporary web chats, closes SSE streams, and closes the SQLite request store.
@@ -290,12 +315,17 @@ func (rt *PluginRuntime) Close() error {
 	if rt.cancel != nil {
 		rt.cancel()
 	}
+	if rt.Accounts != nil {
+		rt.Accounts.Close()
+	}
+	var closeErr error
 	if rt.Store != nil {
 		adapter.DetachStorage(rt.Store)
 		gemini.DetachModelNameStore(rt.Store)
-		return rt.Store.Close()
+		closeErr = rt.Store.Close()
 	}
-	return nil
+	_ = logging.SetFile("", false, 0)
+	return closeErr
 }
 
 // ReadAccountStorageState reads the raw storage-state.json bytes for an account ID.
@@ -306,6 +336,9 @@ func (rt *PluginRuntime) ReadAccountStorageState(accountID string) ([]byte, *aut
 	accountID = strings.TrimSpace(accountID)
 	if accountID == "" {
 		return nil, nil, fmt.Errorf("account_id is empty")
+	}
+	if strings.ContainsAny(accountID, `/\`) || accountID == "." || accountID == ".." || filepath.Base(accountID) != accountID {
+		return nil, nil, fmt.Errorf("invalid account_id %q", accountID)
 	}
 	path := filepath.Join(rt.AuthDir, accountID, "storage-state.json")
 	raw, err := os.ReadFile(path)

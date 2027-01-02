@@ -21,6 +21,49 @@ import (
 
 const defaultLanguage = "en-US,en;q=0.9"
 
+const (
+	// ClientProfileWeb emulates the Windows Chrome stable web client (SOURCE_BARD_WEB = 1).
+	ClientProfileWeb = "web"
+	// ClientProfileDesktop emulates the official Windows Gemini desktop client (SOURCE_JXP = 40).
+	ClientProfileDesktop = "desktop"
+
+	requestSourceBardWeb = 1
+	requestSourceJXP     = 40
+	desktopTermsCategory = 13
+
+	desktopAppVersion      = "1.29.3"
+	desktopChromiumMajor   = 156
+	desktopChromiumVersion = "156.0.8078.129"
+	desktopUserAgent       = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Gemini/" + desktopAppVersion + " Chrome/" + desktopChromiumVersion + " Safari/537.36 GeminiWindowsApp/" + desktopAppVersion + " (prod)"
+	desktopBrands          = `"Not:A-Brand";v="8", "Chromium";v="156"`
+	desktopFullBrands      = `"Not:A-Brand";v="8.0.0.0", "Chromium";v="156.0.8078.129"`
+)
+
+// NormalizeClientProfile normalizes a client profile string; desktop/windows/client/app/jxp map to "desktop", otherwise "web".
+func NormalizeClientProfile(value string) string {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "desktop", "windows", "client", "app", "jxp", "gemini-desktop":
+		return ClientProfileDesktop
+	default:
+		return ClientProfileWeb
+	}
+}
+
+// DesktopChromiumMajor returns the Chromium major version used by the Windows Gemini desktop client.
+func DesktopChromiumMajor() int {
+	return desktopChromiumMajor
+}
+
+// DesktopUserAgent returns the full User-Agent string of the official Windows Gemini desktop client.
+func DesktopUserAgent() string {
+	return desktopUserAgent
+}
+
+// DesktopChromiumVersion returns the full Chromium version string used by the Windows Gemini desktop client.
+func DesktopChromiumVersion() string {
+	return desktopChromiumVersion
+}
+
 // chromeBuild holds the request identity of a Windows x64 Chrome stable build in the pool, captured from live Gemini Web traffic.
 type chromeBuild struct {
 	major int
@@ -169,19 +212,33 @@ func (b *chromeBuild) clientProfile() profiles.ClientProfile {
 		base.GetHttp3Settings(), base.GetHttp3SettingsOrder(), base.GetHttp3PriorityParam(), base.GetHttp3PseudoHeaderOrder(), base.GetHttp3SendGreaseFrames())
 }
 
-var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+var disallowedRemotePrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("64:ff9b::/96"),
+	netip.MustParsePrefix("2001::/32"),
+	netip.MustParsePrefix("2002::/16"),
+}
 
-// IsDisallowedRemoteIP reports whether ip is loopback, private, CGNAT, link-local, multicast, or unspecified.
+// IsDisallowedRemoteIP reports whether ip is loopback, private, CGNAT, reserved, link-local, multicast, or unspecified.
 func IsDisallowedRemoteIP(ip netip.Addr) bool {
 	ip = ip.Unmap()
-	return !ip.IsValid() ||
+	if !ip.IsValid() ||
 		ip.IsLoopback() ||
 		ip.IsPrivate() ||
 		ip.IsLinkLocalUnicast() ||
 		ip.IsLinkLocalMulticast() ||
 		ip.IsMulticast() ||
-		ip.IsUnspecified() ||
-		cgnatPrefix.Contains(ip)
+		ip.IsUnspecified() {
+		return true
+	}
+	for _, prefix := range disallowedRemotePrefixes {
+		if prefix.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 // newCookieJar creates an RFC 6265 cookie jar matching domains, host-only cookies, and paths.
@@ -198,8 +255,84 @@ func (c *Client) chromeBuild() *chromeBuild {
 	return c.chrome
 }
 
-// applyChromeHeaders sets User-Agent, low-entropy client hints, and accept-language for the pinned Chrome build; when google is true, it also sets Google-specific client hints and browser headers.
+// isDesktop reports whether this client sends authenticated requests as the Windows desktop app (GeminiWindowsApp / SOURCE_JXP).
+func (c *Client) isDesktop() bool {
+	return c != nil && c.clientProfile == ClientProfileDesktop && !c.guest
+}
+
+// ClientProfile returns the effective request profile ("web" or "desktop").
+func (c *Client) ClientProfile() string {
+	if c.isDesktop() {
+		return ClientProfileDesktop
+	}
+	return ClientProfileWeb
+}
+
+// requestSource returns the protocol requestSource integer (1 for web, 40 for Windows desktop).
+func (c *Client) requestSource() int {
+	if c.isDesktop() {
+		return requestSourceJXP
+	}
+	return requestSourceBardWeb
+}
+
+// requestSourceName returns the request_source label used in telemetry reporting.
+func (c *Client) requestSourceName() string {
+	if c.isDesktop() {
+		return "SOURCE_JXP"
+	}
+	return "SOURCE_BARD_WEB"
+}
+
+func (c *Client) userAgent() string {
+	if c.isDesktop() {
+		return desktopUserAgent
+	}
+	return ChromeUserAgent(c.chromeBuild().major)
+}
+
+func (c *Client) brands() string {
+	if c.isDesktop() {
+		return desktopBrands
+	}
+	return c.chromeBuild().brands
+}
+
+func (c *Client) fullBrands() string {
+	if c.isDesktop() {
+		return desktopFullBrands
+	}
+	return c.chromeBuild().fullBrands
+}
+
+func (c *Client) browserVersion() string {
+	if c.isDesktop() {
+		return desktopChromiumVersion
+	}
+	return c.chromeBuild().version
+}
+
+// applyChromeHeaders sets User-Agent, low-entropy client hints, and accept-language for the bound profile; when google is true, it also sets Google-specific client hints and browser headers.
 func (c *Client) applyChromeHeaders(req *http.Request, google bool) {
+	if c.isDesktop() {
+		req.Header.Set("user-agent", desktopUserAgent)
+		req.Header.Set("accept-language", c.language)
+		req.Header.Set("sec-ch-ua", desktopBrands)
+		req.Header.Set("sec-ch-ua-mobile", "?0")
+		req.Header.Set("sec-ch-ua-platform", `"Windows"`)
+		if !google {
+			return
+		}
+		req.Header.Set("sec-ch-ua-arch", `"x86"`)
+		req.Header.Set("sec-ch-ua-bitness", `"64"`)
+		req.Header.Set("sec-ch-ua-form-factors", `"Desktop"`)
+		req.Header.Set("sec-ch-ua-full-version", strconv.Quote(desktopChromiumVersion))
+		req.Header.Set("sec-ch-ua-full-version-list", desktopFullBrands)
+		req.Header.Set("sec-ch-ua-model", `""`)
+		req.Header.Set("sec-ch-ua-platform-version", `"10.0.0"`)
+		req.Header.Set("sec-ch-ua-wow64", "?0")
+		return
+	}
 	b := c.chromeBuild()
 	req.Header.Set("user-agent", ChromeUserAgent(b.major))
 	req.Header.Set("accept-language", c.language)

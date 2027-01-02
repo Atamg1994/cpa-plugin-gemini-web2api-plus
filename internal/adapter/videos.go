@@ -3,7 +3,6 @@ package adapter
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -77,10 +76,20 @@ type videoResult struct {
 // runVideoJob generates a video and saves the output in an independent request trace, calling update on start and completion
 func runVideoJob(c *gin.Context, pool *balancer.AccountPool, store *requestdb.Store, job videoJob, update func(status string, result *videoResult)) {
 	startBackgroundJob(c, store, job.id, "videos", job.model, 1, 0, func(ctx context.Context, _ *gin.Context) (func(), error) {
+		if ctx.Err() != nil || isResponseJobCancelled(job.id) {
+			return nil, context.Canceled
+		}
 		update("in_progress", nil)
 		result := generateVideo(ctx, pool, store, job)
 		if result.err != nil {
 			return nil, result.err
+		}
+		if ctx.Err() != nil || isResponseJobCancelled(job.id) {
+			if result.file.ID != "" {
+				_, _ = store.DeleteFile(context.Background(), result.file.ID)
+				_, _ = store.DeleteFile(context.Background(), videoThumbnailFileID(result.file.ID))
+			}
+			return nil, context.Canceled
 		}
 		return func() { update("completed", &result) }, nil
 	}, func(_ context.Context, _ *gin.Context, err error) func() {
@@ -88,7 +97,7 @@ func runVideoJob(c *gin.Context, pool *balancer.AccountPool, store *requestdb.St
 	})
 }
 
-// generateVideo invokes Create video and writes the generated output to file storage
+// generateVideo invokes Create video and writes the generated output directly to file storage without base64 round-trips for large videos.
 func generateVideo(ctx context.Context, pool *balancer.AccountPool, store *requestdb.Store, job videoJob) videoResult {
 	result, accountID, err := runGeneration(ctx, pool, job.session, sessionContinue, job.model, job.id, generationMedia{aspectRatio: job.size}, gemini.ThinkingLow, ToolBridge{},
 		func(client *gemini.Client, _ bool) (string, []gemini.FileData, error) {
@@ -102,9 +111,6 @@ func generateVideo(ctx context.Context, pool *balancer.AccountPool, store *reque
 			}
 			return prompt, append(job.files, gemini.FileData{Data: data, FileName: "input_reference", MimeType: http.DetectContentType(data)}), nil
 		}, nil, nil)
-	if err == nil {
-		err = inlineResultMedia(ctx, &result)
-	}
 	if err != nil {
 		return videoResult{err: err}
 	}
@@ -112,20 +118,38 @@ func generateVideo(ctx context.Context, pool *balancer.AccountPool, store *reque
 		if media.Type != gemini.MediaGeneratedVideo {
 			continue
 		}
-		mimeType, encoded, ok := splitDataURL(media.URL)
-		if !ok {
+		var data []byte
+		mimeType := media.MIMEType
+		if parsedMIME, encoded, ok := splitDataURL(media.URL); ok {
+			rawBytes, decodeErr := decodeBase64(encoded)
+			if decodeErr != nil {
+				return videoResult{err: decodeErr}
+			}
+			mimeType, data = parsedMIME, rawBytes
+		} else if result.Client != nil && media.URL != "" {
+			downloaded, fetchErr := result.Client.FetchMediaContent(ctx, media)
+			if fetchErr != nil {
+				return videoResult{err: fetchErr}
+			}
+			data = downloaded
+			if mimeType == "" {
+				mimeType = http.DetectContentType(data)
+			}
+		} else {
 			continue
 		}
-		data, err := base64.StdEncoding.DecodeString(encoded)
-		if err != nil {
-			return videoResult{err: err}
+		if ctx.Err() != nil || isResponseJobCancelled(job.id) {
+			return videoResult{err: context.Canceled}
 		}
 		name := media.FileName
 		if name == "" {
 			name = job.id + ".mp4"
 		}
+		if mimeType == "" {
+			mimeType = "video/mp4"
+		}
 		created := time.Now()
-		file, err := store.CreateFile(context.WithoutCancel(ctx), requestdb.StoredFile{
+		file, err := store.CreateFile(ctx, requestdb.StoredFile{
 			ID: randomID("", 12, true), CreatedAt: created, ExpiresAt: created.Add(requestdb.GeneratedRetention),
 			Filename: filepath.Base(name), MIMEType: mimeType, Purpose: "video", Source: "generated",
 		}, bytes.NewReader(data))

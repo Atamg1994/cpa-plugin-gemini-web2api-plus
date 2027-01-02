@@ -322,10 +322,11 @@ func (store *Store) enqueue(item write) {
 	}
 }
 
-// run coalesces items arriving within commitWindow into single transactions, commits early on flush requests, and prunes expired data every pruneInterval.
+// run coalesces items arriving within commitWindow into single transactions, commits early on flush requests, and prunes expired data every pruneInterval after an initial startup delay.
 func (store *Store) run() {
 	defer close(store.done)
-	store.prune()
+	initialPrune := time.NewTimer(15 * time.Second)
+	defer initialPrune.Stop()
 	prune := time.NewTicker(pruneInterval)
 	defer prune.Stop()
 	window := time.NewTimer(commitWindow)
@@ -357,35 +358,53 @@ func (store *Store) run() {
 			}
 		case <-window.C:
 			commit()
+		case <-initialPrune.C:
+			commit()
+			store.prune()
 		case <-prune.C:
+			commit()
 			store.prune()
 		}
 	}
 }
 
-// flush waits until all previously queued writes have committed so queries observe finished requests.
+// flush waits until all previously queued writes have committed so queries observe finished requests, without holding RLock while the queue is congested.
 func (store *Store) flush() {
-	store.mu.RLock()
-	if store.closed {
-		store.mu.RUnlock()
-		return
-	}
 	flushed := make(chan struct{})
-	timer := time.NewTimer(3 * time.Second)
-	defer timer.Stop()
-	select {
-	case store.writes <- write{flushed: flushed}:
-		store.mu.RUnlock()
-	case <-store.done:
-		store.mu.RUnlock()
-		return
-	case <-timer.C:
-		store.mu.RUnlock()
-		return
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		store.mu.RLock()
+		if store.closed {
+			store.mu.RUnlock()
+			return
+		}
+		select {
+		case store.writes <- write{flushed: flushed}:
+			store.mu.RUnlock()
+			goto waitFlush
+		default:
+			store.mu.RUnlock()
+		}
+		if time.Now().After(deadline) {
+			return
+		}
+		select {
+		case <-store.done:
+			return
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
+waitFlush:
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		remaining = time.Second
+	}
+	timer := time.NewTimer(remaining)
+	defer timer.Stop()
 	select {
 	case <-flushed:
 	case <-store.done:
+	case <-timer.C:
 	}
 }
 
@@ -647,22 +666,57 @@ func (store *Store) rebuildRollups(tables []string) (err error) {
 	return tx.Commit()
 }
 
-// prune deletes expired data and reclaims free pages: requests, rollups, and logs retain from the start of the cutoff local day so every tier covers the same range; responses, videos, and files use their own retention periods.
+const pruneBatchSize = 5000
+
+func deleteOldBatched(db *sql.DB, table string, column string, cutoff int64) error {
+	query := `DELETE FROM ` + table + ` WHERE rowid IN (SELECT rowid FROM ` + table + ` WHERE ` + column + ` < ? LIMIT ?)`
+	for {
+		res, err := db.Exec(query, cutoff, pruneBatchSize)
+		if err != nil {
+			return err
+		}
+		affected, _ := res.RowsAffected()
+		if affected < pruneBatchSize {
+			return nil
+		}
+	}
+}
+
+// deleteOldRollupBatched deletes expired rows from composite-PK WITHOUT ROWID rollup tables (hours/days) in batches.
+func deleteOldRollupBatched(db *sql.DB, table string, cutoff int64) error {
+	query := `DELETE FROM ` + table + ` WHERE (start, model, account, protocol, api_key, state, status) IN (SELECT start, model, account, protocol, api_key, state, status FROM ` + table + ` WHERE start < ? LIMIT ?)`
+	for {
+		res, err := db.Exec(query, cutoff, pruneBatchSize)
+		if err != nil {
+			return err
+		}
+		affected, _ := res.RowsAffected()
+		if affected < pruneBatchSize {
+			return nil
+		}
+	}
+}
+
+// prune deletes expired data in batches and reclaims free pages: requests, rollups, and logs retain from the start of the cutoff local day so every tier covers the same range; responses, videos, and files use their own retention periods.
 func (store *Store) prune() {
+	if err := store.pruneErr(); err != nil {
+		logging.Error(logging.SourceService, "failed to prune request ledger", "error", err)
+	}
+}
+
+func (store *Store) pruneErr() error {
 	now := time.Now()
 	day, _ := localDay(now.Add(-usageRetention).UnixMilli())
 	hour := floorDiv(day, hourMS) * hourMS
-	_, requestsErr := store.db.Exec(`DELETE FROM requests WHERE time < ?`, hour)
-	_, hoursErr := store.db.Exec(`DELETE FROM hours WHERE start < ?`, hour)
-	_, daysErr := store.db.Exec(`DELETE FROM days WHERE start < ?`, day)
-	_, logsErr := store.db.Exec(`DELETE FROM logs WHERE time < ?`, hour)
-	_, responsesErr := store.db.Exec(`DELETE FROM stored_responses WHERE created_at < ?`, now.Add(-responseRetention).UnixMilli())
-	_, videosErr := store.db.Exec(`DELETE FROM videos WHERE created_at < ?`, now.Add(-GeneratedRetention).UnixMilli())
+	requestsErr := deleteOldBatched(store.db, "requests", "time", hour)
+	hoursErr := deleteOldRollupBatched(store.db, "hours", hour)
+	daysErr := deleteOldRollupBatched(store.db, "days", day)
+	logsErr := deleteOldBatched(store.db, "logs", "time", hour)
+	responsesErr := deleteOldBatched(store.db, "stored_responses", "created_at", now.Add(-responseRetention).UnixMilli())
+	videosErr := deleteOldBatched(store.db, "videos", "created_at", now.Add(-GeneratedRetention).UnixMilli())
 	store.purgeFiles(context.Background())
 	reclaimErr := reclaim(context.Background(), store.db)
-	if err := errors.Join(requestsErr, hoursErr, daysErr, logsErr, responsesErr, videosErr, reclaimErr); err != nil {
-		logging.Error(logging.SourceService, "failed to prune request ledger", "error", err)
-	}
+	return errors.Join(requestsErr, hoursErr, daysErr, logsErr, responsesErr, videosErr, reclaimErr)
 }
 
 // alignDays rebuilds all local-day rollups from hourly rollups and raw records if day bucket starts do not match the current server timezone.

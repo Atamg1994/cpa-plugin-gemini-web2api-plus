@@ -22,6 +22,7 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/logging"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/proxypool"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/resident"
 )
 
 // Settings holds configuration for account lifecycle management.
@@ -38,6 +39,26 @@ type Settings struct {
 	AuthDir string
 	// Concurrency is the maximum number of concurrent upstream requests per account.
 	Concurrency int
+	// ClientProfile selects the upstream request identity profile ("desktop" or "web").
+	ClientProfile string
+	// DataDir is the plugin data directory used for persistent WAA interpreter caches and state.
+	DataDir string
+	// ResidentWorker selects the resident worker backend: "waa" | "browser" | "off" (empty defaults to "off" unless ResidentBrowser is true).
+	ResidentWorker string
+	// WarmWorkers controls how many accounts to warm at startup (-1 all, 0 lazy, N > 0 first N).
+	WarmWorkers int
+	// MaxActiveWorkers caps concurrently active resident workers (0 unlimited, N > 0 LRU-evicts excess).
+	MaxActiveWorkers int
+	// WarmStartupConcurrency limits cold-start warm concurrency (<= 0 defaults to 2).
+	WarmStartupConcurrency int
+	// WAAShards caps SpiderMonkey OS worker threads (<= 0 auto).
+	WAAShards int
+	// ResidentBrowser is a legacy option that enables headless Chrome resident mode when ResidentWorker is empty.
+	ResidentBrowser bool
+	// ChromePath overrides the local Chrome / Chromium / Edge / Brave executable path.
+	ChromePath string
+	// GuestEnabled controls whether the guest session is enabled.
+	GuestEnabled bool
 }
 
 // Manager runs initialization, failure recovery, and cookie rotation for each account and supports runtime additions and removals.
@@ -59,10 +80,38 @@ type Manager struct {
 	guestMu sync.Mutex
 	// initSlots limits concurrent account initializations per egress (proxy URL, or empty for direct), guarded by mu.
 	initSlots map[string]chan struct{}
+	// proxyCancel and proxyDone manage background proxy watcher pause and exit.
+	proxyCancel context.CancelFunc
+	proxyDone   chan struct{}
+	// paused marks the manager paused, stopping account rotation, guest keepalive, and proxy probing.
+	paused bool
+	// guestEnabled controls whether guest sessions may start or relaunch.
+	guestEnabled bool
+	// pausedCooldowns snapshots unexpired runtime cooldowns per account while paused and restores them on Resume.
+	pausedCooldowns map[string][]balancer.Cooldown
 	// onCredentialsUpdated runs after background cookie rotation persists updated credentials.
 	onCredentialsUpdated func(accountID string)
 	// onSessionExpired runs when an account transitions to auth_required due to expired session credentials.
 	onSessionExpired func(accountID string, err error)
+	// resident manages resident BotGuard workers (in-process SpiderMonkey WAA or headless Chrome).
+	resident *resident.Manager
+}
+
+func buildResidentManagerOptions(settings Settings) resident.ManagerOptions {
+	mode := resident.NormalizeWorkerMode(settings.ResidentWorker, settings.ResidentBrowser, resident.WorkerModeOff)
+	cacheDir := ""
+	if strings.TrimSpace(settings.DataDir) != "" {
+		cacheDir = filepath.Join(strings.TrimSpace(settings.DataDir), "waa-cache")
+	}
+	return resident.ManagerOptions{
+		Mode:                   mode,
+		WarmWorkers:            settings.WarmWorkers,
+		MaxActiveWorkers:       settings.MaxActiveWorkers,
+		WarmStartupConcurrency: settings.WarmStartupConcurrency,
+		WAAShards:              settings.WAAShards,
+		CacheDir:               cacheDir,
+		ChromePath:             strings.TrimSpace(settings.ChromePath),
+	}
 }
 
 // initsPerExit caps concurrent account initializations sharing the same egress.
@@ -120,10 +169,32 @@ func New(ctx context.Context, pool *balancer.AccountPool, settings Settings) *Ma
 	manager := &Manager{
 		ctx: ctx, pool: pool, settings: settings, accounts: make(map[string]*managed),
 		proxies: proxypool.New(config.SplitList(settings.Proxy)), proxyCheck: make(chan struct{}, 1),
+		guestEnabled: settings.GuestEnabled,
+		resident:     resident.NewManager(ctx, buildResidentManagerOptions(settings)),
 	}
 	pool.OnTransportError(manager.requestProxyCheck)
 	pool.OnCaptcha(manager.handleCaptcha)
 	return manager
+}
+
+// SetGuestEnabled updates whether guest sessions are allowed to run.
+func (m *Manager) SetGuestEnabled(enabled bool) {
+	m.mu.Lock()
+	m.guestEnabled = enabled
+	m.settings.GuestEnabled = enabled
+	m.mu.Unlock()
+}
+
+func (m *Manager) isPaused() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.paused
+}
+
+func (m *Manager) isGuestEnabled() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.guestEnabled
 }
 
 // Pool returns the account pool.
@@ -138,7 +209,15 @@ func (m *Manager) Settings() Settings {
 	return m.settings
 }
 
-// Start registers and starts all accounts and the guest session, returning after initial initialization finishes for all.
+// ResidentStatus returns the resident worker pool state and per-account warm status.
+func (m *Manager) ResidentStatus() resident.PoolStatus {
+	if m == nil || m.resident == nil {
+		return resident.PoolStatus{Accounts: []resident.AccountStatus{}}
+	}
+	return m.resident.Status()
+}
+
+// Start registers and starts all accounts and the guest session, returning after initial initialization finishes for all; when paused before Start, accounts are registered without launching background workers.
 func (m *Manager) Start(accounts []auth.LoadedAccount) {
 	for _, account := range accounts {
 		m.proxies.SetFixed(account.ID, fixedProxy(account))
@@ -148,10 +227,219 @@ func (m *Manager) Start(accounts []auth.LoadedAccount) {
 		wait.Add(1)
 		m.launch(account, nil, nil, wait.Done)
 	}
-	wait.Add(1)
-	m.launchGuest(nil, wait.Done)
+	if m.isGuestEnabled() && !m.isPaused() {
+		wait.Add(1)
+		m.launchGuest(nil, wait.Done)
+	}
 	wait.Wait()
-	go m.watchProxies()
+	m.startProxyWatcher()
+}
+
+func (m *Manager) startProxyWatcher() {
+	m.mu.Lock()
+	if m.paused || m.proxyCancel != nil || m.ctx.Err() != nil {
+		m.mu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithCancel(m.ctx)
+	done := make(chan struct{})
+	m.proxyCancel = cancel
+	m.proxyDone = done
+	m.mu.Unlock()
+	go func() {
+		defer close(done)
+		m.watchProxies(ctx)
+	}()
+}
+
+func (m *Manager) stopProxyWatcher() {
+	m.mu.Lock()
+	cancel := m.proxyCancel
+	done := m.proxyDone
+	m.proxyCancel = nil
+	m.proxyDone = nil
+	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+		<-done
+	}
+}
+
+// Pause stops all background account workers, guest keepalive, and proxy probing, releasing idle connections and snapshotting unexpired cooldowns.
+func (m *Manager) Pause() {
+	cooldowns := m.pool.Cooldowns()
+	m.mu.Lock()
+	if m.paused {
+		m.mu.Unlock()
+		return
+	}
+	m.paused = true
+	if len(cooldowns) > 0 {
+		byAccount := make(map[string][]balancer.Cooldown)
+		for _, cd := range cooldowns {
+			byAccount[cd.Account] = append(byAccount[cd.Account], cd)
+		}
+		m.pausedCooldowns = byAccount
+	} else {
+		m.pausedCooldowns = nil
+	}
+	ids := append([]string(nil), m.order...)
+	m.mu.Unlock()
+
+	m.stopProxyWatcher()
+
+	m.guestMu.Lock()
+	m.mu.Lock()
+	guest := m.guest
+	m.guest = nil
+	m.mu.Unlock()
+	if guest != nil && guest.cancel != nil {
+		guest.cancel()
+		<-guest.done
+	}
+	if client := m.pool.Client(gemini.GuestID); client != nil {
+		client.CloseIdleConnections()
+	}
+	m.pool.Remove(gemini.GuestID)
+	m.proxies.Release(gemini.GuestID)
+	m.guestMu.Unlock()
+
+	for _, id := range ids {
+		unlock := m.operate(id)
+		_, _ = m.stop(id)
+		if client := m.pool.Client(id); client != nil {
+			client.SetResident(nil)
+			client.CloseIdleConnections()
+		}
+		unlock()
+	}
+	if m.resident != nil {
+		m.resident.StopAll()
+	}
+}
+
+func (m *Manager) takePausedCooldowns(accountID string) []balancer.Cooldown {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.pausedCooldowns) == 0 {
+		return nil
+	}
+	saved := m.pausedCooldowns[accountID]
+	delete(m.pausedCooldowns, accountID)
+	if len(saved) == 0 {
+		return nil
+	}
+	now := time.Now()
+	active := make([]balancer.Cooldown, 0, len(saved))
+	for _, cd := range saved {
+		if now.Before(cd.Until) {
+			active = append(active, cd)
+		}
+	}
+	return active
+}
+
+// Resume restarts paused account workers, guest keepalive, and proxy probing, preserving unexpired runtime cooldowns.
+func (m *Manager) Resume(guestEnabled bool) {
+	m.mu.Lock()
+	m.guestEnabled = guestEnabled
+	m.settings.GuestEnabled = guestEnabled
+	if !m.paused {
+		m.mu.Unlock()
+		return
+	}
+	m.paused = false
+	ids := append([]string(nil), m.order...)
+	m.mu.Unlock()
+
+	for _, id := range ids {
+		unlock := m.operate(id)
+		m.mu.Lock()
+		entry := m.accounts[id]
+		pausedNow := m.paused
+		hasWorker := entry != nil && entry.cancel != nil
+		m.mu.Unlock()
+		if !pausedNow && entry != nil && !entry.account.Disabled && !hasWorker && m.ctx.Err() == nil {
+			m.launch(entry.account, nil, nil, func() {})
+		}
+		unlock()
+	}
+	m.mu.Lock()
+	leftover := m.pausedCooldowns
+	m.pausedCooldowns = nil
+	m.mu.Unlock()
+	if len(leftover) > 0 {
+		now := time.Now()
+		var rest []balancer.Cooldown
+		for _, cds := range leftover {
+			for _, cd := range cds {
+				if now.Before(cd.Until) {
+					rest = append(rest, cd)
+				}
+			}
+		}
+		if len(rest) > 0 {
+			m.pool.RestoreCooldowns(rest)
+		}
+	}
+	if guestEnabled && m.ctx.Err() == nil {
+		m.guestMu.Lock()
+		m.mu.Lock()
+		hasGuest := m.guest != nil
+		pausedNow := m.paused
+		m.mu.Unlock()
+		if !hasGuest && !pausedNow {
+			m.launchGuest(nil, func() {})
+		}
+		m.guestMu.Unlock()
+	}
+	m.startProxyWatcher()
+}
+
+// Close stops all account, guest, and proxy watcher goroutines and closes idle connections and background telemetry on all pooled clients.
+func (m *Manager) Close() {
+	m.mu.Lock()
+	m.paused = true
+	m.mu.Unlock()
+	m.stopProxyWatcher()
+
+	m.guestMu.Lock()
+	m.mu.Lock()
+	guest := m.guest
+	m.guest = nil
+	ids := append([]string(nil), m.order...)
+	m.mu.Unlock()
+	if guest != nil && guest.cancel != nil {
+		guest.cancel()
+		<-guest.done
+	}
+	if client := m.pool.Client(gemini.GuestID); client != nil {
+		client.CloseIdleConnections()
+	}
+	m.guestMu.Unlock()
+
+	closed := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		unlock := m.operate(id)
+		_, _ = m.stop(id)
+		if client := m.pool.Client(id); client != nil {
+			client.CloseIdleConnections()
+		}
+		closed[id] = struct{}{}
+		unlock()
+	}
+	for _, acc := range m.pool.Status().Accounts {
+		if _, ok := closed[acc.AccountID]; ok {
+			continue
+		}
+		if client := m.pool.Client(acc.AccountID); client != nil {
+			client.SetResident(nil)
+			client.CloseIdleConnections()
+		}
+	}
+	if m.resident != nil {
+		m.resident.Close()
+	}
 }
 
 // guestReloadInterval is how often the guest session reloads the home page and model catalog, matching the default account rotation interval.
@@ -179,11 +467,22 @@ func (m *Manager) launchGuest(previous *managed, firstDone func()) {
 		return
 	}
 	if previous == nil {
+		oldClient := m.pool.Client(gemini.GuestID)
 		m.pool.SetClient(gemini.GuestID, client)
+		if oldClient != nil && oldClient != client {
+			oldClient.CloseIdleConnections()
+		}
+	}
+	m.mu.Lock()
+	if m.paused || !m.guestEnabled || m.ctx.Err() != nil {
+		m.mu.Unlock()
+		client.CloseIdleConnections()
+		m.handover(gemini.GuestID, nil, previous)
+		firstDone()
+		return
 	}
 	ctx, cancel := context.WithCancel(m.ctx)
 	entry := &managed{cancel: cancel, done: make(chan struct{})}
-	m.mu.Lock()
 	m.guest = entry
 	m.mu.Unlock()
 	go func() {
@@ -261,11 +560,13 @@ func (m *Manager) runGuest(ctx context.Context, proxy string, client *gemini.Cli
 	}
 }
 
-// StopGuest stops and removes the guest session from the pool.
+// StopGuest stops and removes the guest session from the account and proxy pools.
 func (m *Manager) StopGuest() {
 	m.guestMu.Lock()
 	defer m.guestMu.Unlock()
 	m.mu.Lock()
+	m.guestEnabled = false
+	m.settings.GuestEnabled = false
 	entry := m.guest
 	m.guest = nil
 	m.mu.Unlock()
@@ -273,11 +574,19 @@ func (m *Manager) StopGuest() {
 		entry.cancel()
 		<-entry.done
 	}
+	if client := m.pool.Client(gemini.GuestID); client != nil {
+		client.CloseIdleConnections()
+	}
 	m.pool.Remove(gemini.GuestID)
+	m.proxies.Release(gemini.GuestID)
 }
 
 // RelaunchGuest recreates and starts the guest session.
 func (m *Manager) RelaunchGuest() {
+	m.SetGuestEnabled(true)
+	if m.isPaused() {
+		return
+	}
 	m.relaunchGuest()
 }
 
@@ -323,11 +632,12 @@ func (m *Manager) WaitFirstInit(ctx context.Context, accountID string) {
 	}
 }
 
-// handover switches the pool to client during a replacement launch and then stops previous; no-op when previous is nil.
+// handover switches the pool to client during a replacement launch, stops previous, and closes the old client's idle connections; no-op when previous is nil.
 func (m *Manager) handover(accountID string, client *gemini.Client, previous *managed) {
 	if previous == nil {
 		return
 	}
+	oldClient := m.pool.Client(accountID)
 	if client != nil {
 		m.pool.SetClient(accountID, client)
 	}
@@ -335,25 +645,36 @@ func (m *Manager) handover(accountID string, client *gemini.Client, previous *ma
 		previous.cancel()
 		<-previous.done
 	}
+	if oldClient != nil && oldClient != client {
+		oldClient.CloseIdleConnections()
+	}
 }
 
 // chromeVersionFor returns the Chrome major version an account should use, overridden in tests to simulate version rollover.
 var chromeVersionFor = gemini.ChromeVersion
+
+func (m *Manager) targetChromeVersion(accountID string) int {
+	if gemini.NormalizeClientProfile(m.Settings().ClientProfile) == gemini.ClientProfileDesktop {
+		return gemini.DesktopChromiumMajor()
+	}
+	return chromeVersionFor(accountID)
+}
 
 // launch creates an account client and starts its lifecycle, calling firstDone after initial init or when disabled; accounts with an auth file use its current cookies, renewal material, and settings; if previous is non-nil, it continues serving until the new client finishes initial init.
 func (m *Manager) launch(account auth.LoadedAccount, previous *managed, firstDoneCh chan struct{}, firstDone func()) {
 	if account.File != nil {
 		account = account.File.Account()
 	}
-	account.Source.Chrome = chromeVersionFor(account.ID)
+	settings := m.Settings()
+	account.Source.ClientProfile = settings.ClientProfile
+	account.Source.Chrome = m.targetChromeVersion(account.ID)
 	account, entry := m.register(account, previous, firstDoneCh, &firstDone)
-	if account.Disabled {
+	if account.Disabled || m.isPaused() {
 		m.handover(account.ID, nil, previous)
 		firstDone()
 		return
 	}
 
-	settings := m.Settings()
 	account.Source.Concurrency = settings.Concurrency
 	client, err := gemini.NewClient(account.Source, account.ProxyURL, settings.SaveHistory)
 	if err != nil {
@@ -364,11 +685,22 @@ func (m *Manager) launch(account auth.LoadedAccount, previous *managed, firstDon
 		return
 	}
 	if previous == nil {
+		oldClient := m.pool.Client(account.ID)
 		m.pool.SetClient(account.ID, client)
+		if oldClient != nil && oldClient != client {
+			oldClient.CloseIdleConnections()
+		}
 	}
-	m.start(entry, func(ctx context.Context) {
+	if saved := m.takePausedCooldowns(account.ID); len(saved) > 0 {
+		m.pool.RestoreCooldowns(saved)
+	}
+	if !m.start(entry, func(ctx context.Context) {
 		m.run(ctx, account, client, previous, firstDone)
-	})
+	}) {
+		client.CloseIdleConnections()
+		m.handover(account.ID, nil, previous)
+		firstDone()
+	}
 }
 
 // register assigns a proxy for account, registers or updates it in the pool, and records its entry in m.accounts.
@@ -413,14 +745,21 @@ func (m *Manager) register(account auth.LoadedAccount, previous *managed, firstD
 	return account, entry
 }
 
-// start launches run under m.ctx and stores cancel and done channels on entry.
-func (m *Manager) start(entry *managed, run func(ctx context.Context)) {
+// start launches run under m.ctx and stores cancel and done channels on entry; returns false when paused or cancelled.
+func (m *Manager) start(entry *managed, run func(ctx context.Context)) bool {
+	m.mu.Lock()
+	if m.paused || m.ctx.Err() != nil {
+		m.mu.Unlock()
+		return false
+	}
 	ctx, cancel := context.WithCancel(m.ctx)
 	entry.cancel, entry.done = cancel, make(chan struct{})
+	m.mu.Unlock()
 	go func() {
 		defer close(entry.done)
 		run(ctx)
 	}()
+	return true
 }
 
 // initSlot returns the initialization slot semaphore channel for egress proxy.
@@ -490,7 +829,75 @@ func (m *Manager) run(ctx context.Context, account auth.LoadedAccount, client *g
 		}
 	}
 	first()
+	detachResident := m.attachResidentAsync(ctx, account, client)
+	defer detachResident()
 	m.runRotation(ctx, account, client)
+}
+
+// attachResidentAsync attaches a ready account to the resident worker pool (immediate lightweight handle + background warmup in WAA mode, async isolated tab in browser mode) and returns a cleanup detach callback.
+func (m *Manager) attachResidentAsync(ctx context.Context, account auth.LoadedAccount, client *gemini.Client) func() {
+	if m.resident == nil || !m.resident.Enabled() || client == nil {
+		return func() {}
+	}
+	var (
+		mu       sync.Mutex
+		detached bool
+		attached gemini.ResidentRuntime
+	)
+	profile := m.Settings().ClientProfile
+	cfg := resident.AccountConfig{
+		AccountID:     account.ID,
+		ProxyURL:      account.ProxyURL,
+		ClientProfile: profile,
+		AuthUser:      account.Source.AuthUser,
+		Cookies:       client.CookiesSnapshot,
+		OnCookiesUpdated: func(cookies []gemini.Cookie) {
+			if mergeErr := client.MergeCookies(cookies); mergeErr != nil {
+				logging.Debug(account.ID, "failed to merge resident worker cookies", "error", mergeErr)
+			}
+		},
+	}
+	bind := func() {
+		session, err := m.resident.Attach(ctx, cfg)
+		mu.Lock()
+		alreadyDetached := detached
+		if !alreadyDetached && session != nil {
+			attached = session
+		}
+		mu.Unlock()
+
+		if alreadyDetached {
+			if session != nil {
+				m.resident.Detach(account.ID, session)
+			}
+			client.SetResident(nil)
+			return
+		}
+		if session != nil {
+			client.SetResident(session)
+		}
+		if err != nil && ctx.Err() == nil {
+			logging.Warn(account.ID, "resident worker not ready yet; falling back to tokenless channel while recovering in background", "error", err)
+		}
+	}
+	if m.resident.Mode() == resident.WorkerModeWAA {
+		// WAA Attach is non-blocking (warmup runs in background), so bind the handle synchronously before any first request arrives.
+		bind()
+	} else {
+		go bind()
+	}
+
+	return func() {
+		mu.Lock()
+		detached = true
+		sess := attached
+		attached = nil
+		mu.Unlock()
+		client.SetResident(nil)
+		if sess != nil {
+			m.resident.Detach(account.ID, sess)
+		}
+	}
 }
 
 // runRotation periodically rotates cookies after initial account readiness until ctx is cancelled or Chrome major version advances.
@@ -520,7 +927,7 @@ func (m *Manager) runRotation(ctx context.Context, account auth.LoadedAccount, c
 			}
 			logging.Debug(account.ID, "cookie rotation completed", "duration", time.Since(started), "next", next)
 			m.notifyCredentialsUpdated(account.ID)
-			if target := chromeVersionFor(account.ID); target != client.ChromeVersion() {
+			if target := m.targetChromeVersion(account.ID); target != client.ChromeVersion() {
 				logging.Info(account.ID, "Chrome version pool advanced; replacing account client", "old_version", client.ChromeVersion(), "new_version", target)
 				go m.replaceClient(account.ID, client)
 				return
@@ -703,14 +1110,19 @@ func (m *Manager) state(accountID string) string {
 func (m *Manager) stop(accountID string) (*managed, error) {
 	m.mu.Lock()
 	entry := m.accounts[accountID]
+	var cancel context.CancelFunc
+	var done chan struct{}
+	if entry != nil && entry.cancel != nil {
+		cancel, done = entry.cancel, entry.done
+		entry.cancel = nil
+	}
 	m.mu.Unlock()
 	if entry == nil {
 		return nil, fmt.Errorf("account %q does not exist", accountID)
 	}
-	if entry.cancel != nil {
-		entry.cancel()
-		<-entry.done
-		entry.cancel = nil
+	if cancel != nil {
+		cancel()
+		<-done
 	}
 	return entry, nil
 }
@@ -740,6 +1152,7 @@ func (m *Manager) Remove(accountID string) error {
 			return fmt.Errorf("delete auth state %s: %w", path, err)
 		}
 		_ = os.Remove(filepath.Join(filepath.Dir(path), chromeauth.CamoufoxFingerprintFileName))
+		_ = os.RemoveAll(filepath.Join(filepath.Dir(path), chromeauth.CamoufoxProfileDirName))
 		_ = os.Remove(filepath.Dir(path))
 	}
 	logging.Info(accountID, "account removed")
@@ -755,6 +1168,9 @@ func (m *Manager) SetEnabled(accountID string, enabled bool) error {
 	}
 	if entry.account.File != nil {
 		if err := entry.account.File.SetDisabled(!enabled); err != nil {
+			if !entry.account.Disabled {
+				_ = m.restart(entry.account)
+			}
 			return err
 		}
 	}
@@ -788,6 +1204,9 @@ func (m *Manager) SetProxy(accountID string, proxy string) error {
 	}
 	if entry.account.File != nil {
 		if err := entry.account.File.SetProxy(proxy); err != nil {
+			if !entry.account.Disabled {
+				_ = m.restart(entry.account)
+			}
 			return err
 		}
 	}
@@ -809,7 +1228,8 @@ func (m *Manager) TemporaryClient(ctx context.Context, accountID string) (*gemin
 	if account.File != nil {
 		account = account.File.Account()
 	}
-	account.Source.Chrome = chromeVersionFor(account.ID)
+	account.Source.ClientProfile = settings.ClientProfile
+	account.Source.Chrome = m.targetChromeVersion(account.ID)
 	proxy := fixedProxy(account)
 	switch proxy {
 	case "":
@@ -833,6 +1253,9 @@ func (m *Manager) TemporaryClient(ctx context.Context, accountID string) (*gemin
 // Verify reinitializes an account and returns the outcome.
 func (m *Manager) Verify(accountID string) error {
 	defer m.operate(accountID)()
+	if m.isPaused() {
+		return fmt.Errorf("service is paused; cannot verify account %q", accountID)
+	}
 	entry, err := m.stop(accountID)
 	if err != nil {
 		return err
@@ -846,7 +1269,10 @@ func (m *Manager) Verify(accountID string) error {
 	}
 	for _, account := range m.pool.Status().Accounts {
 		if account.AccountID == accountID && account.State != balancer.StateReady && account.State != balancer.StateCooldown {
-			return errors.New(account.LastError)
+			if strings.TrimSpace(account.LastError) != "" {
+				return errors.New(account.LastError)
+			}
+			return fmt.Errorf("account %q is not ready (state: %s)", accountID, account.State)
 		}
 	}
 	return nil
@@ -857,11 +1283,32 @@ func (m *Manager) SetSettings(settings Settings) {
 	m.mu.Lock()
 	previous := m.settings
 	m.settings = settings
+	m.guestEnabled = settings.GuestEnabled
+	paused := m.paused
 	ids := append([]string(nil), m.order...)
 	m.mu.Unlock()
 	if previous.Proxy != settings.Proxy {
 		m.proxies.SetProxies(config.SplitList(settings.Proxy))
-		m.requestProxyCheck()
+		if !paused {
+			m.requestProxyCheck()
+		}
+	}
+	prevResOpts := buildResidentManagerOptions(previous)
+	nextResOpts := buildResidentManagerOptions(settings)
+	residentChanged := prevResOpts != nextResOpts
+	residentReattach := prevResOpts.Mode != nextResOpts.Mode || (nextResOpts.Mode == resident.WorkerModeBrowser && prevResOpts.ChromePath != nextResOpts.ChromePath)
+	if m.resident != nil && residentChanged {
+		if residentReattach || nextResOpts.Mode == resident.WorkerModeOff {
+			for _, id := range ids {
+				if client := m.pool.Client(id); client != nil {
+					client.SetResident(nil)
+				}
+			}
+		}
+		m.resident.Configure(nextResOpts)
+	}
+	if paused {
+		return
 	}
 	var wait sync.WaitGroup
 	for _, id := range ids {
@@ -872,17 +1319,18 @@ func (m *Manager) SetSettings(settings Settings) {
 			m.mu.Lock()
 			entry := m.accounts[id]
 			m.mu.Unlock()
-			if entry == nil || entry.account.Disabled {
+			if entry == nil || entry.account.Disabled || m.isPaused() {
 				return
 			}
 			account := entry.account
 			proxyChanged := usesGlobalProxy(account) && m.proxies.Assign(id) != account.ProxyURL
-			if proxyChanged || previous.SaveHistory != settings.SaveHistory || previous.Concurrency != settings.Concurrency {
+			profileChanged := gemini.NormalizeClientProfile(previous.ClientProfile) != gemini.NormalizeClientProfile(settings.ClientProfile)
+			if proxyChanged || profileChanged || (residentReattach && nextResOpts.Mode != resident.WorkerModeOff) || previous.SaveHistory != settings.SaveHistory || previous.Concurrency != settings.Concurrency {
 				_ = m.await(func(firstDone func()) { m.launch(account, entry, nil, firstDone) })
 			}
 		}()
 	}
-	if previous.Proxy != settings.Proxy || previous.Concurrency != settings.Concurrency {
+	if settings.GuestEnabled && (previous.Proxy != settings.Proxy || previous.Concurrency != settings.Concurrency) {
 		wait.Add(1)
 		go func() {
 			defer wait.Done()
@@ -947,15 +1395,18 @@ func (m *Manager) ImportState(data []byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	unlock := m.operate(state.Metadata.ID)
 	m.mu.Lock()
 	existing := m.accounts[state.Metadata.ID]
 	m.mu.Unlock()
+	if err := file.Write(); err != nil {
+		unlock()
+		return "", err
+	}
 	if existing != nil && existing.account.File != nil {
 		existing.account.File.Detach()
 	}
-	if err := file.Write(); err != nil {
-		return "", err
-	}
+	unlock()
 	return m.addFile(file.Path())
 }
 

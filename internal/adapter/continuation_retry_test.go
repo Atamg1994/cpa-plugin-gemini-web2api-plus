@@ -30,7 +30,7 @@ func TestAttemptSuccessPreservesCooldownSetAfterStart(t *testing.T) {
 			close(ready)
 			<-finish
 			return generationResult{}, nil
-		}, nil, "")
+		}, nil, "", nil)
 	<-ready
 	// Windows may report the same timestamp for both ordered operations.
 	for !time.Now().After(attempt.started) {

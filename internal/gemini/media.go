@@ -68,7 +68,8 @@ func (c *Client) fetchMediaOnce(ctx context.Context, initialURL *url.URL, genera
 		if err != nil {
 			return nil, false, err
 		}
-		if generatedMedia {
+		googleHost := isGoogleMediaHost(currentURL.Hostname())
+		if generatedMedia && googleHost {
 			c.applyChromeHeaders(req, true)
 			req.Header.Set("accept", "*/*")
 			req.Header.Set("accept-encoding", "gzip, deflate, br, zstd")
@@ -86,7 +87,9 @@ func (c *Client) fetchMediaOnce(ctx context.Context, initialURL *url.URL, genera
 			req.Header[http.HeaderOrderKey] = generatedMediaHeaderOrder
 		} else {
 			c.applyChromeHeaders(req, false)
-			req.Header.Set("Referer", "https://gemini.google.com/")
+			if googleHost {
+				req.Header.Set("Referer", "https://gemini.google.com/")
+			}
 			req.Header.Set("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
 			req.Header[http.HeaderOrderKey] = xhrHeaderOrder
 		}
@@ -96,9 +99,11 @@ func (c *Client) fetchMediaOnce(ctx context.Context, initialURL *url.URL, genera
 		if err != nil {
 			return nil, false, transportProtocolError("downloading media", err)
 		}
-		if err := c.absorbResponseCookies(req.URL, resp); err != nil {
-			resp.Body.Close()
-			return nil, false, err
+		if googleHost {
+			if err := c.absorbResponseCookies(req.URL, resp); err != nil {
+				resp.Body.Close()
+				return nil, false, err
+			}
 		}
 		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 			location := resp.Header.Get("Location")
@@ -109,6 +114,12 @@ func (c *Client) fetchMediaOnce(ctx context.Context, initialURL *url.URL, genera
 			nextURL, err := currentURL.Parse(location)
 			if err != nil {
 				return nil, false, err
+			}
+			if nextURL.Scheme != "https" && nextURL.Scheme != "http" {
+				return nil, false, fmt.Errorf("unsupported media redirect scheme %q", nextURL.Scheme)
+			}
+			if currentURL.Scheme == "https" && nextURL.Scheme != "https" {
+				return nil, false, fmt.Errorf("refusing HTTPS downgrade media redirect to %q", nextURL.Scheme)
 			}
 			currentURL = nextURL
 			continue
@@ -196,23 +207,39 @@ func (c *Client) FetchRemoteMedia(ctx context.Context, mediaURL string, limit in
 	return nil, fmt.Errorf("exceeded %d redirects", maxMediaRedirects)
 }
 
+func isGoogleMediaHost(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	for _, domain := range []string{"google.com", "googleusercontent.com", "gstatic.com", "googleapis.com", "ggpht.com", "youtube.com"} {
+		if h == domain || strings.HasSuffix(h, "."+domain) {
+			return true
+		}
+	}
+	return false
+}
+
 // newMediaClient creates an HTTP client for fetching client-supplied media URLs: shares the account's request identity and proxy without cookies, resolves hosts before dialing, allows only public IPs, and tunnels verified IPs through the proxy.
 func newMediaClient(idle time.Duration, proxyURL string, major int) (tls_client.HttpClient, error) {
-	tunnel, err := NewHTTPClient(idle, proxyURL, major)
-	if err != nil {
-		return nil, err
-	}
 	build, err := chromeBuildFor(major)
 	if err != nil {
 		return nil, err
 	}
-	dialer := tunnel.GetDialer()
+	var dialContext func(ctx context.Context, network, address string) (net.Conn, error)
+	if strings.TrimSpace(proxyURL) == "" {
+		directDialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+		dialContext = directDialer.DialContext
+	} else {
+		tunnel, err := tls_client.NewHttpClient(tls_client.NewNoopLogger(), tls_client.WithProxyUrl(proxyURL))
+		if err != nil {
+			return nil, err
+		}
+		dialContext = tunnel.GetDialer().DialContext
+	}
 	client, err := tls_client.NewHttpClient(tls_client.NewNoopLogger(),
 		tls_client.WithTimeoutSeconds(0),
 		tls_client.WithClientProfile(build.clientProfile()),
 		tls_client.WithRandomTLSExtensionOrder(),
 		tls_client.WithNotFollowRedirects(),
-		tls_client.WithCookieJar(newCookieJar()),
+		tls_client.WithCookieJar(nil),
 		tls_client.WithDialContext(func(ctx context.Context, network, address string) (net.Conn, error) {
 			host, port, err := net.SplitHostPort(address)
 			if err != nil {
@@ -222,7 +249,7 @@ func newMediaClient(idle time.Duration, proxyURL string, major int) (tls_client.
 			if err != nil {
 				return nil, err
 			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(checked.String(), port))
+			return dialContext(ctx, network, net.JoinHostPort(checked.String(), port))
 		}),
 	)
 	if err != nil {

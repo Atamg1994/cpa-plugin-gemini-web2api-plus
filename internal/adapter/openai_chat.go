@@ -235,10 +235,8 @@ func ChatCompletionHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 				projection := newStreamProjection(bridge, includeThoughts)
 				result, err := generate(choice,
 					func(event gemini.Event) error {
-						if !usageOnly(event) {
-							stream.release()
-						}
 						return projection.project(event, func(event gemini.Event) error {
+							stream.release()
 							if err := writeRole(); err != nil {
 								return err
 							}
@@ -260,17 +258,26 @@ func ChatCompletionHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 					return
 				}
 				streamModel = result.Model
+				if err := inlineResultMedia(c.Request.Context(), &result); err != nil {
+					if stream.reject() {
+						writeOpenAIError(c, http.StatusBadGateway, "media_download_error", err.Error())
+					} else {
+						_ = writeOpenAIStreamError(c.Writer, http.StatusBadGateway, "media_download_error", streamFailure(c, err))
+					}
+					return
+				}
 				if err := writeRole(); err != nil {
 					return
 				}
-				if err := inlineResultMedia(c.Request.Context(), &result); err != nil {
-					_ = writeOpenAIStreamError(c.Writer, http.StatusBadGateway, "media_download_error", streamFailure(c, err))
+				if err := writeProjectedOpenAI(c.Writer, responseID, created, streamModel, choice, result.Accumulator, bridge.truncated(result.Truncated), projection, request.Audio, stream); err != nil {
+					if stream.reject() {
+						writeOpenAIError(c, http.StatusBadGateway, "output_validation_error", err.Error())
+					} else {
+						_ = writeOpenAIStreamError(c.Writer, http.StatusBadGateway, "output_validation_error", streamFailure(c, err))
+					}
 					return
 				}
-				if err := writeProjectedOpenAI(c.Writer, responseID, created, streamModel, choice, result.Accumulator, bridge.truncated(result.Truncated), projection, request.Audio); err != nil {
-					_ = writeOpenAIStreamError(c.Writer, http.StatusBadGateway, "output_validation_error", streamFailure(c, err))
-					return
-				}
+				stream.release()
 				if choice == 0 {
 					rememberHistory(c.Request.Context(), pool, result, "", bridge, turns, projection)
 				}
@@ -599,12 +606,18 @@ func buildOpenAIResponse(responseID string, created int64, result generationResu
 	return response, nil
 }
 
-func writeProjectedOpenAI(w io.Writer, id string, created int64, model string, choice int, accumulator *EventAccumulator, bridge ToolBridge, projection *streamProjection, audioOptions *ChatAudioOptions) error {
+func writeProjectedOpenAI(w io.Writer, id string, created int64, model string, choice int, accumulator *EventAccumulator, bridge ToolBridge, projection *streamProjection, audioOptions *ChatAudioOptions, stream *keepaliveWriter) error {
 	primary := accumulator.Primary()
-	parsed, _, _ := bridge.Parse(primary.Text)
+	parsed, calls, parseErr := bridge.Parse(primary.Text)
+	if projection.bufferText && parseErr != nil {
+		return parseErr
+	}
 	audio, markdownOutput, err := openAIAudioOutput(id, primary, parsed, audioOptions)
 	if err != nil {
 		return err
+	}
+	if stream != nil {
+		stream.release()
 	}
 	if projection.includeThought && projection.bufferThought && primary.Thought != "" {
 		if err := writeOpenAIDelta(w, id, created, model, choice, gin.H{"reasoning_content": primary.Thought}); err != nil {
@@ -612,12 +625,8 @@ func writeProjectedOpenAI(w io.Writer, id string, created int64, model string, c
 		}
 	}
 	if projection.bufferText {
-		content, calls, err := bridge.Parse(primary.Text)
-		if err != nil {
-			return err
-		}
 		calls = assignToolCallIDs(calls, id)
-		content = renderCandidateMarkdown(content, markdownOutput, projection.textRunes)
+		content := renderCandidateMarkdown(parsed, markdownOutput, projection.textRunes)
 		if content != "" {
 			if err := writeOpenAIDelta(w, id, created, model, choice, gin.H{"content": content}); err != nil {
 				return err
