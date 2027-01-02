@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -92,7 +94,18 @@ func (c *Client) uploadFile(ctx context.Context, bootstrap Bootstrap, file FileD
 
 	startURL := bootstrap.UploadURL
 	if c.authUser > 0 {
-		startURL += fmt.Sprintf("?authuser=%d", c.authUser)
+		if parsed, parseErr := url.Parse(startURL); parseErr == nil {
+			q := parsed.Query()
+			q.Set("authuser", strconv.Itoa(c.authUser))
+			parsed.RawQuery = q.Encode()
+			startURL = parsed.String()
+		} else {
+			sep := "?"
+			if strings.Contains(startURL, "?") {
+				sep = "&"
+			}
+			startURL += fmt.Sprintf("%sauthuser=%d", sep, c.authUser)
+		}
 	}
 	start, err := http.NewRequestWithContext(ctx, http.MethodPost, startURL, strings.NewReader("File name: "+filename))
 	if err != nil {
@@ -193,9 +206,10 @@ func (c *Client) doUpload(req *http.Request) (*http.Response, error) {
 
 // processFile registers an uploaded attachment via ProcessFile and returns the file ID referenced by generate requests.
 func (c *Client) processFile(ctx context.Context, bootstrap Bootstrap, model Model, level ThinkingLevel, file FileData) (string, error) {
+	src := c.requestSource()
 	inner, err := pageJSON([]any{
 		[]any{[]any{file.URL, nil, 1, file.MimeType}, file.FileName, nil, nil, nil, nil, nil, nil, []any{0}},
-		nil, 1, []any{bootstrap.Language},
+		nil, src, []any{bootstrap.Language},
 	})
 	if err != nil {
 		return "", err
@@ -212,7 +226,7 @@ func (c *Client) processFile(ctx context.Context, bootstrap Bootstrap, model Mod
 	c.applyXHRHeaders(req)
 	req.Header[http.HeaderOrderKey] = processFileHeaderOrder
 	header, err := json.Marshal(withVariantAndTimezone([]any{
-		1, nil, nil, nil, model.Hash, nil, bootstrap.Language, nil, c.features(), nil, nil, nil, nil, nil, model.Mode, int(level), c.clientID,
+		src, nil, nil, nil, model.Hash, nil, bootstrap.Language, nil, c.features(), nil, nil, nil, nil, nil, model.Mode, int(level), c.clientID,
 		[]string{bootstrap.BL},
 	}, model.Variant))
 	if err != nil {

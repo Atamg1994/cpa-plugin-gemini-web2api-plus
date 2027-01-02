@@ -142,6 +142,10 @@ func ResponsesHandler(pool *balancer.AccountPool, store *requestdb.Store) gin.Ha
 		}
 		responseID := fmt.Sprintf("resp_%d", time.Now().UnixNano())
 		created := time.Now().Unix()
+		if hasTrailingCompactionTrigger(request.Input) {
+			handleResponsesCompactionTrigger(c, pool, store, request, responseID, created)
+			return
+		}
 		media := generationMedia{requireImage: bridge.RequireImageGeneration, aspectRatio: bridge.AspectRatio, thinkingExplicit: thinkingExplicit}
 		if request.Background && !request.Stream {
 			startBackgroundResponse(c, pool, store, request, responsesRun{
@@ -181,18 +185,17 @@ func ResponsesHandler(pool *balancer.AccountPool, store *requestdb.Store) gin.Ha
 			result, accountID, err := runGeneration(
 				ctx, pool, sessionKey, policy, request.Model, responseID, media, thinkingLevel, bridge,
 				responsesPrompt(c, request, rebuilt, sessionKey, bridge), func(event gemini.Event) error {
-					if !usageOnly(event) {
-						stream.release()
-					}
 					if event.Kind == gemini.EventImageProgress {
 						projection.bufferText = true
 						if bridge.disallowsHostedTools() {
 							projection.bufferThought = true
 							return nil
 						}
+						stream.release()
 						return writer.imageProgress(event.Phase)
 					}
 					return projection.project(event, func(event gemini.Event) error {
+						stream.release()
 						return writer.live(event)
 					})
 				},
@@ -208,14 +211,23 @@ func ResponsesHandler(pool *balancer.AccountPool, store *requestdb.Store) gin.Ha
 				return
 			}
 			if err := inlineResultMedia(ctx, &result); err != nil {
+				if stream.reject() {
+					writeOpenAIError(c, http.StatusBadGateway, "media_download_error", err.Error())
+					return
+				}
 				saveFailedResponse(ctx, store, request, responseID, created, writer.fail(c, err))
 				return
 			}
 			response, err := buildResponsesObject(responseID, created, request.PreviousResponseID, result, bridge, includeThoughts)
 			if err != nil {
+				if stream.reject() {
+					writeOpenAIError(c, http.StatusBadGateway, "output_validation_error", err.Error())
+					return
+				}
 				saveFailedResponse(ctx, store, request, responseID, created, writer.fail(c, err))
 				return
 			}
+			stream.release()
 			rememberHistory(c.Request.Context(), pool, result, request.Instructions, bridge, turns, projection)
 			applyRequestFields(response, request)
 			err = writer.settleOutput(response, result.Accumulator, projection)

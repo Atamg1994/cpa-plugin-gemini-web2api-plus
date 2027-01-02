@@ -49,6 +49,7 @@ const channelCommitted = "response_committed"
 // channel represents a single processSession session used for generation.
 type channel struct {
 	client     *Client
+	transport  ResidentChannelTransport
 	gsessionid string
 	sid        string
 
@@ -61,6 +62,12 @@ type channel struct {
 	// responded indicates the response headers of the first long-poll have been received.
 	responded bool
 }
+
+// maxChannelResumes caps consecutive automatic AID-based reconnects when WebChannel long-polling encounters a transient network drop.
+var maxChannelResumes = 3
+
+// channelResumeBaseDelay is the base backoff interval for WebChannel AID resume (overridden in tests).
+var channelResumeBaseDelay = time.Second
 
 // streamRecord is a single record in the generation stream: generation payload, Bard error code, upstream status error, or turn completion.
 type streamRecord struct {
@@ -82,7 +89,7 @@ func (c *Client) channelHeaders(bootstrap Bootstrap, modelHeader []byte, request
 		"X-Server-Token:"+bootstrap.ServerToken,
 		"x-goog-ext-525001261-bin:"+encode(modelHeader),
 		"x-goog-ext-73010989-bin:"+encode(encodeJSPB([]any{0})),
-		"x-goog-ext-525005358-bin:"+encode(encodeJSPB([]any{requestID, 1})),
+		"x-goog-ext-525005358-bin:"+encode(encodeJSPB([]any{requestID, c.requestSource()})),
 		"x-goog-ext-73010990-bin:"+encode(encodeJSPB([]any{0, 0, 0})),
 		"X-WebChannel-Content-Type:application/json+protobuf",
 	)
@@ -193,10 +200,24 @@ func (c *Client) channelRequest(ctx context.Context, method, query, body string,
 	return resp, nil
 }
 
-// openChannel establishes a processSession session via handshake; headers is the session-bound $httpHeaders string.
+// openChannel establishes a processSession session via handshake; headers is the session-bound $httpHeaders string. When a resident browser transport is attached, handshake runs via Chromium first and transparently falls back to Go HTTP/2 on error.
 func (c *Client) openChannel(ctx context.Context, headers string) (*channel, error) {
 	rid := rand.IntN(100000)
 	query := "VER=8&RID=" + strconv.Itoa(rid) + "&CVER=22&X-HTTP-Session-Id=gsessionid&%24httpHeaders=" + channelEscape(headers) + "&zx=" + channelZX() + "&t=1"
+	if transport := c.residentTransport(); transport != nil {
+		res, err := transport.Open(ctx, query)
+		if err == nil && res.Status == http.StatusOK {
+			match := channelSessionPattern.FindSubmatch([]byte(res.Body))
+			if match != nil && res.GSessionID != "" {
+				return &channel{client: c, transport: transport, gsessionid: res.GSessionID, sid: string(match[1]), rid: rid + 1}, nil
+			}
+			logging.Debug(c.accountID, "resident browser handshake returned no session; falling back to Go channel", "status", res.Status)
+		} else if err != nil && ctx.Err() == nil {
+			logging.Debug(c.accountID, "resident browser handshake failed; falling back to Go channel", "error", err)
+		} else if err != nil {
+			return nil, err
+		}
+	}
 	resp, err := c.channelRequest(ctx, http.MethodPost, query, "count=0", false)
 	if err != nil {
 		return nil, err
@@ -219,21 +240,45 @@ func (c *Client) openChannel(ctx context.Context, headers string) (*channel, err
 
 // send sends JSPB-encoded messages sequentially in a single uplink request.
 func (ch *channel) send(ctx context.Context, messages ...any) error {
-	ch.mu.Lock()
-	var body strings.Builder
-	body.WriteString("count=" + strconv.Itoa(len(messages)) + "&ofs=" + strconv.Itoa(ch.ofs))
+	var tail strings.Builder
 	for index, message := range messages {
 		encoded, err := pageJSON(message)
 		if err != nil {
-			ch.mu.Unlock()
 			return fmt.Errorf("encode processSession message: %w", err)
 		}
-		body.WriteString("&req" + strconv.Itoa(index) + "___data__=" + channelEscape(encoded))
+		tail.WriteString("&req")
+		tail.WriteString(strconv.Itoa(index))
+		tail.WriteString("___data__=")
+		tail.WriteString(channelEscape(encoded))
 	}
-	query := "VER=8&gsessionid=" + channelEscape(ch.gsessionid) + "&SID=" + channelEscape(ch.sid) + "&RID=" + strconv.Itoa(ch.rid) + "&AID=" + strconv.Itoa(ch.aid) + "&zx=" + channelZX() + "&t=1"
+	ch.mu.Lock()
+	ofs := ch.ofs
+	rid := ch.rid
+	aid := ch.aid
+	gsessionid := ch.gsessionid
+	sid := ch.sid
 	ch.rid++
 	ch.ofs += len(messages)
 	ch.mu.Unlock()
+
+	var body strings.Builder
+	body.Grow(32 + tail.Len())
+	body.WriteString("count=")
+	body.WriteString(strconv.Itoa(len(messages)))
+	body.WriteString("&ofs=")
+	body.WriteString(strconv.Itoa(ofs))
+	body.WriteString(tail.String())
+	query := "VER=8&gsessionid=" + channelEscape(gsessionid) + "&SID=" + channelEscape(sid) + "&RID=" + strconv.Itoa(rid) + "&AID=" + strconv.Itoa(aid) + "&zx=" + channelZX() + "&t=1"
+	if ch.transport != nil {
+		status, err := ch.transport.Send(ctx, query, body.String())
+		if err != nil {
+			return transportProtocolError("sending generation request", err)
+		}
+		if status != http.StatusOK {
+			return retryableProtocolError(fmt.Sprintf("resident channel returned HTTP %d while sending generation request", status), nil)
+		}
+		return nil
+	}
 	resp, err := ch.client.channelRequest(ctx, http.MethodPost, query, body.String(), false)
 	if err != nil {
 		return err
@@ -276,6 +321,12 @@ func (ch *channel) terminate() {
 	query := "VER=8&gsessionid=" + channelEscape(ch.gsessionid) + "&SID=" + channelEscape(ch.sid) + "&RID=" + strconv.Itoa(ch.rid) + "&TYPE=terminate&zx=" + channelZX()
 	ch.rid++
 	ch.mu.Unlock()
+	if ch.transport != nil {
+		if err := ch.transport.Terminate(ctx, query); err != nil {
+			logging.Warn(ch.client.accountID, "failed to close resident generation session", "reason", err)
+		}
+		return
+	}
 	resp, err := ch.client.channelRequest(ctx, http.MethodPost, query, "", true)
 	if err != nil {
 		logging.Warn(ch.client.accountID, "failed to close generation session", "reason", err)
@@ -284,28 +335,72 @@ func (ch *channel) terminate() {
 	resp.Body.Close()
 }
 
-// records long-polls downlink frames and passes generation payloads, errors, and terminal markers to yield; the turn ends on a continuation token frame, terminal frame, or server session close.
+// records long-polls downlink frames and passes generation payloads, errors, and terminal markers to yield; on transient network drops it reconnects by last AID per official WebChannel semantics instead of tearing down active generation.
 func (ch *channel) records(ctx context.Context, trace *logging.Request, yield func(streamRecord) error) error {
+	resumes := 0
 	for {
 		ch.mu.Lock()
-		query := "gsessionid=" + channelEscape(ch.gsessionid) + "&VER=8&RID=rpc&SID=" + channelEscape(ch.sid) + "&AID=" + strconv.Itoa(ch.aid) + "&CI=0&TYPE=xmlhttp&zx=" + channelZX() + "&t=1"
+		aidBefore := ch.aid
+		query := "gsessionid=" + channelEscape(ch.gsessionid) + "&VER=8&RID=rpc&SID=" + channelEscape(ch.sid) + "&AID=" + strconv.Itoa(aidBefore) + "&CI=0&TYPE=xmlhttp&zx=" + channelZX() + "&t=1"
 		ch.mu.Unlock()
-		resp, err := ch.client.channelRequest(ctx, http.MethodGet, query, "", false)
-		if err != nil {
+
+		var (
+			done bool
+			err  error
+		)
+		if ch.transport != nil {
+			stream, openErr := ch.transport.Stream(ctx, query)
+			if openErr != nil {
+				err = transportProtocolError("receiving response", openErr)
+			} else {
+				if !ch.responded {
+					ch.responded = true
+					trace.UpstreamResponse(http.StatusOK)
+				}
+				done, err = ch.readFrames(ctx, tracedReader{reader: &residentStreamReader{ctx: ctx, stream: stream}, trace: trace}, trace, yield)
+				stream.Close()
+			}
+		} else {
+			resp, openErr := ch.client.channelRequest(ctx, http.MethodGet, query, "", false)
+			if openErr != nil {
+				err = openErr
+			} else if resp.StatusCode != http.StatusOK {
+				resp.Body.Close()
+				return responseStatusError(resp, "receiving response")
+			} else {
+				if !ch.responded {
+					ch.responded = true
+					trace.UpstreamResponse(resp.StatusCode)
+				}
+				done, err = ch.readFrames(ctx, tracedReader{reader: resp.Body, trace: trace}, trace, yield)
+				resp.Body.Close()
+			}
+		}
+		if done {
 			return err
 		}
-		if resp.StatusCode != http.StatusOK {
-			resp.Body.Close()
-			return responseStatusError(resp, "receiving response")
+		if err == nil {
+			resumes = 0
+			continue
 		}
-		if !ch.responded {
-			ch.responded = true
-			trace.UpstreamResponse(resp.StatusCode)
+		ch.mu.Lock()
+		aidAfter := ch.aid
+		ch.mu.Unlock()
+		if aidAfter > aidBefore {
+			resumes = 0
 		}
-		done, err := ch.readFrames(ctx, tracedReader{reader: resp.Body, trace: trace}, trace, yield)
-		resp.Body.Close()
-		if done || err != nil {
+		if ctx.Err() != nil || !errors.Is(err, ErrTransport) || resumes >= maxChannelResumes {
 			return err
+		}
+		resumes++
+		delay := channelResumeBaseDelay << (resumes - 1)
+		trace.Stage("reconnecting generation stream", "attempt", resumes, "AID", aidAfter, "wait", delay, "reason", err)
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
 		}
 	}
 }
@@ -326,13 +421,20 @@ func (ch *channel) readFrames(ctx context.Context, reader io.Reader, trace *logg
 			return false, transportProtocolError("receiving response", err)
 		}
 		for _, item := range items {
+			if len(item) < 2 {
+				continue
+			}
 			id, _ := strconv.Atoi(string(item[0]))
 			ch.mu.Lock()
 			ch.aid = max(ch.aid, id)
 			ch.mu.Unlock()
 			done, err := ch.frame(ctx, item[1], trace, yield)
-			if done || err != nil {
-				return done, err
+			if err != nil {
+				// Consumer yield / frame parse errors are terminal for records(); only I/O transport errors resume by AID.
+				return true, err
+			}
+			if done {
+				return true, nil
 			}
 		}
 	}

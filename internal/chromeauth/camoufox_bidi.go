@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -227,6 +228,44 @@ func (c *bidiClient) getGoogleCookies(ctx context.Context) ([]auth.StateCookie, 
 		out = append(out, cookie)
 	}
 	return out, nil
+}
+
+// setCookies pre-injects existing Google cookies via Firefox WebDriver BiDi storage.setCookie (skipping expired entries when migrating an older account to a persistent Camoufox profile).
+func (c *bidiClient) setCookies(ctx context.Context, cookies []auth.StateCookie) int {
+	nowSec := float64(time.Now().Unix())
+	applied := 0
+	for _, item := range cookies {
+		if item.Name == "" || item.Value == "" || item.Domain == "" || !googleDomain(item.Domain) {
+			continue
+		}
+		if item.Expires > 0 && item.Expires <= nowSec {
+			continue
+		}
+		path := item.Path
+		if path == "" {
+			path = "/"
+		}
+		cookie := map[string]any{
+			"name":     item.Name,
+			"value":    map[string]any{"type": "string", "value": item.Value},
+			"domain":   item.Domain,
+			"path":     path,
+			"httpOnly": item.HTTPOnly,
+			"secure":   item.Secure,
+		}
+		if item.Expires > 0 {
+			cookie["expiry"] = int64(math.Floor(item.Expires))
+		}
+		sameSite := strings.ToLower(strings.TrimSpace(item.SameSite))
+		if sameSite == "strict" || sameSite == "lax" || (sameSite == "none" && item.Secure) {
+			cookie["sameSite"] = sameSite
+		}
+		params := map[string]any{"cookie": cookie}
+		if _, err := c.command(ctx, "storage.setCookie", params); err == nil {
+			applied++
+		}
+	}
+	return applied
 }
 
 func decodeBiDiCookie(item map[string]any) (auth.StateCookie, bool) {

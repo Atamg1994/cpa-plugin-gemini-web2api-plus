@@ -101,7 +101,11 @@ func SpeechHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 			}
 		}
 		inputTokens := tokencount.Text(request.Input)
-		outputTokens := int(math.Ceil(audioSeconds(audio) * audioTokensPerSec))
+		durationSec := audioSeconds(audio)
+		if format == "pcm" {
+			durationSec = float64(len(audio)) / float64(24000*2)
+		}
+		outputTokens := int(math.Ceil(durationSec * audioTokensPerSec))
 		trace.SetUsage(inputTokens, 0, outputTokens)
 		trace.SetResult(modelID, "", "stop")
 		if request.StreamFormat != "sse" {

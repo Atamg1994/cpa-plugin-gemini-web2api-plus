@@ -1,6 +1,7 @@
 # Build artifacts
 /dist/
 /out/
+/spidermonkey/
 *.dylib
 *.so
 *.dll

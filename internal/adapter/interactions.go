@@ -373,7 +373,12 @@ func interactionInputSteps(raw json.RawMessage) ([]json.RawMessage, error) {
 // interactionChain returns input and output steps in chronological order along the previous_interaction_id chain
 func interactionChain(ctx context.Context, store *requestdb.Store, id string) ([]json.RawMessage, error) {
 	var records [][]json.RawMessage
+	seen := make(map[string]struct{})
 	for id != "" {
+		if _, dup := seen[id]; dup {
+			return nil, fmt.Errorf("previous_interaction_id cycle detected at %q", id)
+		}
+		seen[id] = struct{}{}
 		stored, err := store.Response(ctx, id)
 		if err != nil || !strings.HasPrefix(stored.ID, interactionIDPrefix) {
 			return nil, fmt.Errorf("previous_interaction_id %q was not found", id)

@@ -67,13 +67,16 @@ static int test_dlopen_plugin(const char* path, const char* method, const char* 
 		return -2;
 	}
 
-	cliproxy_host_api host = {0};
-	host.abi_version = 1;
-	host.call = mock_host_call;
-	host.free_buffer = mock_host_free;
-
 	cliproxy_plugin_api plugin = {0};
-	int rc = init_fn(&host, &plugin);
+	int rc = 0;
+	{
+		cliproxy_host_api host = {0};
+		host.abi_version = 1;
+		host.call = mock_host_call;
+		host.free_buffer = mock_host_free;
+		rc = init_fn(&host, &plugin);
+		memset(&host, 0xA5, sizeof(host));
+	}
 	if (rc != 0) {
 		*err_msg = strdup("cliproxy_plugin_init returned non-zero");
 		dlclose(handle);

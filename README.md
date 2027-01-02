@@ -12,23 +12,28 @@
 </p>
 
 > **Upstream Attribution & Acknowledgements**  
-> **Gemini-Web2API Plus** (`gemini-web2api-plus`) is an actively maintained, English-first native **[CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI)** dynamic-library plugin (C ABI v1 / Schema v10) built on **[Mag1cFall/Gemini-Web2API](https://github.com/Mag1cFall/Gemini-Web2API)** (`v0.2.4`) and the original CLIProxyAPI plugin port by **[jianli9158/cpa-plugin-gemini-web2api](https://github.com/jianli9158/cpa-plugin-gemini-web2api)** (`v1.1.0`) under the [MIT License](./LICENSE).
+> **Gemini-Web2API Plus** (`gemini-web2api-plus`) is an actively maintained, English-first native **[CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI)** dynamic-library plugin (C ABI v1 / Schema v10) built on **[Mag1cFall/Gemini-Web2API](https://github.com/Mag1cFall/Gemini-Web2API)** (`v0.2.4+`) and the original CLIProxyAPI plugin port by **[jianli9158/cpa-plugin-gemini-web2api](https://github.com/jianli9158/cpa-plugin-gemini-web2api)** (`v1.3.5`) under the [MIT License](./LICENSE).
 >
 > It uses an isolated plugin ID (`gemini-web2api-plus`), isolated data directory (`~/.gemini-web2api-plus`), isolated auth prefix (`gemini-web2api-plus-*.json`), and isolated management routes (`/v0/management/gemini-web2api-plus/*`) so it can safely coexist with other Gemini Web plugins without conflicts.
 
 ---
 
-## What's New in Gemini-Web2API Plus (`v1.2.0`)
+## What's New in Gemini-Web2API Plus (`v1.3.0`)
 
-- **Synced to Upstream `Mag1cFall/Gemini-Web2API` `v0.2.4` & `jianli9158` `v1.1.0`**:
-  - **Camoufox Per-Account Fingerprint Isolation + Chrome Fallback**: `login_browser: auto` automatically prefers a locally installed **Camoufox** executable (persisting independent hardware, Canvas, WebGL, Audio, Font, and timezone fingerprints per account in `camoufox-fingerprint.json`, strictly read-only with zero auto-downloads), falling back cleanly to an isolated local Chrome temporary-profile window if Camoufox is absent or fails to launch.
-  - **Upgraded Protocol, Tool Bridge & Scheduling**: Chrome 142–159 TLS/HTTP2 profiles, IPv6-to-IPv4 `/sorry` CAPTCHA fallback, `SameModelIDs` / `ModelGroup` multi-tier model identity tracking, `<prohibit_tool_calling>` stripping, required parameter summaries on delta tool-continuation turns (`declaredSummary`), `task_thinking` flag for explicit thinking levels on `-task` models, `pending_chats` cleanup persistence, rotating proxy CAPTCHA exit probing (`ReleaseExit`), and per-egress initialization rate limiting.
-  - **Multi-Client Context Accuracy (Plus Exclusive)**: Tool-definition overlap deduplication across delta continuation turns (`toolTokens`) and near-1M Claude compaction support preserved cleanly.
+- **Synced to Upstream `jianli9158` `v1.1.4`–`v1.3.5` Major Upgrades**:
+  - **Desktop Profile & In-Process SpiderMonkey WAA Signer**: Adds `client_profile` (`desktop` default or `web`), desktop client headers/transport hooks (`SOURCE_JXP=40`), and an embedded SpiderMonkey v159 WAA BotGuard runtime (`resident_worker`: `waa` | `browser` | `off`, `warm_workers`, `max_active_workers`, `warm_startup_concurrency`, `waa_shards`, `resident_browser`) so desktop BotGuard attestations run in-process without spinning up resident headless browsers by default.
+  - **CPA v8 Management & Native Host Scheduling Compatibility**: Dynamic CPA `v8` (`/v8/management/plugin-routes/*`) + legacy `/v0/management/*` routing, `X-CPA-Plugin-Generation` / `X-CPA-Plugin-SHA256` WebUI support resilient to host URL rebasing (`oh-my-cpa`), `ModelRouteTargetProvider` when credentials are registered in host AuthManager, `SelectionID` host-dispatched `ExcludeCandidates` filtering + `429 Retry-After` reporting, and direct session-affinity fallback (preserving Plus's `least-used` + `AvoidedModels` logic).
+  - **Long Prompt Auto-Chunking, AID Resume & Responses Compaction**: Splits oversized prompts seamlessly (`SplitLongPrompt` + sequential `ofs=0`/`ofs=1` sends), resumes interrupted generations via `channel.records` AID lookup, supports `/v1/responses/compact` (`isResponsesCompactAlt`), handles sequential/thinking fallbacks, and adds prewarm + strict shutdown drain (`applyMu` + `inflightWG`).
+  - **Persistent Camoufox Profile Reuse & Storage Hygiene**: Persists `camoufox-profile` per account (auto-migrating BiDi cookies on first relogin), prevents masked proxy passwords (`*****`) from overwriting real proxies in `update`/`relogin`, batches SQLite retention deletes cleanly, and enforces exact exported symbol scripts (`exports_darwin.txt`, `exports_linux.map`, `exports_windows.def`).
+- **Included from `v1.2.x` (`Mag1cFall v0.2.4` + `jianli9158 v1.1.0`–`v1.1.3`)**:
+  - **Camoufox Per-Account Fingerprint Isolation + Chrome Fallback**: `login_browser: auto` automatically prefers a locally installed **Camoufox** executable (persisting independent hardware, Canvas, WebGL, Audio, Font, and timezone fingerprints per account in `camoufox-fingerprint.json`, strictly read-only with zero auto-downloads), including Camoufox 0.5+ multi-version cache + broader Windows path discovery, falling back cleanly to Chrome Incognito.
+  - **Protocol, Tool Bridge & Scheduling**: Chrome 142–159 TLS/HTTP2 profiles, IPv6-to-IPv4 `/sorry` CAPTCHA fallback, `SameModelIDs` / `ModelGroup` identity tracking, `<prohibit_tool_calling>` stripping, required parameter summaries on delta continuations (`declaredSummary`), `task_thinking`, `pending_chats` cleanup, rotating proxy exit probing (`ReleaseExit`), and progressive `awaitTurn` polling.
+  - **Multi-Client Context Accuracy (Plus Exclusive)**: Tool-definition overlap deduplication across delta continuation turns (`toolTokens`), action-only read preamble guard (`ToolClaim`), and near-1M Claude compaction support preserved cleanly.
 - **100% English Localization**: Console UI, CLI flags, API errors, logs, comments, and documentation fully localized in English.
 - **Embedded MCP Streamable HTTP Server**:
-  - Expose Gemini Web media & research tools (`generate_image`, `create_video_task`, `get_video_status`, `generate_music`, `start_deep_research`, `get_deep_research`, `web_search`) to any MCP client (Claude Code, Cursor, Antigravity, etc.) via optional `mcp_listen` (e.g. `127.0.0.1:8318` → `http://127.0.0.1:8318/mcp`) + optional `mcp_token` bearer auth, as well as `/v0/management/gemini-web2api-plus/mcp`.
+  - Expose Gemini Web media & research tools (`generate_image`, `create_video_task`, `get_video_status`, `generate_music`, `start_deep_research`, `get_deep_research`, `web_search`) to any MCP client (Claude Code, Cursor, Antigravity, etc.) via optional `mcp_listen` (e.g. `127.0.0.1:8318` → `http://127.0.0.1:8318/mcp`) + optional `mcp_token` bearer auth, as well as the plugin management `/mcp` route (`localmcp` SSH reverse tunnel intentionally omitted).
 - **Upgraded Embedded Web Console** (`/v0/resource/plugins/gemini-web2api-plus/accounts`):
-  - Live Camoufox / Chrome detection badges, per-login browser engine selector (`auto` / `camoufox` / `chrome`), and `🦊 Camoufox Isolated` account badges.
+  - Live Camoufox / Chrome detection badges, `Profile` & `WAA` runtime badges, per-login browser engine selector (`auto` / `camoufox` / `chrome`), and `🦊 Camoufox Isolated` account badges.
   - Official **5-hour and 7-day quota bars** with countdowns and one-click **Refresh Quotas**.
   - **Per-account & global proxy probing** (latency, exit IP, Google `/sorry` CAPTCHA detection).
   - **24h Request Activity** table backed by SQLite `requestdb` (TTFT, total latency, tokens, status codes, errors).
@@ -71,12 +76,12 @@ Open the CLIProxyAPI Management Center (or EasyCLIProxyAPI desktop app), go to *
 
 ### Option 2: Download Prebuilt Binary from GitHub Releases
 1. Download the archive for your platform from [Releases](https://github.com/rapro-lab/cpa-plugin-gemini-web2api-plus/releases):
-   - macOS Apple Silicon: `gemini-web2api-plus_1.2.7_darwin_arm64.zip`
-   - macOS Intel: `gemini-web2api-plus_1.2.7_darwin_amd64.zip`
-   - Linux x86_64: `gemini-web2api-plus_1.2.7_linux_amd64.zip`
-   - Linux ARM64: `gemini-web2api-plus_1.2.7_linux_arm64.zip`
-   - Windows x86_64: `gemini-web2api-plus_1.2.7_windows_amd64.zip`
-   - Windows ARM64: `gemini-web2api-plus_1.2.7_windows_arm64.zip`
+   - macOS Apple Silicon: `gemini-web2api-plus_1.4.0_darwin_arm64.zip`
+   - macOS Intel: `gemini-web2api-plus_1.4.0_darwin_amd64.zip`
+   - Linux x86_64: `gemini-web2api-plus_1.4.0_linux_amd64.zip`
+   - Linux ARM64: `gemini-web2api-plus_1.4.0_linux_arm64.zip`
+   - Windows x86_64: `gemini-web2api-plus_1.4.0_windows_amd64.zip`
+   - Windows ARM64: `gemini-web2api-plus_1.4.0_windows_arm64.zip`
 2. Extract `gemini-web2api-plus.{dylib,so,dll}` into CLIProxyAPI's plugin directory:
    ```text
    plugins/<goos>/<goarch>/gemini-web2api-plus.{dylib,so,dll}
@@ -120,7 +125,7 @@ plugins:
       account_order: ""
       model_accounts: ""
       first_event_hedge: "off"
-      first_event_hedge_models: "gemini-4-carbon"
+      first_event_hedge_models: "gemini-4-carbon,gemini-4-argon,gemini-neon,gemini-helium"
       first_event_timeout: "45s"
       max_account_switches: -1
       max_quota_switches: "auto"
@@ -133,10 +138,18 @@ plugins:
       model_prefix: "gemini-web-plus/"
       route_unprefixed_models: true
       sync_auth_files: true
+      log_level: "info"
+      log_file: false
       task_thinking: false
       login_browser: "auto"      # auto (Camoufox if installed, else Chrome) | camoufox | chrome
       camoufox_path: ""          # optional path to local Camoufox executable or .app
       chrome_path: ""            # optional path to local Chrome / Edge / Brave
+      client_profile: "desktop"  # desktop (WAA/resident BotGuard) | web
+      resident_worker: "waa"     # waa (in-process SpiderMonkey) | browser | off
+      warm_workers: -1           # pre-warmed workers on startup (-1 all, 0 off)
+      max_active_workers: 0      # max concurrent resident workers (0 unlimited)
+      warm_startup_concurrency: 2
+      waa_shards: 0              # dedicated WAA OS thread shards (0 auto)
       # Optional embedded MCP Streamable HTTP server:
       mcp_listen: "127.0.0.1:8318"
       mcp_token: ""
@@ -154,7 +167,7 @@ plugins:
 | `account_order` | `string` | `""` | Comma-separated account priority list for `fill-first` mode |
 | `model_accounts` | `string` | `""` | Restrict models to specific accounts (e.g. `gemini-4-carbon:acc1\|acc2`) |
 | `first_event_hedge` | `string` | `"auto"` | Backup hedge request timing (`auto`, `off`, or duration like `15s`) |
-| `first_event_hedge_models` | `string` | `"gemini-4-carbon"` | Comma-separated model list eligible for first-event hedging |
+| `first_event_hedge_models` | `string` | `"gemini-4-carbon,gemini-4-argon,gemini-neon,gemini-helium"` | Comma-separated model list eligible for first-event hedging |
 | `first_event_timeout` | `string` | `"off"` | Abort and switch accounts if no first event arrives within duration/seconds (`off`, `45`, or `45s`) |
 | `max_account_switches` | `int` | `-1` | Max non-quota failovers per request (`-1` automatic, `0` disabled) |
 | `max_quota_switches` | `string` | `"off"` | Max failovers on quota exhaustion (`off`, `auto`, or non-negative integer) |
@@ -165,16 +178,25 @@ plugins:
 | `session_ttl` | `string` | `"30m"` | Multi-turn conversation affinity duration |
 | `init_timeout` | `string` | `"20s"` | Timeout for initializing and probing a single account |
 | `hidden_models` | `string` | `"gemini-canvas,gemini-guided-learning,predefined-gems"` | Comma-separated model IDs hidden from public API (`""` exposes all) |
-| `model_mapping` | `string` | `""` | Comma-separated `alias:model_id` mappings |
-| `model_prefix` | `string` | `"gemini-web-plus/"` | Explicit routing prefix (e.g. `gemini-web-plus/gemini-4-carbon`) |
+| `model_mapping` | `object \| string` | `{}` | Custom model alias map (YAML/JSON map or comma-separated `alias:model_id` string) |
+| `model_prefix` | `string` | `"gemini-web2api-plus/"` | Explicit routing prefix (e.g. `gemini-web-plus/` or `gemini-web2api-plus/gemini-4-carbon`) |
 | `route_unprefixed_models` | `bool` | `true` | Route unprefixed Gemini Web model names directly when ready |
 | `sync_auth_files` | `bool` | `true` | Automatically sync `gemini-web2api-plus-<id>.json` files under `~/.cli-proxy-api/` |
+| `log_level` | `enum` | `"info"` | Internal plugin runtime log level (`debug`, `info`, `warn`, `error`) |
+| `log_file` | `bool` | `false` | Write rotating `gemini-web2api-plus.log` file inside `data_dir` |
 | `mcp_listen` | `string` | `""` | Optional local address for the embedded MCP Streamable HTTP server (e.g. `127.0.0.1:8318`) |
 | `mcp_token` | `string` | `""` | Optional bearer token for the embedded MCP server |
 | `task_thinking` | `bool` | `false` | Allow explicit Chat thinking levels on `-task` models when supported by the chat policy |
 | `login_browser` | `enum` | `"auto"` | Isolated login browser strategy: `auto` (Camoufox first, Chrome fallback), `camoufox`, or `chrome` |
 | `camoufox_path` | `string` | `""` | Optional path to a locally installed Camoufox binary or macOS `.app` bundle |
 | `chrome_path` | `string` | `""` | Optional path to a locally installed Chrome / Chromium / Edge / Brave executable |
+| `client_profile` | `enum` | `"desktop"` | Outbound Gemini profile (`desktop` with WAA/BotGuard or `web`) |
+| `resident_worker` | `enum` | `"waa"` | WAA/BotGuard signer mode (`waa` in-process SpiderMonkey, `browser` headless Chrome, or `off`) |
+| `warm_workers` | `int` | `-1` | Pre-warmed workers on startup (`-1` all accounts, `0` disabled) |
+| `max_active_workers` | `int` | `0` | Maximum concurrent resident account workers (`0` unlimited) |
+| `warm_startup_concurrency` | `int` | `2` | Background WAA/resident worker startup concurrency |
+| `waa_shards` | `int` | `0` | Dedicated OS thread shards for in-process WAA execution (`0` auto) |
+| `resident_browser` | `bool` | `false` | Deprecated alias for `resident_worker=browser` |
 
 ---
 

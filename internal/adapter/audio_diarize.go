@@ -97,7 +97,7 @@ func streamDiarizedTranscription(c *gin.Context, pool *balancer.AccountPool, req
 	var transcript diarizedTranscript
 	if err == nil {
 		if transcript, err = parseDiarizedTranscript(bridge, strings.TrimSpace(result.Accumulator.Primary().Text)); err != nil {
-			_ = writeOpenAIStreamError(c.Writer, http.StatusBadGateway, "output_validation_error", err)
+			_ = writeOpenAIStreamError(c.Writer, http.StatusBadGateway, "output_validation_error", streamFailure(c, err))
 			return
 		}
 	}

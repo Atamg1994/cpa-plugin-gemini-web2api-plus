@@ -141,7 +141,10 @@ func responsesThinkingSettings(request ResponsesRequest) (gemini.ThinkingLevel, 
 	}
 	explicit := strings.TrimSpace(options.Effort) != ""
 	switch strings.ToLower(strings.TrimSpace(options.Summary)) {
-	case "", "none":
+	case "":
+		includeThoughts := !strings.EqualFold(strings.TrimSpace(options.Effort), "none")
+		return mode, includeThoughts, explicit, nil
+	case "none":
 		return mode, false, explicit, nil
 	case "auto", "concise", "detailed":
 		if !explicit {

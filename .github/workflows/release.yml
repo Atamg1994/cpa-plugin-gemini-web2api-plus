@@ -7,49 +7,57 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.1.1)"
+        description: "Release tag (e.g. v1.3.0)"
         required: true
-        default: "v1.1.1"
+        default: "v1.3.0"
 
 permissions:
   contents: write
 
 env:
   PLUGIN_ID: gemini-web2api-plus
+  SPIDERMONKEY_TAG: v159.0-aistudio2api.7
+  DEPS_REPO: jianli9158/cpa-plugin-aistudio2api
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
 jobs:
   build:
-    name: Build (${{ matrix.goos }}/${{ matrix.goarch }})
+    name: Build (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - goos: darwin
-            goarch: arm64
-            os: macos-15-intel
+          - label: darwin/arm64+amd64
+            goos: darwin
+            goarch: all
+            os: macos-15
             ext: .dylib
-          - goos: darwin
-            goarch: amd64
-            os: macos-15-intel
-            ext: .dylib
-          - goos: linux
+            sm_platform: darwin-all
+          - label: linux/amd64
+            goos: linux
             goarch: amd64
             os: ubuntu-24.04
             ext: .so
-          - goos: linux
+            sm_platform: linux-amd64-glibc228
+          - label: linux/arm64
+            goos: linux
             goarch: arm64
-            os: ubuntu-24.04
+            os: ubuntu-24.04-arm
             ext: .so
-          - goos: windows
+            sm_platform: linux-arm64-glibc228
+          - label: windows/amd64
+            goos: windows
             goarch: amd64
             os: ubuntu-24.04
             ext: .dll
-          - goos: windows
+            sm_platform: windows-amd64
+          - label: windows/arm64
+            goos: windows
             goarch: arm64
             os: ubuntu-24.04
             ext: .dll
+            sm_platform: windows-arm64
 
     steps:
       - name: Checkout
@@ -61,8 +69,8 @@ jobs:
           go-version: stable
           check-latest: true
 
-      - name: Setup Zig 0.16.0 (Linux arm64 target)
-        if: matrix.goos == 'linux' && matrix.goarch == 'arm64'
+      - name: Setup Zig 0.16.0 (Linux targets)
+        if: matrix.goos == 'linux'
         uses: mlugg/setup-zig@v2
         with:
           version: 0.16.0
@@ -81,6 +89,30 @@ jobs:
             echo "CXX=x86_64-w64-mingw32-clang++" >> "$GITHUB_ENV"
           fi
 
+      - name: Cache SpiderMonkey Static Libraries (${{ matrix.sm_platform }})
+        id: cache-deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            spidermonkey
+            spidermonkey-darwin-amd64
+          key: spidermonkey-${{ matrix.sm_platform }}-${{ env.SPIDERMONKEY_TAG }}
+
+      - name: Download SpiderMonkey Static Libraries (${{ matrix.sm_platform }})
+        if: steps.cache-deps.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          mkdir -p spidermonkey
+          if [ "${{ matrix.sm_platform }}" = "darwin-all" ]; then
+            mkdir -p spidermonkey-darwin-amd64
+            curl -fsSL "https://github.com/Mag1cFall/firefox/releases/download/${SPIDERMONKEY_TAG}/spidermonkey-${SPIDERMONKEY_TAG}-darwin-arm64.tar.gz" | tar -xz -C spidermonkey
+            curl -fsSL "https://github.com/Mag1cFall/firefox/releases/download/${SPIDERMONKEY_TAG}/spidermonkey-${SPIDERMONKEY_TAG}-darwin-amd64.tar.gz" | tar -xz -C spidermonkey-darwin-amd64
+          elif [ "${{ matrix.sm_platform }}" = "windows-arm64" ] || [ "${{ matrix.sm_platform }}" = "linux-amd64-glibc228" ] || [ "${{ matrix.sm_platform }}" = "linux-arm64-glibc228" ]; then
+            curl -fsSL "https://github.com/${DEPS_REPO}/releases/download/deps-v1/spidermonkey-${SPIDERMONKEY_TAG}-${{ matrix.sm_platform }}.tar.gz" | tar -xz -C spidermonkey
+          else
+            curl -fsSL "https://github.com/Mag1cFall/firefox/releases/download/${SPIDERMONKEY_TAG}/spidermonkey-${SPIDERMONKEY_TAG}-${{ matrix.sm_platform }}.tar.gz" | tar -xz -C spidermonkey
+          fi
+
       - name: Determine Version
         id: ver
         shell: bash
@@ -91,39 +123,100 @@ jobs:
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Run Go Vet & Unit Tests (Native Targets)
-        if: (matrix.goos == 'darwin' && matrix.goarch == 'amd64') || (matrix.goos == 'linux' && matrix.goarch == 'amd64')
+        if: matrix.goos == 'darwin' || matrix.goos == 'linux'
         shell: bash
         run: |
           export CGO_ENABLED=1
+          export CGO_CPPFLAGS="-I${PWD}/spidermonkey/include"
+          export CGO_LDFLAGS="-L${PWD}/spidermonkey/lib"
+          if [ "${{ matrix.goos }}" = "linux" ] && [ "${{ matrix.goarch }}" = "amd64" ]; then
+            export CC="zig cc -target x86_64-linux-gnu.2.28"
+            export CXX="zig c++ -target x86_64-linux-gnu.2.28"
+          elif [ "${{ matrix.goos }}" = "linux" ] && [ "${{ matrix.goarch }}" = "arm64" ]; then
+            export CC="zig cc -target aarch64-linux-gnu.2.28"
+            export CXX="zig c++ -target aarch64-linux-gnu.2.28"
+          fi
           go vet ./...
           go test ./...
+
       - name: Build Dynamic Library & Package Zip
         shell: bash
         run: |
-          mkdir -p out
           LIB_NAME="${PLUGIN_ID}${{ matrix.ext }}"
-          ZIP_NAME="${PLUGIN_ID}_${{ steps.ver.outputs.version }}_${{ matrix.goos }}_${{ matrix.goarch }}.zip"
+          VERSION_LDFLAGS="-X github.com/Mag1cFall/Gemini-Web2API/internal/app.pluginVersion=${{ steps.ver.outputs.version }}"
           export CGO_ENABLED=1
           export GOOS=${{ matrix.goos }}
-          export GOARCH=${{ matrix.goarch }}
           if [ "${{ matrix.goos }}" = "darwin" ]; then
-            export MACOSX_DEPLOYMENT_TARGET="12.0"
-            export CGO_CFLAGS="-mmacosx-version-min=12.0 -arch ${{ matrix.goarch == 'amd64' && 'x86_64' || 'arm64' }}"
-            export CGO_CXXFLAGS="-mmacosx-version-min=12.0 -arch ${{ matrix.goarch == 'amd64' && 'x86_64' || 'arm64' }}"
-            export CGO_LDFLAGS="-mmacosx-version-min=12.0 -arch ${{ matrix.goarch == 'amd64' && 'x86_64' || 'arm64' }}"
+            export MACOSX_DEPLOYMENT_TARGET="13.0"
+            LDFLAGS="-s -w ${VERSION_LDFLAGS} -extldflags '-Wl,-exported_symbols_list,${PWD}/cmd/gemini-web2api-plugin/exports_darwin.txt -Wl,-dead_strip'"
+            rm -rf out && mkdir -p out
+            export GOARCH=arm64
+            export CGO_CFLAGS="-O2 -mmacosx-version-min=13.0 -arch arm64"
+            export CGO_CXXFLAGS="-O2 -mmacosx-version-min=13.0 -arch arm64"
+            export CGO_CPPFLAGS="-I${PWD}/spidermonkey/include"
+            export CGO_LDFLAGS="-L${PWD}/spidermonkey/lib -mmacosx-version-min=13.0 -arch arm64"
+            go build -trimpath -ldflags="${LDFLAGS}" -buildmode=c-shared -o "out/${LIB_NAME}" ./cmd/gemini-web2api-plugin
+            nm -gU -arch arm64 "out/${LIB_NAME}"
+            test "$(nm -gU -arch arm64 "out/${LIB_NAME}" | wc -l | tr -d ' ')" = "5"
+            (cd out && zip -qr "../${PLUGIN_ID}_${{ steps.ver.outputs.version }}_darwin_arm64.zip" "${LIB_NAME}")
+
+            rm -rf out && mkdir -p out
+            export GOARCH=amd64
+            export CGO_CFLAGS="-O2 -mmacosx-version-min=13.0 -arch x86_64"
+            export CGO_CXXFLAGS="-O2 -mmacosx-version-min=13.0 -arch x86_64"
+            export CGO_CPPFLAGS="-I${PWD}/spidermonkey-darwin-amd64/include"
+            export CGO_LDFLAGS="-L${PWD}/spidermonkey-darwin-amd64/lib -mmacosx-version-min=13.0 -arch x86_64"
+            go build -trimpath -ldflags="${LDFLAGS}" -buildmode=c-shared -o "out/${LIB_NAME}" ./cmd/gemini-web2api-plugin
+            nm -gU -arch x86_64 "out/${LIB_NAME}"
+            test "$(nm -gU -arch x86_64 "out/${LIB_NAME}" | wc -l | tr -d ' ')" = "5"
+            (cd out && zip -qr "../${PLUGIN_ID}_${{ steps.ver.outputs.version }}_darwin_amd64.zip" "${LIB_NAME}")
+          else
+            mkdir -p out
+            ZIP_NAME="${PLUGIN_ID}_${{ steps.ver.outputs.version }}_${{ matrix.goos }}_${{ matrix.goarch }}.zip"
+            export GOARCH=${{ matrix.goarch }}
+            export CGO_CPPFLAGS="-I${PWD}/spidermonkey/include"
+            export CGO_LDFLAGS="-L${PWD}/spidermonkey/lib"
+            LDFLAGS="-s -w ${VERSION_LDFLAGS}"
+            if [ "${{ matrix.goos }}" = "linux" ]; then
+              if [ "${{ matrix.goarch }}" = "amd64" ]; then
+                export CC="zig cc -target x86_64-linux-gnu.2.28"
+                export CXX="zig c++ -target x86_64-linux-gnu.2.28"
+              elif [ "${{ matrix.goarch }}" = "arm64" ]; then
+                export CC="zig cc -target aarch64-linux-gnu.2.28"
+                export CXX="zig c++ -target aarch64-linux-gnu.2.28"
+              fi
+              LDFLAGS="-s -w ${VERSION_LDFLAGS} -extldflags '-Wl,--version-script=${PWD}/cmd/gemini-web2api-plugin/exports_linux.map -Wl,--gc-sections'"
+            elif [ "${{ matrix.goos }}" = "windows" ]; then
+              LDFLAGS="-s -w ${VERSION_LDFLAGS} -extldflags '-Wl,${PWD}/cmd/gemini-web2api-plugin/exports_windows.def -Wl,--gc-sections'"
+            fi
+            go build -trimpath -ldflags="${LDFLAGS}" -buildmode=c-shared -o "out/${LIB_NAME}" ./cmd/gemini-web2api-plugin
+            if [ "${{ matrix.goos }}" = "linux" ]; then
+              readelf -d "out/${LIB_NAME}" | grep NEEDED
+              EXPORTED_SYMS=$(readelf --dyn-syms -W "out/${LIB_NAME}" | awk '($4 == "FUNC" || $4 == "OBJECT") && ($5 == "GLOBAL" || $5 == "WEAK") && $7 != "UND" { sub(/@@?.*/, "", $8); print $8 }' | grep -vE '^(_init|_fini|_edata|_end|__bss_start)$' | sort -u)
+              echo "EXPORTED_SYMS=${EXPORTED_SYMS}"
+              EXPECTED_SYMS=$(printf '%s\n' cliproxyPluginCall cliproxyPluginFree cliproxyPluginInit cliproxyPluginShutdown cliproxy_plugin_init | sort)
+              test "$EXPORTED_SYMS" = "$EXPECTED_SYMS"
+              BAD_GLIBC=$(readelf -V "out/${LIB_NAME}" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sort -u | awk -F_ '{
+                split($2, a, ".");
+                if ((a[1]+0) > 2 || ((a[1]+0) == 2 && (a[2]+0) > 28)) print $0
+              }')
+              echo "BAD_GLIBC=${BAD_GLIBC:-none}"
+              test -z "$BAD_GLIBC"
+            elif [ "${{ matrix.goos }}" = "windows" ]; then
+              EXPORTED_SYMS=$(llvm-readobj --coff-exports "out/${LIB_NAME}" | awk '/Name:/ { print $2 }' | sort -u)
+              for sym in cliproxy_plugin_init cliproxyPluginInit cliproxyPluginCall cliproxyPluginFree cliproxyPluginShutdown; do
+                echo "$EXPORTED_SYMS" | grep -Fxq "$sym" || { echo "Missing required Windows export: $sym" >&2; exit 1; }
+              done
+              ! echo "$EXPORTED_SYMS" | grep -qE '^(_cgo|runtime\.|github\.com)'
+            fi
+            (cd out && zip -qr "../${ZIP_NAME}" "${LIB_NAME}")
           fi
-          if [ "${{ matrix.goos }}" = "linux" ] && [ "${{ matrix.goarch }}" = "arm64" ]; then
-            export CC="zig cc -target aarch64-linux-gnu"
-            export CXX="zig c++ -target aarch64-linux-gnu"
-          fi
-          go build -trimpath -ldflags="-s -w -X github.com/Mag1cFall/Gemini-Web2API/internal/app.pluginVersion=${{ steps.ver.outputs.version }}" -buildmode=c-shared -o "out/${LIB_NAME}" ./cmd/gemini-web2api-plugin
-          (cd out && zip -qr "../${ZIP_NAME}" "${LIB_NAME}")
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
           name: plugin-${{ matrix.goos }}-${{ matrix.goarch }}
-          path: "${{ env.PLUGIN_ID }}_*_${{ matrix.goos }}_${{ matrix.goarch }}.zip"
+          path: "${{ env.PLUGIN_ID }}_*_${{ matrix.goos }}_*.zip"
 
   release:
     name: Publish GitHub Release

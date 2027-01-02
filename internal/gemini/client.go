@@ -41,9 +41,10 @@ type Client struct {
 	accountID   string
 	language    string
 	// chrome is the Chrome build bound to the account.
-	chrome      *chromeBuild
-	clientID    string
-	saveHistory bool
+	chrome        *chromeBuild
+	clientProfile string
+	clientID      string
+	saveHistory   bool
 	// guest indicates an unauthenticated guest session.
 	guest bool
 	// reqSeq is the allocated _reqid sequence number, and reqBase is the local seconds-of-day when the first request was created.
@@ -85,6 +86,9 @@ type Client struct {
 	cookieVersion atomic.Uint64
 	// telemetry manages page analytics reporting and UI event session state.
 	telemetry *telemetryState
+	// resident holds an optional resident worker runtime (in-process WAA or persistent headless Chrome).
+	residentMu sync.RWMutex
+	resident   ResidentRuntime
 }
 
 // ChromeVersion returns the Chrome major version bound for this client's lifetime.
@@ -199,7 +203,12 @@ func NewClient(source AccountSource, proxyURL string, saveHistory bool) (*Client
 		language = defaultLanguage
 	}
 	concurrency := max(source.Concurrency, 1)
-	chrome, err := chromeBuildFor(source.Chrome)
+	profile := NormalizeClientProfile(source.ClientProfile)
+	chromeMajor := source.Chrome
+	if profile == ClientProfileDesktop {
+		chromeMajor = desktopChromiumMajor
+	}
+	chrome, err := chromeBuildFor(chromeMajor)
 	if err != nil {
 		return nil, err
 	}
@@ -216,13 +225,14 @@ func NewClient(source AccountSource, proxyURL string, saveHistory bool) (*Client
 		return nil, err
 	}
 	client := &Client{
-		httpClient:  httpClient,
-		mediaClient: mediaClient,
-		accountID:   source.ID,
-		language:    language,
-		chrome:      chrome,
-		clientID:    clientID,
-		saveHistory: saveHistory,
+		httpClient:    httpClient,
+		mediaClient:   mediaClient,
+		accountID:     source.ID,
+		language:      language,
+		chrome:        chrome,
+		clientProfile: profile,
+		clientID:      clientID,
+		saveHistory:   saveHistory,
 		requestSlot: semaphore.NewWeighted(int64(concurrency)),
 		yieldSlot:   semaphore.NewWeighted(1),
 		concurrency: concurrency,
@@ -473,8 +483,45 @@ func (c *Client) init(ctx context.Context, allowRefresh bool) error {
 	c.timer.origin = time.Now()
 	c.timer.last = 0
 	c.timer.mu.Unlock()
+	c.prewarmGenerationHost()
 	c.emitPageLoadTelemetry(bootstrap, navStarted, time.Since(navStarted))
 	return nil
+}
+
+// prewarmGenerationHost asynchronously prewarms the HTTP/2 TLS connection to geminiweb-pa.clients6.google.com so first generation avoids cold handshake latency.
+func (c *Client) prewarmGenerationHost() {
+	cc, ok := c.httpClient.(*chromeClient)
+	if !ok || cc == nil {
+		return
+	}
+	if _, realTransport := cc.client.Transport.(*chromeTransport); !realTransport {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodOptions, channelURL, nil)
+		if err != nil {
+			return
+		}
+		c.applyChromeHeaders(req, true)
+		req.Header.Set("accept", "*/*")
+		req.Header.Set("origin", geminiOrigin)
+		req.Header.Set("referer", geminiOrigin+"/")
+		req.Header.Set("access-control-request-method", http.MethodPost)
+		req.Header.Set("access-control-request-headers", "content-type")
+		req.Header.Set("sec-fetch-mode", "cors")
+		req.Header.Set("sec-fetch-site", "same-site")
+		req.Header.Set("sec-fetch-dest", "empty")
+		req.Header.Set("priority", "u=1, i")
+		req.Header[http.PHeaderOrderKey] = pseudoHeaderOrder
+		resp, err := cc.DoNoCookie(req)
+		if err != nil {
+			return
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+		resp.Body.Close()
+	}()
 }
 
 // Stream executes a single generation and emits normalized events only; Deep Research runs the web plan, confirm, and report flow.
@@ -529,8 +576,9 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 	}
 	request.Files = append([]FileData(nil), request.Files...)
 	if utf8.RuneCountInString(request.Prompt) > MaxPromptLength {
-		request.Files = append(request.Files, FileData{Data: []byte(request.Prompt), FileName: "message.txt", MimeType: "text/plain"})
-		request.Prompt = LongPromptInstruction
+		inlinePrompt, chunks := SplitLongPrompt(request.Prompt, "", len(request.Files), "message")
+		request.Files = append(request.Files, chunks...)
+		request.Prompt = inlinePrompt
 	}
 	if c.guest && len(request.Files) > 0 {
 		return ErrGuestAttachments
@@ -639,10 +687,6 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 	if err != nil {
 		return err
 	}
-	contextID, err := newContextID()
-	if err != nil {
-		return err
-	}
 	previousMode := request.Conversation.Snapshot().ModelMode
 	if previousMode == 0 {
 		previousMode = selectedModelMode(bootstrap.Catalog, bootstrap.Preferences)
@@ -657,9 +701,11 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 		chatMode = nil
 	}
 	tier, enterprise := c.headerTier(bootstrap)
-	modelHeader := buildAccountModelHeader(c.features(), model, bootstrap.Language, chatMode, tier, enterprise, request.ThinkingLevel, c.clientID, bootstrap.BL, c.pageTiming())
+	src := c.requestSource()
+	modelHeader := buildAccountModelHeaderWithSource(src, c.features(), model, bootstrap.Language, chatMode, tier, enterprise, request.ThinkingLevel, c.clientID, bootstrap.BL, c.pageTiming())
 
 	emittedTool := false
+	delegated := false
 	toolCalled := func() bool {
 		return emittedTool || request.LocalToolCalled != nil && request.LocalToolCalled()
 	}
@@ -678,6 +724,7 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 				retryReq.Files[i].FileID = ""
 			}
 		}
+		delegated = true
 		return true, c.stream(ctx, retryReq, emit, allowRefresh)
 	}
 
@@ -689,6 +736,7 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 			return retryErr
 		}
 		if allowRefresh && !toolCalled() && renewable(err) && c.refresh != nil {
+			delegated = true
 			return c.restream(ctx, version, request, emit)
 		}
 		var protocolErr *ProtocolError
@@ -724,26 +772,63 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 	if request.CustomAppID != "" {
 		payloadReq.Prompt = inputPrompt
 	}
-	inner := buildGeneratePayload(payloadReq, bootstrap.Language, bootstrap.Preferences, streamRequestID, contextID, temporaryChat, model.Mode != previousMode)
+	var bgResponse, bgSalt string
+	if res := c.Resident(); res != nil && !c.guest {
+		convSnap := ConversationSnapshot{}
+		if request.Conversation != nil {
+			convSnap = request.Conversation.Snapshot()
+		}
+		// Official yFc + _.fxe: under processSession mode inner[0][0] carries prompt text only for researchConfirm or CustomAppID;
+		// qh = sha256(promptText + salt) must match inner[0][0] strictly, and prqid/prsid must be empty unless !request.Branch is false.
+		bgPrompt := ""
+		if payloadReq.researchConfirm || payloadReq.CustomAppID != "" {
+			bgPrompt = inputPrompt
+		}
+		bgPRQID, bgPRSID := "", ""
+		if request.Branch && convSnap.CID != "" {
+			bgPRQID, bgPRSID = convSnap.RID, convSnap.RCID
+		}
+		bgCtx, bgCancel := context.WithTimeout(ctx, 15*time.Second)
+		tok, bgErr := res.SignBotGuard(bgCtx, bgPrompt, convSnap.CID, bgPRQID, bgPRSID)
+		bgCancel()
+		if bgErr == nil && tok.Response != "" && tok.Salt != "" {
+			bgResponse, bgSalt = tok.Response, tok.Salt
+		} else if bgErr != nil && ctx.Err() == nil {
+			logging.Debug(c.accountID, "resident BotGuard signing skipped; falling back to tokenless mode", "reason", bgErr)
+		}
+	}
+	inner := buildGeneratePayloadWithBotGuard(payloadReq, bootstrap.Language, bootstrap.Preferences, streamRequestID, bgResponse, bgSalt, temporaryChat, model.Mode != previousMode, src)
 	pollCtx, stopPoll := context.WithCancelCause(streamCtx)
 	defer stopPoll(nil)
 	var taskTermsDone chan struct{}
 	if taskTerms {
 		taskTermsDone = make(chan struct{})
+		defer func() {
+			if taskTermsDone != nil {
+				stopWatch()
+				<-taskTermsDone
+			}
+		}()
 	}
 	go func() {
 		if taskTermsDone != nil {
 			defer close(taskTermsDone)
 		}
+		// Send ofs=0 (session setup + BotGuard) first and wait for 200 ACK before sending ofs=1 (user input),
+		// avoiding occasional backend races when batching count=2 that stall the stream after 488 bytes of noops.
 		err := session.send(streamCtx,
-			[]any{[]any{[]any{1, model.Hash, bootstrap.Language, streamRequestID}, 0, nil, nil, nil, nil, nil, []any{nil, nil, nil, nil, []any{inner, nil, nil, 1}}}},
-			[]any{nil, []any{1, nil, nil, nil, nil, nil, nil, nil, []any{inputPrompt}}},
+			[]any{[]any{[]any{src, model.Hash, bootstrap.Language, streamRequestID}, 0, nil, nil, nil, nil, nil, []any{nil, nil, nil, nil, []any{inner, nil, nil, 1}}}},
 		)
+		if err == nil {
+			err = session.send(streamCtx,
+				[]any{nil, []any{1, nil, nil, nil, nil, nil, nil, nil, []any{inputPrompt}}},
+			)
+		}
 		if err == nil {
 			c.emitTurnSendTelemetry(bootstrap, model, sendAt)
 		}
 		if err == nil && taskTerms {
-			err = c.acceptTaskTerms(ctx, bootstrap, model, request.ThinkingLevel)
+			err = c.acceptTaskTerms(streamCtx, bootstrap, model, request.ThinkingLevel)
 		}
 		if err != nil {
 			stopPoll(err)
@@ -756,6 +841,9 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 	decoder := NewFrameDecoder()
 	if request.OnSession != nil {
 		defer func() {
+			if delegated {
+				return
+			}
 			snapshot := decodeState.Snapshot()
 			if decoder.lost.CID != "" {
 				snapshot = decoder.lost
@@ -842,28 +930,40 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 	snapshot := decodeState.Snapshot()
 	newTurn := snapshot.CID != "" && snapshot.RID != "" && snapshot.RID != prevRID
 	aborted := errors.Is(err, ErrModelMismatch) || ((err != nil || sendFailed) && !decoder.sawEnd && !decoder.sawComplete)
-	if newTurn && !streamInterrupted(err) && (clientErr != nil || aborted) {
+	cancelledTurn := newTurn && !streamInterrupted(err) && (clientErr != nil || aborted)
+	if cancelledTurn {
 		go c.cancelGeneration(session, bootstrap, snapshot.CID, snapshot.RID, decoder.metadata.ControlToken, model, request.ThinkingLevel)
 	} else if sendFailed {
 		go session.terminate()
-	} else {
-		go session.close()
 	}
 	if sendFailed {
 		return failed(sendCause)
 	}
 	if clientErr != nil {
+		if !cancelledTurn {
+			go session.close()
+		}
 		return clientErr
 	}
 	if request.researchPlan != nil {
 		*request.researchPlan = decoder.researchConfirm
 	}
-	if err == nil && decoder.background && !request.researchConfirm {
-		err = c.awaitTurn(ctx, decodeState, nil, model, request.ThinkingLevel, pollProgress, request.researchPlan, guard.Emit)
-	}
+	longBackground := model.Feature == FeatureVideo || model.Feature == FeatureDeepResearch || model.Feature == FeatureTask || request.researchPlan != nil
+	willRecoverInterrupted := false
 	if snapshot := decodeState.Snapshot(); streamInterrupted(err) && !temporaryChat && !c.guest && !request.researchConfirm && snapshot.CID != "" && snapshot.RID != next.RID {
+		willRecoverInterrupted = true
+	}
+	// Do not call session.close() (channelEndMessage + terminate) when entering hNvQHb recovery so in-flight server generation is not terminated prematurely.
+	if !cancelledTurn && !willRecoverInterrupted {
+		go session.close()
+	}
+	if err == nil && decoder.background && !request.researchConfirm {
+		err = c.awaitTurn(ctx, decodeState, nil, model, request.ThinkingLevel, longBackground, pollProgress, request.researchPlan, guard.Emit)
+	}
+	if willRecoverInterrupted {
 		trace.Stage("generation stream interrupted; polling conversation to recover reply", "reason", err)
-		recovered := c.awaitTurn(ctx, decodeState, decoder, model, request.ThinkingLevel, pollProgress, request.researchPlan, guard.Emit)
+		recovered := c.awaitTurn(ctx, decodeState, decoder, model, request.ThinkingLevel, longBackground, pollProgress, request.researchPlan, guard.Emit)
+		go session.terminate()
 		var decodedErr *turnDecodedError
 		switch {
 		case recovered == nil || ctx.Err() != nil:
@@ -889,6 +989,7 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 			}
 		}
 		if allowRefresh && !guard.Emitted() && !toolCalled() && renewable(err) && c.refresh != nil {
+			delegated = true
 			return c.restream(ctx, version, request, emit)
 		}
 		return err
@@ -903,6 +1004,7 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 	}
 	if taskTermsDone != nil {
 		<-taskTermsDone
+		taskTermsDone = nil
 	}
 	c.emitTurnCompleteTelemetry(bootstrap, model)
 	return nil
@@ -1060,7 +1162,7 @@ func (c *Client) ResolveModel(id string) (Model, error) {
 }
 
 func (c *Client) fetchModelCatalog(ctx context.Context, bootstrap Bootstrap, reqID int64) (ModelCatalog, AccountTier, error) {
-	request := batchRequest{rpcID: "otAQ7b", payload: "[1]", sourcePath: "/app", language: catalogLanguage, extension: "[]", reqID: reqID}
+	request := batchRequest{rpcID: "otAQ7b", payload: fmt.Sprintf("[%d]", c.requestSource()), sourcePath: "/app", language: catalogLanguage, extension: "[]", reqID: reqID}
 	payload, err := c.batchExecute(ctx, bootstrap, request)
 	if err != nil {
 		return ModelCatalog{}, AccountTier{}, err
@@ -1185,20 +1287,28 @@ func (c *Client) updateCatalog(catalog ModelCatalog) {
 // acceptTerms accepts terms of service when account status indicates unavailable: fetches version via F6qrid (falling back to 0 on failure, matching the page), then sends UVb0T with version, UI language, home page thykhd token, and the catalog default model's mode.
 func (c *Client) acceptTerms(ctx context.Context, bootstrap Bootstrap, mode int) error {
 	version := 0
-	payload, err := c.batchExecute(ctx, bootstrap, batchRequest{rpcID: "F6qrid", payload: "[]", sourcePath: "/app", language: bootstrap.Language, extension: "[0]", mode: mode})
+	versionQuery := "[]"
+	if c.isDesktop() {
+		versionQuery = fmt.Sprintf("[null,%d]", desktopTermsCategory)
+	}
+	payload, err := c.batchExecute(ctx, bootstrap, batchRequest{rpcID: "F6qrid", payload: versionQuery, sourcePath: "/app", language: bootstrap.Language, extension: "[0]", mode: mode})
 	if err != nil {
 		logging.Warn(c.accountID, "failed to read terms of service version, accepting version 0", "reason", err)
 	} else {
 		version, _ = intAt(payload, 0)
 	}
-	request, err := json.Marshal([]any{version, bootstrap.Language, bootstrap.TermsToken})
+	acceptArgs := []any{version, bootstrap.Language, bootstrap.TermsToken}
+	if c.isDesktop() {
+		acceptArgs = []any{version, bootstrap.Language, bootstrap.TermsToken, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, desktopTermsCategory}
+	}
+	request, err := json.Marshal(acceptArgs)
 	if err != nil {
 		return err
 	}
 	if _, err := c.batchExecute(ctx, bootstrap, batchRequest{rpcID: "UVb0T", payload: string(request), sourcePath: "/app", language: bootstrap.Language, extension: "[0]", mode: mode}); err != nil {
 		return err
 	}
-	logging.Info(c.accountID, "accepted terms of service", "version", version)
+	logging.Info(c.accountID, "accepted terms of service", "version", version, "profile", c.ClientProfile())
 	return nil
 }
 
@@ -1298,9 +1408,10 @@ func (c *Client) postBatch(ctx context.Context, bootstrap Bootstrap, call batchR
 	}
 	req.URL.RawQuery = c.batchQueryWithID(bootstrap, rpcID, call.sourcePath, call.language, call.reqID)
 	c.applyXHRHeaders(req)
-	header := buildGenericHeader(c.features(), call.language, c.clientID, bootstrap.BL, call.mode, call.variant, call.level)
+	src := c.requestSource()
+	header := buildGenericHeaderWithSource(src, c.features(), call.language, c.clientID, bootstrap.BL, call.mode, call.variant, call.level)
 	if call.conversation {
-		header = buildConversationHeader(c.features(), call.language, c.clientID, bootstrap.BL, call.temporaryChat, call.mode, call.variant, call.level)
+		header = buildConversationHeaderWithSource(src, c.features(), call.language, c.clientID, bootstrap.BL, call.temporaryChat, call.mode, call.variant, call.level)
 	}
 	req.Header.Set("x-goog-ext-525001261-jspb", header)
 	req.Header.Set("x-goog-ext-73010989-jspb", call.extension)

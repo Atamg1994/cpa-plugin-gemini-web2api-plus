@@ -157,7 +157,7 @@ func sentence(text string, start, end int) [2]int {
 	}
 	to := len(text)
 	for index := start; index < len(text); index++ {
-		if text[index] == '\n' && index >= end {
+		if (text[index] == '\n' || text[index] == '\r') && index >= end {
 			to = index
 			break
 		}
@@ -165,7 +165,7 @@ func sentence(text string, start, end int) [2]int {
 			to = index + len(fullStops[stop])
 			break
 		}
-		if strings.ContainsRune(".!?", rune(text[index])) && (index+1 == len(text) || strings.ContainsRune(" \t\n", rune(text[index+1]))) {
+		if strings.ContainsRune(".!?", rune(text[index])) && (index+1 == len(text) || strings.ContainsRune(" \t\r\n", rune(text[index+1]))) {
 			to = index + 1
 			for to < len(text) && (text[to] == ' ' || text[to] == '\t') {
 				to++

@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Mag1cFall/Gemini-Web2API/internal/config"
@@ -229,6 +230,8 @@ type AccountPool struct {
 	order []string
 	// registered is the count of registered accounts, used as the next registration sequence number.
 	registered int
+	// catalogVer monotonically increments whenever pool accounts, states, or clients change, backing upper-layer model catalog caching.
+	catalogVer atomic.Uint64
 }
 
 // Cooldown represents a cooldown for an account or a specific model (empty Model means whole account).
@@ -825,8 +828,228 @@ func (p *AccountPool) notify() {
 	p.notifyLocked()
 }
 
+// CatalogVersion returns the monotonically increasing pool catalog/state version.
+func (p *AccountPool) CatalogVersion() uint64 {
+	return p.catalogVer.Load()
+}
+
+// AccountIDs returns a lightweight slice of all registered non-guest account IDs.
+func (p *AccountPool) AccountIDs() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	ids := make([]string, 0, len(p.entries))
+	for _, entry := range p.entries {
+		if entry.guest() {
+			continue
+		}
+		ids = append(ids, entry.AccountID)
+	}
+	return ids
+}
+
+// AccountProxy returns the real unredacted proxy URL and source (fixed/direct/pool) for an account.
+func (p *AccountPool) AccountProxy(accountID string) (proxy string, source string, ok bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	entry := p.entry(accountID)
+	if entry == nil {
+		return "", "", false
+	}
+	return entry.Info.Proxy, entry.Info.ProxySource, true
+}
+
+// CandidateClassification classifies candidate accounts into eligible and blocked sets for host SessionAffinitySelector filtering.
+type CandidateClassification struct {
+	Eligible         map[string]struct{}
+	Blocked          map[string]struct{}
+	EarliestCooldown time.Time
+}
+
+// ClassifyCandidates partitions known accounts in candidateIDs into eligible and blocked lowercased IDs for modelID.
+func (p *AccountPool) ClassifyCandidates(ctx context.Context, modelID string, candidateIDs map[string]struct{}) CandidateClassification {
+	excluded := p.scopeExcluded(ctx, modelID, nil)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	now := time.Now()
+	result := CandidateClassification{
+		Eligible: make(map[string]struct{}, len(candidateIDs)),
+		Blocked:  make(map[string]struct{}),
+	}
+	supportsOrUninitialized := func(entry *accountEntry) bool {
+		if modelID == "" || entry.Client == nil {
+			return entry.Client != nil
+		}
+		if len(entry.Client.Models()) == 0 {
+			return true
+		}
+		return entry.supportsModel(modelID)
+	}
+	for _, entry := range p.entries {
+		if entry.guest() {
+			continue
+		}
+		accKey := strings.ToLower(strings.TrimSpace(entry.AccountID))
+		if _, ok := candidateIDs[accKey]; !ok {
+			continue
+		}
+		_, scopeBlocked := excluded[entry.AccountID]
+		if scopeBlocked {
+			result.Blocked[accKey] = struct{}{}
+			continue
+		}
+		if entry.State == StateDisabled || entry.State == StateAuthRequired || entry.State == StateUnavailable || entry.Client == nil {
+			result.Blocked[accKey] = struct{}{}
+			continue
+		}
+		if !supportsOrUninitialized(entry) {
+			result.Blocked[accKey] = struct{}{}
+			continue
+		}
+		if until := p.blockedUntil(entry, now, modelID); !until.IsZero() {
+			result.Blocked[accKey] = struct{}{}
+			if result.EarliestCooldown.IsZero() || until.Before(result.EarliestCooldown) {
+				result.EarliestCooldown = until
+			}
+			continue
+		}
+		if entry.State == StateReady {
+			result.Eligible[accKey] = struct{}{}
+		}
+	}
+	return result
+}
+
+// PickCandidate chooses an account from candidateIDs using the pool's scheduling strategy (including least-used, context window, and cooldowns).
+func (p *AccountPool) PickCandidate(ctx context.Context, modelID string, candidateIDs map[string]struct{}) (accountID string, earliestCooldown time.Time) {
+	return p.PickCandidateForSession(ctx, "", modelID, candidateIDs)
+}
+
+// PickCandidateForSession preserves multi-turn session affinity for sessionKey when eligible, otherwise falls back to pool scheduling and updates the binding.
+func (p *AccountPool) PickCandidateForSession(ctx context.Context, sessionKey string, modelID string, candidateIDs map[string]struct{}) (accountID string, earliestCooldown time.Time) {
+	excluded := p.scopeExcluded(ctx, modelID, nil)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if excluded == nil {
+		excluded = make(map[string]struct{}, len(p.entries))
+	} else {
+		cloned := make(map[string]struct{}, len(excluded)+len(p.entries))
+		for k := range excluded {
+			cloned[k] = struct{}{}
+		}
+		excluded = cloned
+	}
+	for _, entry := range p.entries {
+		if entry.guest() {
+			excluded[entry.AccountID] = struct{}{}
+			continue
+		}
+		if _, ok := candidateIDs[strings.ToLower(strings.TrimSpace(entry.AccountID))]; !ok {
+			excluded[entry.AccountID] = struct{}{}
+		}
+	}
+
+	now := time.Now()
+	p.cleanupSessions(now)
+	supportsOrUninitialized := func(entry *accountEntry) bool {
+		if modelID == "" || entry.Client == nil {
+			return entry.Client != nil
+		}
+		if len(entry.Client.Models()) == 0 {
+			return true
+		}
+		return entry.supportsModel(modelID)
+	}
+	eligible := func(entry *accountEntry) bool {
+		_, skip := excluded[entry.AccountID]
+		return !skip && !entry.guest() && entry.Client != nil && entry.State == StateReady &&
+			p.blockedUntil(entry, now, modelID).IsZero() && supportsOrUninitialized(entry)
+	}
+	sessionKey = strings.TrimSpace(sessionKey)
+	if sessionKey != "" {
+		if binding, ok := p.sessions[sessionKey]; ok && now.Before(binding.ExpiresAt) {
+			if entry := p.entry(binding.AccountID); entry != nil && eligible(entry) {
+				p.sessions[sessionKey] = sessionBinding{AccountID: entry.AccountID, ExpiresAt: now.Add(p.sessionTTL)}
+				return entry.AccountID, time.Time{}
+			}
+		}
+	}
+	start := p.index
+	if p.strategy == FillFirst {
+		start = 0
+	}
+	for _, pass := range []int{0, 1, 2} {
+		available := func(entry *accountEntry) bool {
+			if !eligible(entry) {
+				return false
+			}
+			isLocal := entry.Client.HasCustomAppModel(modelID)
+			switch pass {
+			case 0:
+				return !entry.Client.Busy() && (!isLocal || !entry.localBusy)
+			case 1:
+				return isLocal && !entry.localBusy
+			default:
+				return true
+			}
+		}
+		maxContextWindow := -1
+		preferredWindow := -1
+		for _, entry := range p.entries {
+			if available(entry) {
+				window := entry.Client.ContextWindow()
+				maxContextWindow = max(maxContextWindow, window)
+				if !now.Before(entry.modelAvoidUntil[modelID]) {
+					preferredWindow = max(preferredWindow, window)
+				}
+			}
+		}
+		if maxContextWindow < 0 {
+			continue
+		}
+		// Avoid high-demand accounts only among equal context-window candidates without downgrading context.
+		candidate := func(entry *accountEntry) bool {
+			return available(entry) && (preferredWindow != maxContextWindow ||
+				!now.Before(entry.modelAvoidUntil[modelID]))
+		}
+		if p.strategy == LeastUsed && maxContextWindow >= 0 {
+			if entry, idx := p.pickLeastUsed(now, start, candidate, maxContextWindow); entry != nil {
+				p.index = idx + 1
+				if sessionKey != "" {
+					p.sessions[sessionKey] = sessionBinding{AccountID: entry.AccountID, ExpiresAt: now.Add(p.sessionTTL)}
+				}
+				return entry.AccountID, time.Time{}
+			}
+		}
+		for offset := uint64(0); offset < uint64(len(p.entries)); offset++ {
+			idx := (start + offset) % uint64(len(p.entries))
+			entry := p.entries[idx]
+			if candidate(entry) && entry.Client.ContextWindow() == maxContextWindow {
+				p.index = idx + 1
+				if sessionKey != "" {
+					p.sessions[sessionKey] = sessionBinding{AccountID: entry.AccountID, ExpiresAt: now.Add(p.sessionTTL)}
+				}
+				return entry.AccountID, time.Time{}
+			}
+		}
+	}
+
+	var earliest time.Time
+	for _, entry := range p.entries {
+		if _, skip := excluded[entry.AccountID]; skip || entry.Client == nil || entry.State != StateReady || !supportsOrUninitialized(entry) {
+			continue
+		}
+		if until := p.blockedUntil(entry, now, modelID); !until.IsZero() && (earliest.IsZero() || until.Before(earliest)) {
+			earliest = until
+		}
+	}
+	return "", earliest
+}
+
 // notifyLocked wakes callers waiting on pool changes and the head of each queue; caller holds p.mu.
 func (p *AccountPool) notifyLocked() {
+	p.catalogVer.Add(1)
 	close(p.changed)
 	p.changed = make(chan struct{})
 	for wake := range p.queueHeadsLocked() {
@@ -1597,7 +1820,7 @@ func (e *accountEntry) status(now time.Time) AccountStatus {
 	}
 	switch e.Info.ProxySource {
 	case "fixed":
-		status.FixedProxy = e.Info.Proxy
+		status.FixedProxy = proxypool.Redact(e.Info.Proxy)
 	case "direct":
 		status.FixedProxy = proxypool.Direct
 	}

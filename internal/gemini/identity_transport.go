@@ -63,7 +63,9 @@ func chromeStreamPriority(priority string) http2.PriorityParam {
 	urgency := 3
 	for _, item := range strings.Split(priority, ",") {
 		if value, ok := strings.CutPrefix(strings.TrimSpace(item), "u="); ok {
-			urgency, _ = strconv.Atoi(value)
+			if parsed, err := strconv.Atoi(value); err == nil && parsed >= 0 && parsed < len(chromeWeights) {
+				urgency = parsed
+			}
 		}
 	}
 	return http2.PriorityParam{Exclusive: true, Weight: chromeWeights[urgency]}

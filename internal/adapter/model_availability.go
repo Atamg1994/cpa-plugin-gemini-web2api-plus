@@ -239,6 +239,9 @@ func awaitModel(c *gin.Context, pool *balancer.AccountPool, modelName string) er
 		if wait > recoveryWindow(pool) {
 			return cooldownError(modelName, availability.Causes)
 		}
+		if wait < 100*time.Millisecond {
+			wait = 100 * time.Millisecond
+		}
 		timer := time.NewTimer(wait)
 		select {
 		case <-c.Request.Context().Done():

@@ -1,4 +1,4 @@
-// Package tokencount counts visible-text tokens using the embedded Gemma 3 SentencePiece model.
+// Package tokencount 使用内嵌的 Gemma 3 SentencePiece 模型计算可见文本的 token 数。
 package tokencount
 
 import (
@@ -20,7 +20,7 @@ import (
 //go:embed gemma3.model.zst
 var modelData []byte
 
-// idleTimeout is the inactivity duration after which the tokenizer vocabulary is evicted from memory.
+// idleTimeout 是分词词表在无计数与解码请求后的空闲回收时长
 var idleTimeout = 5 * time.Minute
 
 const (
@@ -34,7 +34,7 @@ const (
 	defaultUnkSurface = " ⁇ "
 )
 
-// compactBPE is a compact in-memory representation of the Gemma 3 SentencePiece BPE vocabulary supporting both counting and ID decoding.
+// compactBPE 是 Gemma 3 SentencePiece BPE 词表的紧凑内存结构，支持计数与按 ID 解码
 type compactBPE struct {
 	blob          string
 	offs          []uint32
@@ -91,7 +91,7 @@ var tokenizerState struct {
 	timer    *time.Timer
 }
 
-// tokenizer returns the loaded compact BPE vocabulary and schedules eviction after idleTimeout of inactivity.
+// tokenizer 返回已加载的紧凑 BPE 词表并在空闲超过 idleTimeout 后释放词表内存
 func tokenizer() *compactBPE {
 	now := time.Now()
 	tokenizerState.mu.Lock()
@@ -127,7 +127,7 @@ func tokenizer() *compactBPE {
 	return loaded
 }
 
-// evictTokenizer releases the vocabulary reference once idle for idleTimeout, or resets the timer for the remaining duration.
+// evictTokenizer 在空闲满 idleTimeout 时释放词表引用，否则按剩余时长重设定时器
 func evictTokenizer() {
 	tokenizerState.mu.Lock()
 	defer tokenizerState.mu.Unlock()
@@ -168,7 +168,7 @@ func parseBytePiece(piece string) (byte, bool) {
 	return byte(n), true
 }
 
-// loadCompactBPE decodes the SentencePiece ModelProto binary wire format directly without a protobuf runtime.
+// loadCompactBPE 直接解码 SentencePiece ModelProto 二进制线格式，不依赖 protobuf 运行时
 func loadCompactBPE() *compactBPE {
 	decoder, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
 	if err != nil {
@@ -339,18 +339,40 @@ func loadCompactBPE() *compactBPE {
 	}
 }
 
-// count returns the number of tokens produced by Gemma 3 SentencePiece BPE for text.
+type bpeSym struct {
+	prev, next int32
+	noMerge    bool
+	start, end int32
+}
+
+type bpeCand struct {
+	left, right, length int32
+	score               float32
+}
+
+const bpePoolMaxCap = 16384
+
+var (
+	bpeSymsPool = sync.Pool{New: func() any { s := make([]bpeSym, 0, 256); return &s }}
+	bpeHeapPool = sync.Pool{New: func() any { s := make([]bpeCand, 0, 256); return &s }}
+)
+
+// count 返回 text 经 Gemma 3 SentencePiece BPE 分词后的 token 数
 func (c *compactBPE) count(text string) int {
 	if text == "" {
 		return 0
 	}
-	text = strings.ReplaceAll(text, " ", "\u2581")
-	type sym struct {
-		prev, next int32
-		noMerge    bool
-		start, end int32
+	if strings.IndexByte(text, ' ') >= 0 {
+		text = strings.ReplaceAll(text, " ", "\u2581")
 	}
-	syms := make([]sym, 0, len(text))
+	symsPtr := bpeSymsPool.Get().(*[]bpeSym)
+	syms := (*symsPtr)[:0]
+	defer func() {
+		if cap(syms) <= bpePoolMaxCap {
+			*symsPtr = syms[:0]
+			bpeSymsPool.Put(symsPtr)
+		}
+	}()
 	for pos := 0; pos < len(text); {
 		rem := text[pos:]
 		found, slen := false, 0
@@ -366,23 +388,26 @@ func (c *compactBPE) count(text string) int {
 			_, slen = utf8.DecodeRuneInString(rem)
 		}
 		idx := int32(len(syms))
-		syms = append(syms, sym{prev: idx - 1, next: idx + 1, noMerge: found, start: int32(pos), end: int32(pos + slen)})
+		syms = append(syms, bpeSym{prev: idx - 1, next: idx + 1, noMerge: found, start: int32(pos), end: int32(pos + slen)})
 		pos += slen
 	}
 	syms[len(syms)-1].next = -1
 
-	type cand struct {
-		left, right, length int32
-		score               float32
-	}
-	heap := make([]cand, 0, len(syms))
-	less := func(a, b cand) bool {
+	heapPtr := bpeHeapPool.Get().(*[]bpeCand)
+	heap := (*heapPtr)[:0]
+	defer func() {
+		if cap(heap) <= bpePoolMaxCap {
+			*heapPtr = heap[:0]
+			bpeHeapPool.Put(heapPtr)
+		}
+	}()
+	less := func(a, b bpeCand) bool {
 		if a.score != b.score {
 			return a.score > b.score
 		}
 		return a.left < b.left
 	}
-	push := func(v cand) {
+	push := func(v bpeCand) {
 		heap = append(heap, v)
 		for i := len(heap) - 1; i > 0; {
 			p := (i - 1) >> 1
@@ -393,7 +418,7 @@ func (c *compactBPE) count(text string) int {
 			i = p
 		}
 	}
-	pop := func() cand {
+	pop := func() bpeCand {
 		top, last := heap[0], heap[len(heap)-1]
 		heap = heap[:len(heap)-1]
 		if len(heap) > 0 {
@@ -421,7 +446,7 @@ func (c *compactBPE) count(text string) int {
 		}
 		merged := text[syms[left].start:syms[right].end]
 		if id, ok := c.lookup(merged); ok {
-			push(cand{left: left, right: right, length: int32(len(merged)), score: c.scores[id]})
+			push(bpeCand{left: left, right: right, length: int32(len(merged)), score: c.scores[id]})
 		}
 	}
 	for i := int32(1); i < int32(len(syms)); i++ {
@@ -456,7 +481,7 @@ func (c *compactBPE) count(text string) int {
 	return total
 }
 
-// decode restores a sequence of token IDs back to text, omitting control tokens and decoding byte-fallback runs as UTF-8.
+// decode 把 token ID 序列还原为文本，控制符省略、字节回退段按 UTF-8 还原
 func (c *compactBPE) decode(ids []int) string {
 	var sb strings.Builder
 	for i := 0; i < len(ids); {
@@ -492,22 +517,22 @@ func (c *compactBPE) decode(ids []int) string {
 }
 
 const (
-	// chunkBytes is the target byte length for segmented token counting.
+	// chunkBytes 是分段计数的目标字节数
 	chunkBytes = 4096
-	// maxChunkBytes is the hard single-chunk byte cap for newline-free text, preventing single-line JSON/Base64 from degrading to full-string encoding.
+	// maxChunkBytes 是无换行超长文本的单段硬上限，防止单行 JSON/Base64 退化为整段编码
 	maxChunkBytes = 16384
-	// chunkLimit is the maximum number of cached chunks before the cache is cleared.
+	// chunkLimit 是记忆的分段数量上限，达到时清空
 	chunkLimit = 1 << 16
 )
 
-// chunks caches token counts per text chunk so repeated conversation history segments are not re-encoded across turns.
+// chunks 记忆各分段的 token 数，对话历史每轮重发时相同分段不再编码
 var chunks = struct {
 	sync.RWMutex
 	seed   maphash.Seed
 	tokens map[uint64]int32
 }{seed: maphash.MakeSeed(), tokens: make(map[uint64]int32)}
 
-// Text returns the token count for visible Gemini text, splitting long inputs on newlines.
+// Text 返回 Gemini 可见文本的 token 数，长文本按换行分段计数
 func Text(value string) int {
 	total := 0
 	for value != "" {
@@ -518,7 +543,7 @@ func Text(value string) int {
 	return total
 }
 
-// chunkEnd returns the end offset of the first chunk: after the last newline within chunkBytes, or after the first newline beyond chunkBytes, or the end of text.
+// chunkEnd 返回第一段的结束位置：目标长度内最后一个换行之后，没有换行时取目标长度之后第一个换行之后或文本结尾
 func chunkEnd(value string) int {
 	if len(value) <= chunkBytes {
 		return len(value)
@@ -543,7 +568,7 @@ func chunkEnd(value string) int {
 	return end
 }
 
-// chunkTokens returns the token count for a single chunk, encoding identical content only once.
+// chunkTokens 返回一段文本的 token 数，相同内容只编码一次
 func chunkTokens(chunk string) int {
 	key := maphash.String(chunks.seed, chunk)
 	chunks.RLock()
@@ -562,7 +587,7 @@ func chunkTokens(chunk string) int {
 	return int(count)
 }
 
-// Content returns the token count for a single Gemini Content item.
+// Content 返回单个 Gemini Content 的 token 数
 func Content(parts ...string) int {
 	total := 1
 	for _, part := range parts {
@@ -571,7 +596,7 @@ func Content(parts ...string) int {
 	return total
 }
 
-// Decode restores Gemini tokenizer token IDs back to text, returning an error if any ID is outside the vocabulary.
+// Decode 把 Gemini 分词器的 token ID 还原为文本，ID 不在词表中时返回错误
 func Decode(ids []int) (string, error) {
 	bpe := tokenizer()
 	vocabularySize := len(bpe.offs)

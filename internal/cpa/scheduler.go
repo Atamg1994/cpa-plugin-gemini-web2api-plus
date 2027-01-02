@@ -3,6 +3,9 @@ package cpa
 import (
 	"encoding/json"
 	"fmt"
+	"math"
+	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -28,15 +31,6 @@ type rpcQuotaResetRequest struct {
 	HostCallbackID string `json:"host_callback_id,omitempty"`
 }
 
-type eligibleCandidate struct {
-	idx     int
-	acc     balancer.AccountStatus
-	authID  string
-	avoided bool
-}
-
-const schedulerLeastUsedBand = 0.05
-
 func (p *Plugin) handleSchedulerPick(raw []byte) (any, error) {
 	var req pluginapi.SchedulerPickRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
@@ -48,23 +42,39 @@ func (p *Plugin) handleSchedulerPick(raw []byte) (any, error) {
 
 	// Only handle scheduling when candidates belong to gemini-web2api-plus.
 	geminiWebCandidates := make([]pluginapi.SchedulerAuthCandidate, 0, len(req.Candidates))
+	allGeminiAuthIDs := make([]string, 0, len(req.Candidates))
+	seenAuthIDs := make(map[string]struct{}, len(req.Candidates))
 	for _, cand := range req.Candidates {
 		if isGeminiWebProvider(cand.Provider) || isGeminiWebCandidate(cand) {
 			geminiWebCandidates = append(geminiWebCandidates, cand)
+			if id := strings.TrimSpace(cand.ID); id != "" {
+				if _, dup := seenAuthIDs[id]; !dup {
+					seenAuthIDs[id] = struct{}{}
+					allGeminiAuthIDs = append(allGeminiAuthIDs, id)
+				}
+			}
 		}
 	}
 	if len(geminiWebCandidates) == 0 {
 		return pluginapi.SchedulerPickResponse{Handled: false}, nil
 	}
+	hasOtherProvider := len(geminiWebCandidates) < len(req.Candidates) || slices.ContainsFunc(req.Providers, func(provider string) bool {
+		provider = strings.TrimSpace(provider)
+		return provider != "" && !isGeminiWebProvider(provider)
+	})
 	if p.serviceStopped.Load() {
-		if len(geminiWebCandidates) < len(req.Candidates) {
-			return pluginapi.SchedulerPickResponse{Handled: false}, nil
+		if hasOtherProvider {
+			return pluginapi.SchedulerPickResponse{
+				Handled:           false,
+				ExcludeCandidates: allGeminiAuthIDs,
+			}, nil
 		}
 		return pluginapi.SchedulerPickResponse{
-			Handled:      true,
-			Reject:       true,
-			RejectCode:   "service_stopped",
-			RejectReason: "gemini-web2api-plus service is stopped",
+			Handled:          true,
+			Reject:           true,
+			RejectCode:       "service_stopped",
+			RejectHTTPStatus: http.StatusServiceUnavailable,
+			RejectReason:     "gemini-web2api-plus service is stopped",
 		}, nil
 	}
 
@@ -77,129 +87,120 @@ func (p *Plugin) handleSchedulerPick(raw []byte) (any, error) {
 	}
 
 	cleanModel := StripModelPrefix(req.Model, p.Config().ModelPrefix)
+	cleanModel = strings.TrimPrefix(cleanModel, "models/")
 	cleanModel = gemini.CanonicalModelID(config.MapModel(cleanModel))
 
 	candidateByAccount := make(map[string]string, len(geminiWebCandidates))
+	accountByAuthID := make(map[string]string, len(geminiWebCandidates))
+	ineligibleAuthIDs := make(map[string]struct{})
+	candidateIDs := make(map[string]struct{}, len(geminiWebCandidates))
 	var poolFallbackCandidateID string
 	for _, cand := range geminiWebCandidates {
+		candID := strings.TrimSpace(cand.ID)
 		if strings.EqualFold(cand.Status, "disabled") || strings.EqualFold(cand.Status, "unavailable") {
+			if candID != "" {
+				ineligibleAuthIDs[candID] = struct{}{}
+			}
 			continue
 		}
-		accID := extractAccountIDFromAuth(nil, cand.Metadata, cand.Attributes)
-		if accID == "" && strings.Contains(cand.ID, "@") {
-			accID = strings.ToLower(strings.TrimSpace(cand.ID))
+		accID := strings.ToLower(strings.TrimSpace(extractAccountIDFromAuth(nil, cand.Metadata, cand.Attributes)))
+		if accID == "" && strings.Contains(candID, "@") {
+			accID = strings.ToLower(candID)
 		}
 		if accID != "" {
-			candidateByAccount[accID] = cand.ID
+			if candID != "" {
+				candidateByAccount[accID] = candID
+				accountByAuthID[candID] = accID
+			}
+			candidateIDs[accID] = struct{}{}
 		} else if poolFallbackCandidateID == "" {
-			poolFallbackCandidateID = cand.ID
+			poolFallbackCandidateID = candID
 		}
 	}
 
-	poolStatus := rt.Pool.Status()
 	now := time.Now()
-
-	p.mu.RLock()
-	routingStrategy := strings.ToLower(strings.TrimSpace(p.appCfg.RoutingStrategy))
-	p.mu.RUnlock()
-
-	// Prefer ready, allowed, non-cooling accounts supporting cleanModel with highest context window and idle slots.
-	accounts := poolStatus.Accounts
-	eligible := make([]eligibleCandidate, 0, len(accounts))
-	maxContextWindow := -1
-	hasPreferredAtMaxWindow := false
-
-	for idx, acc := range accounts {
-		if !acc.Enabled || acc.State != balancer.StateReady {
-			continue
-		}
-		if acc.CooldownUntil != nil && now.Before(*acc.CooldownUntil) {
-			continue
-		}
-		modelCooling := false
-		for _, mc := range acc.ModelCooldowns {
-			if (strings.EqualFold(mc.Model, cleanModel) || gemini.CanonicalModelID(mc.Model) == cleanModel) && now.Before(mc.Until) {
-				modelCooling = true
-				break
-			}
-		}
-		if modelCooling {
-			continue
-		}
-		if !rt.Pool.AllowsAccountForModel(p.ctx, acc.AccountID, cleanModel) {
-			continue
-		}
-		if cleanModel != "" {
-			if client := rt.Pool.Client(acc.AccountID); client != nil && len(client.Models()) > 0 {
-				if resolved, resolveErr := client.ResolveModel(cleanModel); resolveErr != nil || config.IsModelHidden(resolved.ID, resolved.PredefinedGem) {
-					continue
-				}
-			}
-		}
-		authID, ok := candidateByAccount[strings.ToLower(strings.TrimSpace(acc.AccountID))]
-		if !ok || authID == "" {
-			continue
-		}
-		avoided := false
-		if cleanModel != "" {
-			for _, am := range acc.AvoidedModels {
-				if strings.EqualFold(am, cleanModel) || gemini.CanonicalModelID(am) == cleanModel {
-					avoided = true
-					break
-				}
-			}
-		}
-		eligible = append(eligible, eligibleCandidate{idx: idx, acc: acc, authID: authID, avoided: avoided})
-		if acc.ContextWindow > maxContextWindow {
-			maxContextWindow = acc.ContextWindow
-			hasPreferredAtMaxWindow = !avoided
-		} else if acc.ContextWindow == maxContextWindow && !avoided {
-			hasPreferredAtMaxWindow = true
+	baseCtx := p.baseContext()
+	hostDispatched := false
+	if req.Options.Metadata != nil {
+		if selID, ok := req.Options.Metadata[pluginapi.SelectionIDMetadataKey].(string); ok && strings.TrimSpace(selID) != "" {
+			hostDispatched = true
 		}
 	}
 
-	var bestAuthID string
-	start := 0
-	if len(accounts) > 1 && routingStrategy != balancer.FillFirst {
-		start = int((p.rrCursor.Add(1) - 1) % uint64(len(accounts)))
-	}
-
-	if len(eligible) > 0 {
-		windowCandidates := make([]eligibleCandidate, 0, len(eligible))
-		hasIdle := false
-		for _, cand := range eligible {
-			if cand.acc.ContextWindow != maxContextWindow {
+	// When dispatched natively by the CPA host (carrying selection_id), filter unavailable/cooling
+	// accounts via ExcludeCandidates and return Handled: false so host priority + SessionAffinitySelector
+	// can preserve session_id / prompt_cache_key pinning.
+	if hostDispatched && len(candidateIDs) > 0 {
+		cls := rt.Pool.ClassifyCandidates(baseCtx, cleanModel, candidateIDs)
+		blockedAuthIDs := make([]string, 0, len(ineligibleAuthIDs)+len(cls.Blocked))
+		for _, candID := range allGeminiAuthIDs {
+			if _, bad := ineligibleAuthIDs[candID]; bad {
+				blockedAuthIDs = append(blockedAuthIDs, candID)
 				continue
 			}
-			if hasPreferredAtMaxWindow && cand.avoided {
-				continue
-			}
-			windowCandidates = append(windowCandidates, cand)
-			if cand.acc.Pending == 0 {
-				hasIdle = true
-			}
-		}
-		filtered := make([]eligibleCandidate, 0, len(windowCandidates))
-		for _, cand := range windowCandidates {
-			if hasIdle && cand.acc.Pending > 0 {
-				continue
-			}
-			filtered = append(filtered, cand)
-		}
-		if routingStrategy == balancer.LeastUsed && len(filtered) > 1 {
-			bestAuthID = pickLeastUsedAuthID(filtered, len(accounts), start, now)
-		} else {
-			byIdx := make(map[int]string, len(filtered))
-			for _, cand := range filtered {
-				byIdx[cand.idx] = cand.authID
-			}
-			for offset := 0; offset < len(accounts); offset++ {
-				if authID, ok := byIdx[(start+offset)%len(accounts)]; ok {
-					bestAuthID = authID
-					break
+			if accID, ok := accountByAuthID[candID]; ok {
+				if _, blocked := cls.Blocked[accID]; blocked {
+					blockedAuthIDs = append(blockedAuthIDs, candID)
 				}
 			}
 		}
+		eligibleCount := 0
+		for _, candID := range allGeminiAuthIDs {
+			if _, bad := ineligibleAuthIDs[candID]; bad {
+				continue
+			}
+			if accID, ok := accountByAuthID[candID]; ok {
+				if _, blocked := cls.Blocked[accID]; !blocked {
+					eligibleCount++
+				}
+			}
+		}
+		if len(cls.Eligible) > 0 || (eligibleCount > 0 && cls.EarliestCooldown.IsZero()) {
+			return pluginapi.SchedulerPickResponse{
+				Handled:           false,
+				ExcludeCandidates: blockedAuthIDs,
+			}, nil
+		}
+		retryAt := rt.Pool.RetryAfter(baseCtx, cleanModel)
+		if retryAt.IsZero() {
+			retryAt = cls.EarliestCooldown
+		}
+		if !retryAt.IsZero() && now.Before(retryAt) {
+			if hasOtherProvider {
+				return pluginapi.SchedulerPickResponse{
+					Handled:           false,
+					ExcludeCandidates: allGeminiAuthIDs,
+				}, nil
+			}
+			retryAfterSec := max(1, int(math.Ceil(time.Until(retryAt).Seconds())))
+			return pluginapi.SchedulerPickResponse{
+				Handled:                 true,
+				Reject:                  true,
+				RejectCode:              "rate_limit_exceeded",
+				RejectHTTPStatus:        http.StatusTooManyRequests,
+				RejectRetryAfterSeconds: retryAfterSec,
+				RejectReason:            fmt.Sprintf("all Gemini Web accounts for model %s are cooling down until %s", cleanModel, retryAt.Format(time.RFC3339)),
+			}, nil
+		}
+		if len(blockedAuthIDs) > 0 && len(blockedAuthIDs) < len(allGeminiAuthIDs) {
+			return pluginapi.SchedulerPickResponse{
+				Handled:           false,
+				ExcludeCandidates: blockedAuthIDs,
+			}, nil
+		}
+		if hasOtherProvider {
+			return pluginapi.SchedulerPickResponse{
+				Handled:           false,
+				ExcludeCandidates: allGeminiAuthIDs,
+			}, nil
+		}
+	}
+
+	sessionAffinityKey := extractSchedulerSessionKey(req.Options)
+	pickedAccountID, earliestCooldown := rt.Pool.PickCandidateForSession(baseCtx, sessionAffinityKey, cleanModel, candidateIDs)
+	bestAuthID := ""
+	if pickedAccountID != "" {
+		bestAuthID = candidateByAccount[strings.ToLower(strings.TrimSpace(pickedAccountID))]
 	}
 
 	if bestAuthID != "" {
@@ -216,13 +217,26 @@ func (p *Plugin) handleSchedulerPick(raw []byte) (any, error) {
 		}, nil
 	}
 
-	// Check if all accounts for this model are cooling down
-	if retryAt := rt.Pool.RetryAfter(p.ctx, cleanModel); !retryAt.IsZero() && time.Until(retryAt) > time.Minute {
+	// Check if all accounts for this model are cooling down.
+	retryAt := rt.Pool.RetryAfter(baseCtx, cleanModel)
+	if retryAt.IsZero() {
+		retryAt = earliestCooldown
+	}
+	if !retryAt.IsZero() && now.Before(retryAt) {
+		if hasOtherProvider {
+			return pluginapi.SchedulerPickResponse{
+				Handled:           false,
+				ExcludeCandidates: allGeminiAuthIDs,
+			}, nil
+		}
+		retryAfterSec := max(1, int(math.Ceil(time.Until(retryAt).Seconds())))
 		return pluginapi.SchedulerPickResponse{
-			Handled:      true,
-			Reject:       true,
-			RejectCode:   "rate_limit_exceeded",
-			RejectReason: fmt.Sprintf("all Gemini Web accounts for model %s are cooling down until %s", cleanModel, retryAt.Format(time.RFC3339)),
+			Handled:                 true,
+			Reject:                  true,
+			RejectCode:              "rate_limit_exceeded",
+			RejectHTTPStatus:        http.StatusTooManyRequests,
+			RejectRetryAfterSeconds: retryAfterSec,
+			RejectReason:            fmt.Sprintf("all Gemini Web accounts for model %s are cooling down until %s", cleanModel, retryAt.Format(time.RFC3339)),
 		}, nil
 	}
 
@@ -232,90 +246,30 @@ func (p *Plugin) handleSchedulerPick(raw []byte) (any, error) {
 	}, nil
 }
 
-func pickLeastUsedAuthID(candidates []eligibleCandidate, total int, start int, now time.Time) string {
-	type scored struct {
-		cand     eligibleCandidate
-		cur      float64
-		hasCur   bool
-		week     float64
-		hasWeek  bool
-		effCur   float64
-		baseWeek float64
-	}
-	items := make([]scored, len(candidates))
-	var curSum, weekSum float64
-	var curCount, weekCount int
-	for i, cand := range candidates {
-		item := scored{cand: cand}
-		if cand.acc.Usage != nil {
-			item.cur, item.hasCur = schedulerWindowRatio(cand.acc.Usage.Current, now)
-			item.week, item.hasWeek = schedulerWindowRatio(cand.acc.Usage.Weekly, now)
-			if item.hasCur {
-				curSum += item.cur
-				curCount++
-			}
-			if item.hasWeek {
-				weekSum += item.week
-				weekCount++
-			}
-		}
-		items[i] = item
-	}
-	avgCur, avgWeek := 0.0, 0.0
-	if curCount > 0 {
-		avgCur = curSum / float64(curCount)
-	}
-	if weekCount > 0 {
-		avgWeek = weekSum / float64(weekCount)
-	}
-	minEffCur := 0.0
-	for i := range items {
-		items[i].effCur = avgCur
-		if items[i].hasCur {
-			items[i].effCur = items[i].cur
-		}
-		items[i].baseWeek = avgWeek
-		if items[i].hasWeek {
-			items[i].baseWeek = items[i].week
-		}
-		if i == 0 || items[i].effCur < minEffCur {
-			minEffCur = items[i].effCur
-		}
-	}
-	inCurBand := make([]bool, len(items))
-	minWeek := 0.0
-	firstWeek := true
-	for i := range items {
-		if items[i].effCur <= minEffCur+schedulerLeastUsedBand {
-			inCurBand[i] = true
-			if firstWeek || items[i].baseWeek < minWeek {
-				minWeek = items[i].baseWeek
-				firstWeek = false
+// extractSchedulerSessionKey extracts a session affinity key from scheduler.pick headers or metadata
+// so non-host-dispatched requests can reuse the same account.
+func extractSchedulerSessionKey(opts pluginapi.SchedulerOptions) string {
+	for _, key := range []string{"session_id", "prompt_cache_key", "conversation_id"} {
+		if opts.Metadata != nil {
+			if raw, ok := opts.Metadata[key].(string); ok {
+				if trimmed := strings.TrimSpace(raw); trimmed != "" {
+					return "sched_" + trimmed
+				}
 			}
 		}
 	}
-	finalists := make(map[int]string, len(items))
-	for i := range items {
-		if inCurBand[i] && items[i].baseWeek <= minWeek+schedulerLeastUsedBand {
-			finalists[items[i].cand.idx] = items[i].cand.authID
+	for _, headerName := range []string{"Session_id", "session_id", "X-Session-Id", "X-Conversation-ID"} {
+		for k, vals := range opts.Headers {
+			if strings.EqualFold(k, headerName) {
+				for _, v := range vals {
+					if trimmed := strings.TrimSpace(v); trimmed != "" {
+						return "sched_" + trimmed
+					}
+				}
+			}
 		}
 	}
-	for offset := 0; offset < total; offset++ {
-		if authID, ok := finalists[(start+offset)%total]; ok {
-			return authID
-		}
-	}
-	return candidates[0].authID
-}
-
-func schedulerWindowRatio(window *gemini.UsageWindow, now time.Time) (float64, bool) {
-	if window == nil {
-		return 0, false
-	}
-	if !window.ResetAt.IsZero() && !window.ResetAt.After(now) {
-		return 0, true
-	}
-	return max(window.UsedRatio, 0), true
+	return ""
 }
 
 func isGeminiWebCandidate(cand pluginapi.SchedulerAuthCandidate) bool {
@@ -331,7 +285,7 @@ func isGeminiWebCandidate(cand pluginapi.SchedulerAuthCandidate) bool {
 		}
 	}
 	idLower := strings.ToLower(strings.TrimSpace(cand.ID))
-	return strings.HasPrefix(idLower, "gemini-web2api-plus") || strings.HasPrefix(idLower, "gemini-web-plus-")
+	return strings.HasPrefix(idLower, "gemini-web2api") || strings.HasPrefix(idLower, "gemini-web-plus-") || strings.HasPrefix(idLower, "gemini-web-")
 }
 
 func (p *Plugin) handleRequestComplete(raw []byte) (any, error) {
@@ -378,7 +332,7 @@ func (p *Plugin) handleQuotaFetch(raw []byte) (any, error) {
 		}
 	}
 	if matched != nil && matched.State == balancer.StateInitializing {
-		rt.Accounts.WaitFirstInit(p.ctx, matched.AccountID)
+		rt.Accounts.WaitFirstInit(p.baseContext(), matched.AccountID)
 		poolStatus = rt.Pool.Status()
 		for i := range poolStatus.Accounts {
 			if strings.EqualFold(poolStatus.Accounts[i].AccountID, matched.AccountID) {
@@ -387,7 +341,7 @@ func (p *Plugin) handleQuotaFetch(raw []byte) (any, error) {
 			}
 		}
 	}
-	if matched == nil && len(poolStatus.Accounts) > 0 {
+	if matched == nil && accID == "" && len(poolStatus.Accounts) > 0 {
 		matched = &poolStatus.Accounts[0]
 	}
 
@@ -402,6 +356,9 @@ func (p *Plugin) handleQuotaFetch(raw []byte) (any, error) {
 	remaining := 1.0
 	resetTime := ""
 	desc := "Ready"
+	if matched == nil && accID != "" {
+		desc = fmt.Sprintf("Account %s not loaded", accID)
+	}
 	modelsCount := 0.0
 	buckets := make([]pluginapi.QuotaBucket, 0, 2)
 

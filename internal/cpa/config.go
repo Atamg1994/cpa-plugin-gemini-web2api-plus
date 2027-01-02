@@ -2,6 +2,7 @@ package cpa
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,12 +11,76 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/app"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/chromeauth"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/config"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/logging"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/resident"
 	"gopkg.in/yaml.v3"
 )
 
+// ModelMappingValue accepts both YAML/JSON maps (e.g. {"alias": "target"}) and
+// comma-separated "alias:target" strings for backwards compatibility.
+type ModelMappingValue map[string]string
+
+func (m *ModelMappingValue) UnmarshalYAML(value *yaml.Node) error {
+	if value == nil || value.Tag == "!!null" {
+		*m = nil
+		return nil
+	}
+	if value.Kind == yaml.ScalarNode {
+		trimmed := strings.TrimSpace(value.Value)
+		if trimmed == "" {
+			*m = nil
+			return nil
+		}
+		parsed, err := config.ParseModelMapping(trimmed)
+		if err != nil {
+			return err
+		}
+		*m = parsed
+		return nil
+	}
+	var dict map[string]string
+	if err := value.Decode(&dict); err != nil {
+		return err
+	}
+	*m = dict
+	return nil
+}
+
+func (m *ModelMappingValue) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		*m = nil
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "\"") {
+		var s string
+		if err := json.Unmarshal(data, &s); err != nil {
+			return err
+		}
+		if strings.TrimSpace(s) == "" {
+			*m = nil
+			return nil
+		}
+		parsed, err := config.ParseModelMapping(s)
+		if err != nil {
+			return err
+		}
+		*m = parsed
+		return nil
+	}
+	var dict map[string]string
+	if err := json.Unmarshal(data, &dict); err != nil {
+		return err
+	}
+	*m = dict
+	return nil
+}
+
 const (
-	PluginID   = "gemini-web2api-plus"
-	ProviderID = "gemini-web2api-plus"
+	PluginID           = "gemini-web2api-plus"
+	ProviderID         = "gemini-web2api-plus"
+	DefaultModelPrefix = "gemini-web2api-plus/"
 )
 
 var PluginVersion = app.Version()
@@ -28,7 +93,7 @@ type PluginConfig struct {
 	SaveHistory           *bool             `json:"save_history" yaml:"save_history"`
 	ContinueSession       *bool             `json:"continue_session" yaml:"continue_session"`
 	GuestEnabled          *bool             `json:"guest_enabled" yaml:"guest_enabled"`
-	ModelMapping          string            `json:"model_mapping" yaml:"model_mapping"`
+	ModelMapping          ModelMappingValue `json:"model_mapping" yaml:"model_mapping"`
 	ModelAliases          map[string]string `json:"model_aliases" yaml:"model_aliases"`
 	HiddenModels          *string           `json:"hidden_models" yaml:"hidden_models"`
 	AccountCooldown       string            `json:"account_cooldown" yaml:"account_cooldown"`
@@ -40,11 +105,18 @@ type PluginConfig struct {
 	MaxAccountSwitches    *int              `json:"max_account_switches" yaml:"max_account_switches"`
 	MaxQuotaSwitches      string            `json:"max_quota_switches" yaml:"max_quota_switches"`
 	AccountSwitchInterval string            `json:"account_switch_interval" yaml:"account_switch_interval"`
-	ReplayInlineLimit     *int              `json:"replay_inline_limit" yaml:"replay_inline_limit"`
-	ArchiveMode           string            `json:"archive_mode" yaml:"archive_mode"`
-	PerAccountConcurrency *int              `json:"per_account_concurrency" yaml:"per_account_concurrency"`
-	RoutingStrategy       string            `json:"routing_strategy" yaml:"routing_strategy"`
-	AccountOrder          string            `json:"account_order" yaml:"account_order"`
+	ReplayInlineLimit      *int              `json:"replay_inline_limit" yaml:"replay_inline_limit"`
+	ArchiveMode            string            `json:"archive_mode" yaml:"archive_mode"`
+	PerAccountConcurrency  *int              `json:"per_account_concurrency" yaml:"per_account_concurrency"`
+	RoutingStrategy        string            `json:"routing_strategy" yaml:"routing_strategy"`
+	ClientProfile          string            `json:"client_profile" yaml:"client_profile"`
+	ResidentWorker         string            `json:"resident_worker" yaml:"resident_worker"`
+	WarmWorkers            *int              `json:"warm_workers" yaml:"warm_workers"`
+	MaxActiveWorkers       *int              `json:"max_active_workers" yaml:"max_active_workers"`
+	WarmStartupConcurrency *int              `json:"warm_startup_concurrency" yaml:"warm_startup_concurrency"`
+	WAAShards              *int              `json:"waa_shards" yaml:"waa_shards"`
+	ResidentBrowser        *bool             `json:"resident_browser" yaml:"resident_browser"`
+	AccountOrder           string            `json:"account_order" yaml:"account_order"`
 	ModelAccounts         string            `json:"model_accounts" yaml:"model_accounts"`
 	RequestBodyLog        *bool             `json:"request_body_log" yaml:"request_body_log"`
 	LogFile               *bool             `json:"log_file" yaml:"log_file"`
@@ -80,8 +152,10 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 	var pcfg PluginConfig
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed != "" && trimmed != "null" && trimmed != "{}" {
-		if err := yaml.Unmarshal(raw, &pcfg); err != nil {
-			_ = json.Unmarshal(raw, &pcfg)
+		if yamlErr := yaml.Unmarshal(raw, &pcfg); yamlErr != nil {
+			if jsonErr := json.Unmarshal(raw, &pcfg); jsonErr != nil {
+				return PluginConfig{}, config.Config{}, "", fmt.Errorf("parse plugin config: %w", yamlErr)
+			}
 		}
 		if pcfg.Options != nil {
 			opt := *pcfg.Options
@@ -103,7 +177,7 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 			if pcfg.GuestEnabled == nil {
 				pcfg.GuestEnabled = opt.GuestEnabled
 			}
-			if pcfg.ModelMapping == "" {
+			if len(pcfg.ModelMapping) == 0 {
 				pcfg.ModelMapping = opt.ModelMapping
 			}
 			if len(pcfg.ModelAliases) == 0 {
@@ -150,6 +224,27 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 			}
 			if pcfg.RoutingStrategy == "" {
 				pcfg.RoutingStrategy = opt.RoutingStrategy
+			}
+			if pcfg.ClientProfile == "" {
+				pcfg.ClientProfile = opt.ClientProfile
+			}
+			if pcfg.ResidentWorker == "" {
+				pcfg.ResidentWorker = opt.ResidentWorker
+			}
+			if pcfg.WarmWorkers == nil {
+				pcfg.WarmWorkers = opt.WarmWorkers
+			}
+			if pcfg.MaxActiveWorkers == nil {
+				pcfg.MaxActiveWorkers = opt.MaxActiveWorkers
+			}
+			if pcfg.WarmStartupConcurrency == nil {
+				pcfg.WarmStartupConcurrency = opt.WarmStartupConcurrency
+			}
+			if pcfg.WAAShards == nil {
+				pcfg.WAAShards = opt.WAAShards
+			}
+			if pcfg.ResidentBrowser == nil {
+				pcfg.ResidentBrowser = opt.ResidentBrowser
 			}
 			if pcfg.AccountOrder == "" {
 				pcfg.AccountOrder = opt.AccountOrder
@@ -264,7 +359,7 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 
 	firstEventHedge := strings.ToLower(strings.TrimSpace(pcfg.FirstEventHedge))
 	if firstEventHedge == "" {
-		firstEventHedge = "auto"
+		firstEventHedge = config.Defaults["FIRST_EVENT_HEDGE"]
 	}
 	firstEventHedgeModels := config.SplitList(config.Defaults["FIRST_EVENT_HEDGE_MODELS"])
 	if s := strings.TrimSpace(pcfg.FirstEventHedgeModels); s != "" {
@@ -280,6 +375,36 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 		routingStrategy = "round-robin"
 	}
 
+	rawProfile := strings.TrimSpace(pcfg.ClientProfile)
+	if rawProfile == "" {
+		rawProfile = config.Defaults["CLIENT_PROFILE"]
+	}
+	clientProfile := gemini.NormalizeClientProfile(rawProfile)
+
+	legacyResidentBrowser := boolOrDefault(pcfg.ResidentBrowser, envBoolOrDefault("GEMINI_RESIDENT_BROWSER", false))
+	rawResidentWorker := strings.TrimSpace(pcfg.ResidentWorker)
+	if rawResidentWorker == "" {
+		rawResidentWorker = strings.TrimSpace(os.Getenv("GEMINI_RESIDENT_WORKER"))
+	}
+	residentWorker := resident.NormalizeWorkerMode(rawResidentWorker, legacyResidentBrowser, config.Defaults["RESIDENT_WORKER"])
+
+	warmWorkers := intOrDefault(pcfg.WarmWorkers, resident.DefaultWarmWorkers)
+	if warmWorkers < -1 {
+		warmWorkers = -1
+	}
+	maxActiveWorkers := intOrDefault(pcfg.MaxActiveWorkers, 0)
+	if maxActiveWorkers < 0 {
+		maxActiveWorkers = 0
+	}
+	warmStartupConcurrency := intOrDefault(pcfg.WarmStartupConcurrency, resident.DefaultWarmStartupConcurrency)
+	if warmStartupConcurrency <= 0 {
+		warmStartupConcurrency = resident.DefaultWarmStartupConcurrency
+	}
+	waaShards := intOrDefault(pcfg.WAAShards, 0)
+	if waaShards < 0 {
+		waaShards = 0
+	}
+
 	logMaxMB := 100
 	if pcfg.LogMaxTotalMB != nil && *pcfg.LogMaxTotalMB >= config.MinLogTotalMB {
 		logMaxMB = *pcfg.LogMaxTotalMB
@@ -293,11 +418,11 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 	}
 
 	modelMapping := make(map[string]string)
-	if s := strings.TrimSpace(pcfg.ModelMapping); s != "" {
-		if parsed, err := config.ParseModelMapping(s); err == nil {
-			for k, v := range parsed {
-				modelMapping[k] = v
-			}
+	for k, v := range pcfg.ModelMapping {
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		if k != "" && v != "" {
+			modelMapping[k] = v
 		}
 	}
 	for k, v := range pcfg.ModelAliases {
@@ -313,6 +438,11 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 	if s := strings.TrimSpace(pcfg.ModelAccounts); s != "" {
 		if parsed, err := config.ParseModelAccounts(s); err == nil {
 			modelAccounts = parsed
+		} else {
+			logging.Warn(logging.SourceService, "model_accounts contains invalid entries; kept valid bindings", "error", err)
+			if len(parsed) > 0 {
+				modelAccounts = parsed
+			}
 		}
 	}
 	hiddenRaw := config.Defaults["HIDDEN_MODELS"]
@@ -368,19 +498,32 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 		ContinueSession:       boolOrDefault(pcfg.ContinueSession, false),
 		TaskThinking:           boolOrDefault(pcfg.TaskThinking, false),
 		AdaptiveResponseBudget: boolOrDefault(pcfg.AdaptiveBudget, true),
-		NonstreamKeepalive:    true,
+		NonstreamKeepalive:     false, // In-process httptest.NewRecorder buffers responses; keepalive newlines lock status 200 after 10s
 		FakeStream:            boolOrDefault(pcfg.FakeStream, false),
 		LogLevel:              logLevel,
 		RequestBodyLog:        boolOrDefault(pcfg.RequestBodyLog, false),
 		LogFile:               boolOrDefault(pcfg.LogFile, false),
 		LogMaxTotalMB:         logMaxMB,
-		PerAccountConcurrency: concurrency,
-		RoutingStrategy:       routingStrategy,
+		PerAccountConcurrency:  concurrency,
+		RoutingStrategy:        routingStrategy,
+		ClientProfile:          clientProfile,
+		ResidentWorker:         residentWorker,
+		WarmWorkers:            warmWorkers,
+		MaxActiveWorkers:       maxActiveWorkers,
+		WarmStartupConcurrency: warmStartupConcurrency,
+		WAAShards:              waaShards,
+		ResidentBrowser:        residentWorker == resident.WorkerModeBrowser,
+		ChromePath:             strings.TrimSpace(pcfg.ChromePath),
 	}
 
 	pcfg.DataDir = dataDir
 	pcfg.AccountsDir = accountsDir
+	pcfg.ClientProfile = clientProfile
+	pcfg.ResidentWorker = residentWorker
 	pcfg.ModelPrefix = strings.TrimSpace(pcfg.ModelPrefix)
+	if pcfg.ModelPrefix == "" {
+		pcfg.ModelPrefix = DefaultModelPrefix
+	}
 	pcfg.MCPListen = strings.TrimSpace(pcfg.MCPListen)
 	pcfg.MCPToken = strings.TrimSpace(pcfg.MCPToken)
 	pcfg.LoginBrowser = chromeauth.NormalizeBrowserPreference(pcfg.LoginBrowser)
@@ -389,9 +532,28 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 	return pcfg, cfg, dataDir, nil
 }
 
+func intOrDefault(ptr *int, def int) int {
+	if ptr == nil {
+		return def
+	}
+	return *ptr
+}
+
 func boolOrDefault(ptr *bool, def bool) bool {
 	if ptr == nil {
 		return def
 	}
 	return *ptr
+}
+
+func envBoolOrDefault(key string, def bool) bool {
+	raw := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+	switch raw {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return def
+	}
 }
