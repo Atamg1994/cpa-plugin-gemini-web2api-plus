@@ -2,14 +2,26 @@ package adapter
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 )
 
+func readRequestBodyBounded(c *gin.Context) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(c.Request.Body, maxJSONRequestBodyBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(body)) > maxJSONRequestBodyBytes {
+		return nil, fmt.Errorf("request body exceeds maximum allowed size (%d bytes)", maxJSONRequestBodyBytes)
+	}
+	return body, nil
+}
+
 func decodeRequest(c *gin.Context, target interface{}) error {
-	body, err := io.ReadAll(c.Request.Body)
+	body, err := readRequestBodyBounded(c)
 	if err != nil {
 		return err
 	}
@@ -18,7 +30,7 @@ func decodeRequest(c *gin.Context, target interface{}) error {
 
 // decodeGeminiRequest reads a native Gemini request, accepting both snake_case and camelCase field names per proto3 JSON rules
 func decodeGeminiRequest(c *gin.Context, target interface{}) error {
-	body, err := io.ReadAll(c.Request.Body)
+	body, err := readRequestBodyBounded(c)
 	if err != nil {
 		return err
 	}

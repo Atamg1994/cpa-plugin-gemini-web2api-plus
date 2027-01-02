@@ -24,9 +24,10 @@ type conversationRegistry struct {
 	// temporary holds regular chats sent by accounts that do not save to web history, keyed by CID, to be deleted from web history once no longer continued
 	temporary map[string]temporaryChat
 	// active tracks reference counts of in-flight CIDs so periodic cleanup skips active sessions
-	active  map[string]int
-	pruning atomic.Bool
-	mu      sync.Mutex
+	active     map[string]int
+	bindCancel context.CancelFunc
+	pruning    atomic.Bool
+	mu         sync.Mutex
 }
 
 // temporaryChat records the owning account, model info, and last completion time of a web chat pending deletion
@@ -342,9 +343,10 @@ func restorePendingChats(store *requestdb.Store) {
 	}
 	conversations.mu.Lock()
 	defer conversations.mu.Unlock()
+	now := time.Now()
 	for _, chat := range chats {
 		if _, exists := conversations.temporary[chat.CID]; !exists {
-			conversations.temporary[chat.CID] = temporaryChat{accountID: chat.Account, mode: chat.Mode, variant: chat.Variant, level: gemini.ThinkingLevel(chat.Level)}
+			conversations.temporary[chat.CID] = temporaryChat{accountID: chat.Account, mode: chat.Mode, variant: chat.Variant, level: gemini.ThinkingLevel(chat.Level), touched: now}
 		}
 	}
 	if len(chats) > 0 {
@@ -427,10 +429,17 @@ func configureSessionStore(pool *balancer.AccountPool, store *requestdb.Store) {
 			pendingTip: uncertainTip, // For CID entries, disk state cannot prove upstream has no cancelled turns.
 		}
 	}
+	var bindCtx context.Context
+	if len(sessions) > 0 {
+		if conversations.bindCancel != nil {
+			conversations.bindCancel()
+		}
+		bindCtx, conversations.bindCancel = context.WithCancel(context.Background())
+	}
 	conversations.mu.Unlock()
 	if len(sessions) > 0 {
 		logging.Info(logging.SourceService, "Restored sessions", "count", len(sessions))
-		go bindRestoredSessions(pool, sessions)
+		go bindRestoredSessions(bindCtx, pool, sessions)
 	}
 }
 
@@ -441,14 +450,20 @@ func DetachStorage(store *requestdb.Store) {
 	}
 	sharedStore.CompareAndSwap(store, nil)
 	conversations.mu.Lock()
+	var cancel context.CancelFunc
 	if conversations.store == store {
 		conversations.store = nil
+		cancel = conversations.bindCancel
+		conversations.bindCancel = nil
 	}
 	conversations.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
-// bindRestoredSessions binds restored sessions back to their owning accounts once those accounts' clients are created, stopping when sessions expire
-func bindRestoredSessions(pool *balancer.AccountPool, sessions []requestdb.StoredSession) {
+// bindRestoredSessions binds restored sessions back to their owning accounts once those accounts' clients are created, stopping when sessions expire or the runtime closes
+func bindRestoredSessions(ctx context.Context, pool *balancer.AccountPool, sessions []requestdb.StoredSession) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for len(sessions) > 0 {
@@ -465,7 +480,11 @@ func bindRestoredSessions(pool *balancer.AccountPool, sessions []requestdb.Store
 		}
 		sessions = pending
 		if len(sessions) > 0 {
-			<-ticker.C
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
 		}
 	}
 }

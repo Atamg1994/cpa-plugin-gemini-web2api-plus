@@ -1,10 +1,14 @@
 package gemini
 
 import (
+	"context"
+	"io"
 	"net/netip"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestNormalizeCookieSubdomainSharingAndHostPrefix(t *testing.T) {
@@ -99,5 +103,79 @@ func TestRenderWidgetsFastPathAndPendingPrefix(t *testing.T) {
 	withPendingTag := "Here are the steps:\n<Seq"
 	if got := renderWidgets(nil, withPendingTag); got != "Here are the steps:" {
 		t.Fatalf("expected trailing incomplete widget prefix to be held, got %q", got)
+	}
+}
+
+func TestBoundaryPanicsAndOverflowHardening(t *testing.T) {
+	// 1. InFencedCode out-of-bounds positions must not panic.
+	if InFencedCode("```go\nx := 1", -5) {
+		t.Fatal("negative position should return false")
+	}
+	if !InFencedCode("```go\nx := 1", 99999) {
+		t.Fatal("position beyond len(text) inside unclosed fence should return true without panicking")
+	}
+
+	// 2. chromeStreamPriority invalid/out-of-range urgencies must clamp to default instead of panicking.
+	for _, header := range []string{"u=99", "u=-1", "u=abc", "u=0", "u=7"} {
+		_ = chromeStreamPriority(header)
+	}
+
+	// 3. parseVideoResetTime huge relative durations must not overflow int64.
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	if got := parseVideoResetTime(now, "Please try again in 999999999999 hours."); !got.IsZero() {
+		t.Fatalf("expected overflow relative reset time to be ignored, got %v", got)
+	}
+	if got := parseVideoResetTime(now, "Please try again in 30 minutes."); !got.Equal(now.Add(30 * time.Minute)) {
+		t.Fatalf("expected valid relative reset time +30m, got %v", got)
+	}
+
+	// 4. Extended disallowed IP ranges (0.0.0.0/8, 240.0.0.0/4, NAT64, Teredo, 6to4).
+	for _, raw := range []string{"0.1.2.3", "240.0.0.1", "64:ff9b::1", "2001::1", "2002:c000:0201::1"} {
+		if !IsDisallowedRemoteIP(netip.MustParseAddr(raw)) {
+			t.Fatalf("expected IP %s to be disallowed", raw)
+		}
+	}
+
+	// 5. idleGuard concurrent Read/Close must not resurrect a stopped timer or race under -race.
+	ctx, cancel := context.WithCancelCause(context.Background())
+	fired := make(chan struct{}, 1)
+	guard := &idleGuard{
+		timer: time.AfterFunc(50*time.Millisecond, func() {
+			cancel(errUpstreamIdle)
+			select {
+			case fired <- struct{}{}:
+			default:
+			}
+		}),
+		cancel: cancel,
+	}
+	reader := &idleReader{
+		ReadCloser:  io.NopCloser(strings.NewReader(strings.Repeat("a", 4096))),
+		ctx:         ctx,
+		guard:       guard,
+		idle:        20 * time.Millisecond,
+		stopOnClose: true,
+	}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		buf := make([]byte, 16)
+		for {
+			if _, err := reader.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		_ = reader.Close()
+	}()
+	wg.Wait()
+	time.Sleep(40 * time.Millisecond)
+	select {
+	case <-fired:
+		t.Fatal("stopped idleGuard timer should not fire after Close")
+	default:
 	}
 }

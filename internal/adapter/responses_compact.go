@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Mag1cFall/Gemini-Web2API/internal/balancer"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/fieldorder"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/logging"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/requestdb"
@@ -271,11 +273,90 @@ func retainedUserMessages(items []json.RawMessage) []json.RawMessage {
 	return retained
 }
 
+// compactionConversationItems filters out developer and system instruction items, keeping only conversation history to summarize.
+func compactionConversationItems(items []json.RawMessage) []json.RawMessage {
+	return slices.DeleteFunc(slices.Clone(items), func(item json.RawMessage) bool {
+		return compactionItemSide(item) == "instruction"
+	})
+}
+
+// hasTrailingCompactionTrigger reports whether the Responses input array ends with a compaction_trigger item.
+func hasTrailingCompactionTrigger(raw json.RawMessage) bool {
+	var items []json.RawMessage
+	if json.Unmarshal(raw, &items) != nil || len(items) == 0 {
+		return false
+	}
+	return responsesItemType(items[len(items)-1]) == "compaction_trigger"
+}
+
+type compactionError struct {
+	status  int
+	code    string
+	message string
+}
+
+func (e *compactionError) Error() string { return e.message }
+
+// compactResponses performs context compaction and returns the compaction item, retained user messages, and summary usage; writes 404 and returns handled=true if previous_response_id does not exist.
+func compactResponses(c *gin.Context, pool *balancer.AccountPool, store *requestdb.Store, request ResponsesRequest, id string) (gin.H, []json.RawMessage, *gemini.Usage, bool, error) {
+	var items []json.RawMessage
+	if request.PreviousResponseID != "" {
+		stored, ok := storedResponseOrNotFound(c, store, request.PreviousResponseID)
+		if !ok {
+			return nil, nil, nil, true, nil
+		}
+		items = append(responseChainItems(c.Request.Context(), store, stored), responseItems(stored)...)
+	}
+	var input []json.RawMessage
+	_ = json.Unmarshal(responsesInputItems(request.Input, id), &input)
+	combined := append(items, input...)
+	if len(combined) > 0 && responsesItemType(combined[len(combined)-1]) == "compaction_trigger" {
+		combined = combined[:len(combined)-1]
+	}
+	window, err := splitCompaction(combined)
+	if err != nil {
+		return nil, nil, nil, false, &compactionError{status: http.StatusBadRequest, code: "invalid_request", message: err.Error()}
+	}
+	work := slices.Concat(window.recent, window.after)
+	cut := compactionCut(work)
+	summary := window.summary
+	var usage *gemini.Usage
+	if conversation := compactionConversationItems(work[:cut]); len(conversation) > 0 {
+		history := conversation
+		prompt := compactionSummaryPrompt
+		if summary != "" {
+			history = append([]json.RawMessage{userTextMessage("<previous-summary>\n" + summary + "\n</previous-summary>")}, history...)
+			prompt = compactionUpdatePrompt
+		}
+		history = append(slices.Clone(history), userTextMessage(prompt))
+		summaryRequest := ResponsesRequest{Model: request.Model, Instructions: request.Instructions}
+		summaryRequest.Input, _ = json.Marshal(history)
+		result, accountID, err := runGeneration(c.Request.Context(), pool, "", sessionContinue, request.Model, id, generationMedia{}, gemini.ThinkingLow, ToolBridge{Choice: "auto"},
+			func(client *gemini.Client, continuation bool) (string, []gemini.FileData, error) {
+				return buildResponsesPrompt(c, client, summaryRequest, false, ToolBridge{Choice: "auto"})
+			}, nil, nil)
+		c.Set("account_id", accountID)
+		if err != nil {
+			return nil, nil, nil, false, &compactionError{status: upstreamStatus(err), code: openAIUpstreamCode(err), message: err.Error()}
+		}
+		summary = strings.TrimSpace(result.Accumulator.Primary().Text)
+		usage = result.Accumulator.Usage
+	}
+	payload, _ := json.Marshal(compactionPayload{Version: 1, Summary: summary, Items: work[cut:]})
+	item := gin.H{"id": "cmp_" + id, "type": "compaction", "encrypted_content": base64.StdEncoding.EncodeToString(payload)}
+	retained := retainedUserMessages(slices.Concat(window.before, work[:cut]))
+	return item, retained, usage, false, nil
+}
+
 // ResponsesCompactHandler handles /v1/responses/compact: summarizes older items with the model, keeps recent items verbatim, and returns retained user messages plus one compaction item
 func ResponsesCompactHandler(pool *balancer.AccountPool, store *requestdb.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var request ResponsesRequest
 		if err := decodeRequest(c, &request); err != nil {
+			writeOpenAIError(c, http.StatusBadRequest, "invalid_request", err.Error())
+			return
+		}
+		if _, err := takeModelSuffix(&request.Model); err != nil {
 			writeOpenAIError(c, http.StatusBadRequest, "invalid_request", err.Error())
 			return
 		}
@@ -290,56 +371,102 @@ func ResponsesCompactHandler(pool *balancer.AccountPool, store *requestdb.Store)
 			return
 		}
 		id := fmt.Sprintf("resp_%d", time.Now().UnixNano())
-		var items []json.RawMessage
-		if request.PreviousResponseID != "" {
-			stored, ok := storedResponseOrNotFound(c, store, request.PreviousResponseID)
-			if !ok {
-				return
-			}
-			items = append(responseChainItems(c.Request.Context(), store, stored), responseItems(stored)...)
-		}
-		var input []json.RawMessage
-		_ = json.Unmarshal(responsesInputItems(request.Input, id), &input)
-		window, err := splitCompaction(append(items, input...))
-		if err != nil {
-			writeOpenAIError(c, http.StatusBadRequest, "invalid_request", err.Error())
+		item, retained, usage, handled, err := compactResponses(c, pool, store, request, id)
+		if handled {
 			return
 		}
-		work := slices.Concat(window.recent, window.after)
-		cut := compactionCut(work)
-		summary := window.summary
-		var usage *gemini.Usage
-		if cut > 0 {
-			history := work[:cut]
-			prompt := compactionSummaryPrompt
-			if summary != "" {
-				history = append([]json.RawMessage{userTextMessage("<previous-summary>\n" + summary + "\n</previous-summary>")}, history...)
-				prompt = compactionUpdatePrompt
-			}
-			history = append(slices.Clone(history), userTextMessage(prompt))
-			summaryRequest := ResponsesRequest{Model: request.Model, Instructions: request.Instructions}
-			summaryRequest.Input, _ = json.Marshal(history)
-			result, accountID, err := runGeneration(c.Request.Context(), pool, "", sessionContinue, request.Model, id, generationMedia{}, gemini.ThinkingLow, ToolBridge{Choice: "auto"},
-				func(client *gemini.Client, continuation bool) (string, []gemini.FileData, error) {
-					return buildResponsesPrompt(c, client, summaryRequest, false, ToolBridge{Choice: "auto"})
-				}, nil, nil)
-			c.Set("account_id", accountID)
-			if err != nil {
-				writeOpenAIError(c, upstreamStatus(err), openAIUpstreamCode(err), err.Error())
+		if err != nil {
+			var cerr *compactionError
+			if errors.As(err, &cerr) {
+				writeOpenAIError(c, cerr.status, cerr.code, cerr.message)
 				return
 			}
-			summary = strings.TrimSpace(result.Accumulator.Primary().Text)
-			usage = result.Accumulator.Usage
+			writeOpenAIError(c, http.StatusInternalServerError, "server_error", err.Error())
+			return
 		}
-		payload, _ := json.Marshal(compactionPayload{Version: 1, Summary: summary, Items: work[cut:]})
-		output := make([]any, 0)
-		for _, message := range retainedUserMessages(slices.Concat(window.before, work[:cut])) {
+		output := make([]any, 0, len(retained)+1)
+		for _, message := range retained {
 			output = append(output, message)
 		}
-		output = append(output, gin.H{"id": "cmp_" + id, "type": "compaction", "encrypted_content": base64.StdEncoding.EncodeToString(payload)})
+		output = append(output, item)
 		response := gin.H{"id": id, "object": "response.compaction", "created_at": time.Now().Unix(), "output": output, "usage": compactionUsage(usage)}
 		c.JSON(http.StatusOK, response)
 	}
+}
+
+// handleResponsesCompactionTrigger handles explicit compaction triggered by trailing compaction_trigger in /v1/responses (streaming or non-streaming).
+func handleResponsesCompactionTrigger(c *gin.Context, pool *balancer.AccountPool, store *requestdb.Store, request ResponsesRequest, responseID string, created int64) {
+	modelID := publicModelID(pool, request.Model)
+	if request.Stream {
+		setSSEHeaders(c)
+		stream, stop := startStreamWriter(c, openAIKeepalive, true)
+		defer stop()
+		writer := responseSequenceWriter{writer: c.Writer}
+		if err := writer.startWith(responseID, modelID, created, "in_progress", request); err != nil {
+			return
+		}
+		stream.setPulse(writer.progress)
+		placeholder := gin.H{"id": "cmp_" + responseID, "type": "compaction", "encrypted_content": ""}
+		stream.release()
+		if err := writer.emit("response.output_item.added", gin.H{"output_index": 0, "item": placeholder}); err != nil {
+			return
+		}
+		item, retained, usage, handled, err := compactResponses(c, pool, store, request, responseID)
+		if handled {
+			return
+		}
+		if err != nil {
+			saveFailedResponse(c.Request.Context(), store, request, responseID, created, writer.fail(c, err))
+			return
+		}
+		response := responseShell(responseID, modelID, created, "completed")
+		applyRequestFields(response, request)
+		response["completed_at"] = time.Now().Unix()
+		response["output"] = []gin.H{item}
+		response["usage"] = compactionUsage(usage)
+		saveCompactionTriggerResponse(c.Request.Context(), store, request, responseID, created, retained, item, response)
+		if err := writer.emit("response.output_item.done", gin.H{"output_index": 0, "item": item}); err != nil {
+			return
+		}
+		if err := writer.emit("response.completed", gin.H{"response": response}); err != nil {
+			writer.fail(c, err)
+		}
+		return
+	}
+
+	defer startNonstreamKeepalive(c)()
+	item, retained, usage, handled, err := compactResponses(c, pool, store, request, responseID)
+	if handled {
+		return
+	}
+	if err != nil {
+		var cerr *compactionError
+		if errors.As(err, &cerr) {
+			writeOpenAIError(c, cerr.status, cerr.code, cerr.message)
+			return
+		}
+		writeOpenAIError(c, http.StatusInternalServerError, "server_error", err.Error())
+		return
+	}
+	response := responseShell(responseID, modelID, created, "completed")
+	applyRequestFields(response, request)
+	response["completed_at"] = time.Now().Unix()
+	response["output"] = []gin.H{item}
+	response["usage"] = compactionUsage(usage)
+	saveCompactionTriggerResponse(c.Request.Context(), store, request, responseID, created, retained, item, response)
+	c.JSON(http.StatusOK, fieldorder.Official("responses", response))
+}
+
+func saveCompactionTriggerResponse(ctx context.Context, store *requestdb.Store, request ResponsesRequest, id string, created int64, retained []json.RawMessage, item gin.H, response gin.H) {
+	if store == nil || !request.storesResponse() {
+		return
+	}
+	encodedItem, _ := json.Marshal(item)
+	windowInput, _ := json.Marshal(append(slices.Clone(retained), encodedItem))
+	storedReq := request
+	storedReq.PreviousResponseID = ""
+	storedReq.Input = windowInput
+	saveResponse(ctx, store, storedReq, id, created, response)
 }
 
 // compactionUsage returns Responses usage for compaction summary generation

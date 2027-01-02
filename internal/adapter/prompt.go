@@ -180,7 +180,7 @@ func toolResultContentWithMedia(ctx context.Context, raw json.RawMessage, client
 	return string(raw), nil, nil
 }
 
-var markdownImagePattern = regexp.MustCompile(`!\[[^\r\n]*\]\((data:image/[A-Za-z0-9.+-]+(?:;[A-Za-z0-9=._-]+)*;base64,[A-Za-z0-9+/_=-]+)\)`)
+var markdownImagePattern = regexp.MustCompile(`!\[[^\r\n\]]*\]\((data:image/[A-Za-z0-9.+-]+(?:;[A-Za-z0-9=._-]+)*;base64,[A-Za-z0-9+/_=-]+)\)`)
 
 func decodeMarkdownImages(ctx context.Context, text string, client *gemini.Client) (string, []gemini.FileData, error) {
 	matches := markdownImagePattern.FindAllStringSubmatchIndex(text, -1)
@@ -425,14 +425,26 @@ func renderTranscript(turns []transcriptTurn, suffix string) string {
 // replayInlineLimit caps inline prompt runes during full history replay; older history beyond this is archived into message.txt so oversized single-turn prompts do not lose the trailing active task and tool protocol in Gemini Web Task mode.
 const replayInlineLimit = 250_000
 
-// transcriptPrompt formats the transcript and protocol suffix into a prompt; when exceeding the web input limit, moves the transcript body into a message.txt attachment while keeping tool and output-format instructions inline.
+// transcriptPrompt formats the transcript and protocol suffix into a prompt; when exceeding the web input limit,
+// splits older history into <= 240 KiB chunks while keeping the recent tail and tool/output instructions inline.
 func transcriptPrompt(turns []transcriptTurn, suffix string, files []gemini.FileData) (string, []gemini.FileData) {
 	prompt := renderTranscript(turns, suffix)
-	if strings.TrimSpace(suffix) == "" || utf8.RuneCountInString(prompt) <= gemini.MaxPromptLength {
+	if utf8.RuneCountInString(prompt) <= gemini.MaxPromptLength {
 		return prompt, files
 	}
 	body := renderTranscript(turns, "")
-	return gemini.LongPromptInstruction + suffix, append(files, gemini.FileData{Data: []byte(body), FileName: "message.txt", MimeType: "text/plain"})
+	tailSuffix := ""
+	const assistantMarker = "<|im_start|>assistant\n"
+	if trimmed := strings.TrimSpace(suffix); trimmed != "" {
+		if strings.HasSuffix(body, assistantMarker) {
+			body = strings.TrimSuffix(body, assistantMarker)
+			tailSuffix = fmt.Sprintf("<|im_start|>system\n%s\n<|im_end|>\n%s", trimmed, assistantMarker)
+		} else {
+			tailSuffix = suffix
+		}
+	}
+	inlinePrompt, chunks := gemini.SplitLongPrompt(body, tailSuffix, len(files), "history")
+	return inlinePrompt, append(files, chunks...)
 }
 
 // transcriptBlock formats one conversation turn as a ChatML role block

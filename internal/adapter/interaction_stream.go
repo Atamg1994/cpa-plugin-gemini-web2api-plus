@@ -57,6 +57,32 @@ var interactionLogs sync.Map
 // interactionLogRetention is how long background streaming interaction event logs are retained after completion
 const interactionLogRetention = time.Hour
 
+// maxInteractionLogs caps in-memory background interaction logs, evicting finished logs first when reached.
+const maxInteractionLogs = 256
+
+func storeInteractionLog(id string, log *interactionLog) {
+	count := 0
+	interactionLogs.Range(func(_, _ any) bool {
+		count++
+		return true
+	})
+	if count >= maxInteractionLogs {
+		interactionLogs.Range(func(k, v any) bool {
+			if existing, ok := v.(*interactionLog); ok {
+				existing.mu.Lock()
+				done := existing.done
+				existing.mu.Unlock()
+				if done {
+					interactionLogs.CompareAndDelete(k, existing)
+					count--
+				}
+			}
+			return count >= maxInteractionLogs
+		})
+	}
+	interactionLogs.Store(id, log)
+}
+
 // append appends an event frame to the log
 func (log *interactionLog) append(frame []byte) {
 	log.mu.Lock()
@@ -268,7 +294,7 @@ func streamInteraction(c *gin.Context, pool *balancer.AccountPool, store *reques
 	stream := newInteractionStream(c.Writer, run.id, run.request.Background)
 	if run.request.Background {
 		stream.log = &interactionLog{changed: make(chan struct{})}
-		interactionLogs.Store(run.id, stream.log)
+		storeInteractionLog(run.id, stream.log)
 		defer stream.log.finish(run.id)
 	}
 	if err := stream.send("interaction.created", gin.H{"interaction": run.object("in_progress", nil)}); err != nil {
@@ -279,12 +305,13 @@ func streamInteraction(c *gin.Context, pool *balancer.AccountPool, store *reques
 		projection.holdForLocalMCP()
 	}
 	object, response, err := run.execute(c, ctx, pool, func(event gemini.Event) error {
-		if !usageOnly(event) {
+		return projection.project(event, func(ev gemini.Event) error {
 			keepalive.release()
-		}
-		return projection.project(event, stream.live)
+			return stream.live(ev)
+		})
 	}, projection)
 	if err == nil {
+		keepalive.release()
 		if steps, ok := object["steps"].([]gin.H); ok {
 			for _, step := range steps {
 				if step["type"] == "mcp_server_tool_call" || step["type"] == "mcp_server_tool_result" {
@@ -419,8 +446,11 @@ func InteractionRetrieveHandler(store *requestdb.Store) gin.HandlerFunc {
 		}
 		if include, _ := strconv.ParseBool(c.Query("include_input")); include {
 			var object map[string]json.RawMessage
+			if err := json.Unmarshal(stored.Response, &object); err != nil || object == nil {
+				writeGeminiError(c, http.StatusInternalServerError, "INTERNAL", "stored interaction response is corrupted")
+				return
+			}
 			var input, steps []json.RawMessage
-			_ = json.Unmarshal(stored.Response, &object)
 			_ = json.Unmarshal(stored.Input, &input)
 			_ = json.Unmarshal(object["steps"], &steps)
 			object["steps"], _ = json.Marshal(append(input, steps...))

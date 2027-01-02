@@ -17,6 +17,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Mag1cFall/Gemini-Web2API/internal/auth"
 	"github.com/gorilla/websocket"
 )
 
@@ -764,5 +765,115 @@ func TestDetectCamoufoxMultiVersionCacheLayout(t *testing.T) {
 	bin2, ver2 := FindLocalCamoufoxBinary(cacheDir, "")
 	if bin2 != activeBin || ver2 != "158.0.1-beta.41" {
 		t.Fatalf("expected newest globbed version %s (158.0.1-beta.41), got bin=%q ver=%q", activeBin, bin2, ver2)
+	}
+}
+
+func TestCamoufoxPersistentProfileReuseAndStagingPromotion(t *testing.T) {
+	accountsRoot := t.TempDir()
+
+	// 1. Fresh account login starts in a staging directory and promotes to <account>/camoufox-profile.
+	stagingDir, persistent, reused, err := prepareCamoufoxProfileDir(accountsRoot, "")
+	if err != nil {
+		t.Fatalf("prepareCamoufoxProfileDir new login: %v", err)
+	}
+	if persistent || reused {
+		t.Fatalf("expected new login staging profile (persistent=false reused=false), got persistent=%v reused=%v", persistent, reused)
+	}
+	if err := os.WriteFile(filepath.Join(stagingDir, "cookies.sqlite"), []byte("sqlite-mock"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	accountDir := filepath.Join(accountsRoot, "alice-gmail-com")
+	promoted, err := promoteCamoufoxStagingProfile(stagingDir, accountDir)
+	if err != nil {
+		t.Fatalf("promoteCamoufoxStagingProfile: %v", err)
+	}
+	wantProfileDir := filepath.Join(accountDir, CamoufoxProfileDirName)
+	if promoted != wantProfileDir {
+		t.Fatalf("promoted=%q want=%q", promoted, wantProfileDir)
+	}
+
+	// 2. Subsequent relogin of alice-gmail-com reuses the exact persistent profile directory.
+	reloginDir, persistent2, reused2, err := prepareCamoufoxProfileDir(accountsRoot, "alice-gmail-com")
+	if err != nil {
+		t.Fatalf("prepareCamoufoxProfileDir relogin: %v", err)
+	}
+	if reloginDir != wantProfileDir || !persistent2 || !reused2 {
+		t.Fatalf("expected persistent reused profile at %q, got dir=%q persistent=%v reused=%v", wantProfileDir, reloginDir, persistent2, reused2)
+	}
+
+	// 3. Legacy account with storage-state.json but no camoufox-profile yet: persistent=true, reused=false, seeds cookies.
+	legacyDir := filepath.Join(accountsRoot, "legacy-gmail-com")
+	if err := os.MkdirAll(legacyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	seedState := auth.StorageState{
+		Cookies: []auth.StateCookie{
+			{Name: "ACCOUNT_CHOOSER", Value: "choosertok", Domain: ".google.com", Path: "/", Expires: float64(time.Now().Add(time.Hour).Unix()), Secure: true, HTTPOnly: true},
+		},
+	}
+	rawSeed, _ := json.Marshal(seedState)
+	if err := os.WriteFile(filepath.Join(legacyDir, storageFileName), rawSeed, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacyProfile, persistent3, reused3, err := prepareCamoufoxProfileDir(accountsRoot, "legacy-gmail-com")
+	if err != nil {
+		t.Fatalf("prepareCamoufoxProfileDir legacy: %v", err)
+	}
+	if legacyProfile != filepath.Join(legacyDir, CamoufoxProfileDirName) || !persistent3 || reused3 {
+		t.Fatalf("expected new persistent profile for legacy account, got dir=%q persistent=%v reused=%v", legacyProfile, persistent3, reused3)
+	}
+	loadedSeeds := loadSeedCookiesFromAccountDir(legacyDir)
+	if len(loadedSeeds) != 1 || loadedSeeds[0].Name != "ACCOUNT_CHOOSER" {
+		t.Fatalf("expected 1 seed cookie ACCOUNT_CHOOSER, got %+v", loadedSeeds)
+	}
+}
+
+func TestBiDiSetCookiesSkipsExpiredAndNonGoogle(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	var received []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			var req map[string]any
+			if err := conn.ReadJSON(&req); err != nil {
+				return
+			}
+			if req["method"] == "storage.setCookie" {
+				if params, ok := req["params"].(map[string]any); ok {
+					received = append(received, params)
+				}
+			}
+			_ = conn.WriteJSON(map[string]any{
+				"id":     req["id"],
+				"type":   "success",
+				"result": map[string]any{},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bidi := newBiDiClient(conn)
+	defer bidi.close()
+
+	applied := bidi.setCookies(context.Background(), []auth.StateCookie{
+		{Name: "ACCOUNT_CHOOSER", Value: "tok1", Domain: ".google.com", Path: "/", Expires: float64(time.Now().Add(time.Hour).Unix()), Secure: true, HTTPOnly: true, SameSite: "None"},
+		{Name: "EXPIRED", Value: "old", Domain: ".google.com", Path: "/", Expires: float64(time.Now().Add(-time.Hour).Unix()), Secure: true},
+		{Name: "OTHER", Value: "ext", Domain: ".example.com", Path: "/", Expires: float64(time.Now().Add(time.Hour).Unix())},
+	})
+	if applied != 1 || len(received) != 1 {
+		t.Fatalf("expected exactly 1 valid Google cookie installed, got applied=%d received=%d", applied, len(received))
+	}
+	cookieObj, _ := received[0]["cookie"].(map[string]any)
+	if cookieObj["name"] != "ACCOUNT_CHOOSER" || cookieObj["sameSite"] != "none" {
+		t.Fatalf("unexpected BiDi cookie payload: %+v", cookieObj)
 	}
 }

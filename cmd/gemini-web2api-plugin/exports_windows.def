@@ -1,0 +1,6 @@
+EXPORTS
+    cliproxy_plugin_init
+    cliproxyPluginInit
+    cliproxyPluginCall
+    cliproxyPluginFree
+    cliproxyPluginShutdown

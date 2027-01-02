@@ -287,26 +287,46 @@ func publicMessage(c *gin.Context, message string) string {
 	message = upstreamURLPattern.ReplaceAllString(message, "")
 	message = upstreamQueryPattern.ReplaceAllString(message, "$1")
 	if scope, ok := scopeOf(c); ok {
-		for _, account := range scope.pool.Status().Accounts {
-			message = replaceWord(message, account.AccountID, "account")
+		for _, accountID := range scope.pool.AccountIDs() {
+			message = replaceWord(message, accountID, "account")
 		}
 	}
 	return message
 }
 
-// replaceWord replaces whole-word occurrences of word in text with replacement
+func isWordBoundaryByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' || b == '.' || b == '-'
+}
+
+// replaceWord replaces whole-word occurrences of word in text with replacement via byte scanning.
 func replaceWord(text string, word string, replacement string) string {
 	if strings.TrimSpace(word) == "" || !strings.Contains(text, word) {
 		return text
 	}
-	pattern := regexp.MustCompile(`(^|[^\w.-])` + regexp.QuoteMeta(word) + `($|[^\w.-])`)
-	for {
-		replaced := pattern.ReplaceAllString(text, "${1}"+replacement+"${2}")
-		if replaced == text {
-			return replaced
+	var out strings.Builder
+	out.Grow(len(text))
+	wlen := len(word)
+	cursor := 0
+	for cursor < len(text) {
+		idx := strings.Index(text[cursor:], word)
+		if idx < 0 {
+			out.WriteString(text[cursor:])
+			break
 		}
-		text = replaced
+		start := cursor + idx
+		end := start + wlen
+		leftOK := start == 0 || !isWordBoundaryByte(text[start-1])
+		rightOK := end == len(text) || !isWordBoundaryByte(text[end])
+		if leftOK && rightOK {
+			out.WriteString(text[cursor:start])
+			out.WriteString(replacement)
+			cursor = end
+		} else {
+			out.WriteString(text[cursor : start+1])
+			cursor = start + 1
+		}
 	}
+	return out.String()
 }
 
 // serverErrorPrefix returns the official English API prefix for 5xx error text, or an empty string for other statuses

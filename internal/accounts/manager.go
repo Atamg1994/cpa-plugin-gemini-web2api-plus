@@ -22,6 +22,7 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/logging"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/proxypool"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/resident"
 )
 
 // Settings holds configuration for account lifecycle management.
@@ -38,6 +39,24 @@ type Settings struct {
 	AuthDir string
 	// Concurrency is the maximum number of concurrent upstream requests per account.
 	Concurrency int
+	// ClientProfile selects the upstream request identity profile ("desktop" or "web").
+	ClientProfile string
+	// DataDir is the plugin data directory used for persistent WAA interpreter caches and state.
+	DataDir string
+	// ResidentWorker selects the resident worker backend: "waa" | "browser" | "off" (empty defaults to "off" unless ResidentBrowser is true).
+	ResidentWorker string
+	// WarmWorkers controls how many accounts to warm at startup (-1 all, 0 lazy, N > 0 first N).
+	WarmWorkers int
+	// MaxActiveWorkers caps concurrently active resident workers (0 unlimited, N > 0 LRU-evicts excess).
+	MaxActiveWorkers int
+	// WarmStartupConcurrency limits cold-start warm concurrency (<= 0 defaults to 2).
+	WarmStartupConcurrency int
+	// WAAShards caps SpiderMonkey OS worker threads (<= 0 auto).
+	WAAShards int
+	// ResidentBrowser is a legacy option that enables headless Chrome resident mode when ResidentWorker is empty.
+	ResidentBrowser bool
+	// ChromePath overrides the local Chrome / Chromium / Edge / Brave executable path.
+	ChromePath string
 	// GuestEnabled controls whether the guest session is enabled.
 	GuestEnabled bool
 }
@@ -74,6 +93,25 @@ type Manager struct {
 	onCredentialsUpdated func(accountID string)
 	// onSessionExpired runs when an account transitions to auth_required due to expired session credentials.
 	onSessionExpired func(accountID string, err error)
+	// resident manages resident BotGuard workers (in-process SpiderMonkey WAA or headless Chrome).
+	resident *resident.Manager
+}
+
+func buildResidentManagerOptions(settings Settings) resident.ManagerOptions {
+	mode := resident.NormalizeWorkerMode(settings.ResidentWorker, settings.ResidentBrowser, resident.WorkerModeOff)
+	cacheDir := ""
+	if strings.TrimSpace(settings.DataDir) != "" {
+		cacheDir = filepath.Join(strings.TrimSpace(settings.DataDir), "waa-cache")
+	}
+	return resident.ManagerOptions{
+		Mode:                   mode,
+		WarmWorkers:            settings.WarmWorkers,
+		MaxActiveWorkers:       settings.MaxActiveWorkers,
+		WarmStartupConcurrency: settings.WarmStartupConcurrency,
+		WAAShards:              settings.WAAShards,
+		CacheDir:               cacheDir,
+		ChromePath:             strings.TrimSpace(settings.ChromePath),
+	}
 }
 
 // initsPerExit caps concurrent account initializations sharing the same egress.
@@ -132,6 +170,7 @@ func New(ctx context.Context, pool *balancer.AccountPool, settings Settings) *Ma
 		ctx: ctx, pool: pool, settings: settings, accounts: make(map[string]*managed),
 		proxies: proxypool.New(config.SplitList(settings.Proxy)), proxyCheck: make(chan struct{}, 1),
 		guestEnabled: settings.GuestEnabled,
+		resident:     resident.NewManager(ctx, buildResidentManagerOptions(settings)),
 	}
 	pool.OnTransportError(manager.requestProxyCheck)
 	pool.OnCaptcha(manager.handleCaptcha)
@@ -168,6 +207,14 @@ func (m *Manager) Settings() Settings {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.settings
+}
+
+// ResidentStatus returns the resident worker pool state and per-account warm status.
+func (m *Manager) ResidentStatus() resident.PoolStatus {
+	if m == nil || m.resident == nil {
+		return resident.PoolStatus{Accounts: []resident.AccountStatus{}}
+	}
+	return m.resident.Status()
 }
 
 // Start registers and starts all accounts and the guest session, returning after initial initialization finishes for all; when paused before Start, accounts are registered without launching background workers.
@@ -261,9 +308,13 @@ func (m *Manager) Pause() {
 		unlock := m.operate(id)
 		_, _ = m.stop(id)
 		if client := m.pool.Client(id); client != nil {
+			client.SetResident(nil)
 			client.CloseIdleConnections()
 		}
 		unlock()
+	}
+	if m.resident != nil {
+		m.resident.StopAll()
 	}
 }
 
@@ -382,8 +433,12 @@ func (m *Manager) Close() {
 			continue
 		}
 		if client := m.pool.Client(acc.AccountID); client != nil {
+			client.SetResident(nil)
 			client.CloseIdleConnections()
 		}
+	}
+	if m.resident != nil {
+		m.resident.Close()
 	}
 }
 
@@ -598,12 +653,21 @@ func (m *Manager) handover(accountID string, client *gemini.Client, previous *ma
 // chromeVersionFor returns the Chrome major version an account should use, overridden in tests to simulate version rollover.
 var chromeVersionFor = gemini.ChromeVersion
 
+func (m *Manager) targetChromeVersion(accountID string) int {
+	if gemini.NormalizeClientProfile(m.Settings().ClientProfile) == gemini.ClientProfileDesktop {
+		return gemini.DesktopChromiumMajor()
+	}
+	return chromeVersionFor(accountID)
+}
+
 // launch creates an account client and starts its lifecycle, calling firstDone after initial init or when disabled; accounts with an auth file use its current cookies, renewal material, and settings; if previous is non-nil, it continues serving until the new client finishes initial init.
 func (m *Manager) launch(account auth.LoadedAccount, previous *managed, firstDoneCh chan struct{}, firstDone func()) {
 	if account.File != nil {
 		account = account.File.Account()
 	}
-	account.Source.Chrome = chromeVersionFor(account.ID)
+	settings := m.Settings()
+	account.Source.ClientProfile = settings.ClientProfile
+	account.Source.Chrome = m.targetChromeVersion(account.ID)
 	account, entry := m.register(account, previous, firstDoneCh, &firstDone)
 	if account.Disabled || m.isPaused() {
 		m.handover(account.ID, nil, previous)
@@ -611,7 +675,6 @@ func (m *Manager) launch(account auth.LoadedAccount, previous *managed, firstDon
 		return
 	}
 
-	settings := m.Settings()
 	account.Source.Concurrency = settings.Concurrency
 	client, err := gemini.NewClient(account.Source, account.ProxyURL, settings.SaveHistory)
 	if err != nil {
@@ -766,7 +829,75 @@ func (m *Manager) run(ctx context.Context, account auth.LoadedAccount, client *g
 		}
 	}
 	first()
+	detachResident := m.attachResidentAsync(ctx, account, client)
+	defer detachResident()
 	m.runRotation(ctx, account, client)
+}
+
+// attachResidentAsync attaches a ready account to the resident worker pool (immediate lightweight handle + background warmup in WAA mode, async isolated tab in browser mode) and returns a cleanup detach callback.
+func (m *Manager) attachResidentAsync(ctx context.Context, account auth.LoadedAccount, client *gemini.Client) func() {
+	if m.resident == nil || !m.resident.Enabled() || client == nil {
+		return func() {}
+	}
+	var (
+		mu       sync.Mutex
+		detached bool
+		attached gemini.ResidentRuntime
+	)
+	profile := m.Settings().ClientProfile
+	cfg := resident.AccountConfig{
+		AccountID:     account.ID,
+		ProxyURL:      account.ProxyURL,
+		ClientProfile: profile,
+		AuthUser:      account.Source.AuthUser,
+		Cookies:       client.CookiesSnapshot,
+		OnCookiesUpdated: func(cookies []gemini.Cookie) {
+			if mergeErr := client.MergeCookies(cookies); mergeErr != nil {
+				logging.Debug(account.ID, "failed to merge resident worker cookies", "error", mergeErr)
+			}
+		},
+	}
+	bind := func() {
+		session, err := m.resident.Attach(ctx, cfg)
+		mu.Lock()
+		alreadyDetached := detached
+		if !alreadyDetached && session != nil {
+			attached = session
+		}
+		mu.Unlock()
+
+		if alreadyDetached {
+			if session != nil {
+				m.resident.Detach(account.ID, session)
+			}
+			client.SetResident(nil)
+			return
+		}
+		if session != nil {
+			client.SetResident(session)
+		}
+		if err != nil && ctx.Err() == nil {
+			logging.Warn(account.ID, "resident worker not ready yet; falling back to tokenless channel while recovering in background", "error", err)
+		}
+	}
+	if m.resident.Mode() == resident.WorkerModeWAA {
+		// WAA Attach is non-blocking (warmup runs in background), so bind the handle synchronously before any first request arrives.
+		bind()
+	} else {
+		go bind()
+	}
+
+	return func() {
+		mu.Lock()
+		detached = true
+		sess := attached
+		attached = nil
+		mu.Unlock()
+		client.SetResident(nil)
+		if sess != nil {
+			m.resident.Detach(account.ID, sess)
+		}
+	}
 }
 
 // runRotation periodically rotates cookies after initial account readiness until ctx is cancelled or Chrome major version advances.
@@ -796,7 +927,7 @@ func (m *Manager) runRotation(ctx context.Context, account auth.LoadedAccount, c
 			}
 			logging.Debug(account.ID, "cookie rotation completed", "duration", time.Since(started), "next", next)
 			m.notifyCredentialsUpdated(account.ID)
-			if target := chromeVersionFor(account.ID); target != client.ChromeVersion() {
+			if target := m.targetChromeVersion(account.ID); target != client.ChromeVersion() {
 				logging.Info(account.ID, "Chrome version pool advanced; replacing account client", "old_version", client.ChromeVersion(), "new_version", target)
 				go m.replaceClient(account.ID, client)
 				return
@@ -1021,6 +1152,7 @@ func (m *Manager) Remove(accountID string) error {
 			return fmt.Errorf("delete auth state %s: %w", path, err)
 		}
 		_ = os.Remove(filepath.Join(filepath.Dir(path), chromeauth.CamoufoxFingerprintFileName))
+		_ = os.RemoveAll(filepath.Join(filepath.Dir(path), chromeauth.CamoufoxProfileDirName))
 		_ = os.Remove(filepath.Dir(path))
 	}
 	logging.Info(accountID, "account removed")
@@ -1096,7 +1228,8 @@ func (m *Manager) TemporaryClient(ctx context.Context, accountID string) (*gemin
 	if account.File != nil {
 		account = account.File.Account()
 	}
-	account.Source.Chrome = chromeVersionFor(account.ID)
+	account.Source.ClientProfile = settings.ClientProfile
+	account.Source.Chrome = m.targetChromeVersion(account.ID)
 	proxy := fixedProxy(account)
 	switch proxy {
 	case "":
@@ -1160,6 +1293,20 @@ func (m *Manager) SetSettings(settings Settings) {
 			m.requestProxyCheck()
 		}
 	}
+	prevResOpts := buildResidentManagerOptions(previous)
+	nextResOpts := buildResidentManagerOptions(settings)
+	residentChanged := prevResOpts != nextResOpts
+	residentReattach := prevResOpts.Mode != nextResOpts.Mode || (nextResOpts.Mode == resident.WorkerModeBrowser && prevResOpts.ChromePath != nextResOpts.ChromePath)
+	if m.resident != nil && residentChanged {
+		if residentReattach || nextResOpts.Mode == resident.WorkerModeOff {
+			for _, id := range ids {
+				if client := m.pool.Client(id); client != nil {
+					client.SetResident(nil)
+				}
+			}
+		}
+		m.resident.Configure(nextResOpts)
+	}
 	if paused {
 		return
 	}
@@ -1177,7 +1324,8 @@ func (m *Manager) SetSettings(settings Settings) {
 			}
 			account := entry.account
 			proxyChanged := usesGlobalProxy(account) && m.proxies.Assign(id) != account.ProxyURL
-			if proxyChanged || previous.SaveHistory != settings.SaveHistory || previous.Concurrency != settings.Concurrency {
+			profileChanged := gemini.NormalizeClientProfile(previous.ClientProfile) != gemini.NormalizeClientProfile(settings.ClientProfile)
+			if proxyChanged || profileChanged || (residentReattach && nextResOpts.Mode != resident.WorkerModeOff) || previous.SaveHistory != settings.SaveHistory || previous.Concurrency != settings.Concurrency {
 				_ = m.await(func(firstDone func()) { m.launch(account, entry, nil, firstDone) })
 			}
 		}()
@@ -1247,15 +1395,18 @@ func (m *Manager) ImportState(data []byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	unlock := m.operate(state.Metadata.ID)
 	m.mu.Lock()
 	existing := m.accounts[state.Metadata.ID]
 	m.mu.Unlock()
+	if err := file.Write(); err != nil {
+		unlock()
+		return "", err
+	}
 	if existing != nil && existing.account.File != nil {
 		existing.account.File.Detach()
 	}
-	if err := file.Write(); err != nil {
-		return "", err
-	}
+	unlock()
 	return m.addFile(file.Path())
 }
 

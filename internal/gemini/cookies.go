@@ -28,7 +28,11 @@ func (c *Client) replaceCookies(cookies []Cookie) error {
 	c.cookieMu.Lock()
 	c.cookies = next
 	c.httpClient.SetCookieJar(jar)
+	snap := c.cookieSnapshotLocked()
 	c.cookieMu.Unlock()
+	if r := c.Resident(); r != nil {
+		go r.SyncCookies(snap)
+	}
 	return nil
 }
 
@@ -74,14 +78,53 @@ func (c *Client) absorbResponseCookies(requestURL *url.URL, resp *http.Response)
 		c.cookies[key] = cookie
 		changed = true
 	}
+	snap := c.cookieSnapshotLocked()
 	c.cookieMu.Unlock()
 	if !changed {
 		return nil
+	}
+	if r := c.Resident(); r != nil {
+		go r.SyncCookies(snap)
 	}
 	if err := c.saveLatestCookies(); err != nil {
 		return fmt.Errorf("save account cookies: %w", err)
 	}
 	return nil
+}
+
+// CookiesSnapshot returns the account's current cookie snapshot for resident worker hot-loading.
+func (c *Client) CookiesSnapshot() []Cookie {
+	return c.cookieSnapshot()
+}
+
+// MergeCookies merges refreshed cookies from a resident worker into the client and persists them without dropping other cookies.
+func (c *Client) MergeCookies(incoming []Cookie) error {
+	if len(incoming) == 0 {
+		return nil
+	}
+	c.cookieMu.Lock()
+	changed := false
+	for _, cookie := range incoming {
+		if cookie.Name == "" || cookie.Value == "" {
+			continue
+		}
+		cookie = normalizeCookie(cookie, "gemini.google.com")
+		key := cookieKey(cookie)
+		existing, exists := c.cookies[key]
+		if exists && existing.Value == cookie.Value && existing.Expires == cookie.Expires {
+			continue
+		}
+		c.cookies[key] = cookie
+		if target, err := cookieURL(cookie); err == nil {
+			c.httpClient.GetCookieJar().SetCookies(target, []*http.Cookie{toHTTPCookie(cookie)})
+		}
+		changed = true
+	}
+	c.cookieMu.Unlock()
+	if !changed {
+		return nil
+	}
+	return c.saveLatestCookies()
 }
 
 // saveLatestCookies reads the latest cookie snapshot under the save lock and persists it without blocking in-memory cookie reads.

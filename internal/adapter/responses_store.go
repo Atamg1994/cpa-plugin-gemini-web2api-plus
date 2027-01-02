@@ -26,8 +26,10 @@ import (
 
 // responseJob represents an in-flight background response
 type responseJob struct {
+	doneMu    sync.Mutex
 	cancel    func()
 	cancelled bool
+	finished  bool
 }
 
 // responseJobs tracks in-flight background responses so cancellation can stop their generation
@@ -40,15 +42,35 @@ var responseJobs = struct {
 func cancelResponseJob(id string) bool {
 	responseJobs.Lock()
 	job := responseJobs.jobs[id]
-	if job != nil {
-		job.cancelled = true
-	}
 	responseJobs.Unlock()
 	if job == nil {
 		return false
 	}
-	job.cancel()
+	job.doneMu.Lock()
+	if job.finished {
+		job.doneMu.Unlock()
+		return false
+	}
+	job.cancelled = true
+	cancel := job.cancel
+	job.doneMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	return true
+}
+
+func isResponseJobCancelled(id string) bool {
+	responseJobs.Lock()
+	job := responseJobs.jobs[id]
+	responseJobs.Unlock()
+	if job == nil {
+		return false
+	}
+	job.doneMu.Lock()
+	cancelled := job.cancelled
+	job.doneMu.Unlock()
+	return cancelled
 }
 
 // startResponseJob registers an in-flight background job whose generation is stopped by cancel
@@ -61,10 +83,45 @@ func startResponseJob(id string, cancel func()) {
 // finishResponseJob removes a background response job and reports whether it had been cancelled
 func finishResponseJob(id string) bool {
 	responseJobs.Lock()
-	defer responseJobs.Unlock()
 	job := responseJobs.jobs[id]
 	delete(responseJobs.jobs, id)
-	return job != nil && job.cancelled
+	responseJobs.Unlock()
+	if job == nil {
+		return false
+	}
+	job.doneMu.Lock()
+	job.finished = true
+	cancelled := job.cancelled
+	job.doneMu.Unlock()
+	return cancelled
+}
+
+// finishResponseJobAndSave serializes final persistence against cancellation under per-job mutex so a cancelled job cannot overwrite completed state.
+func finishResponseJobAndSave(id string, save func()) bool {
+	responseJobs.Lock()
+	job := responseJobs.jobs[id]
+	responseJobs.Unlock()
+	if job == nil {
+		if save != nil {
+			save()
+		}
+		return false
+	}
+	job.doneMu.Lock()
+	cancelled := job.cancelled
+	if !cancelled {
+		job.finished = true
+		if save != nil {
+			save()
+		}
+	}
+	job.doneMu.Unlock()
+	responseJobs.Lock()
+	if responseJobs.jobs[id] == job {
+		delete(responseJobs.jobs, id)
+	}
+	responseJobs.Unlock()
+	return cancelled
 }
 
 // backgroundRun executes a background job with a request-cancellation-detached ctx and cloned gin.Context, returning a save callback on success.
@@ -88,9 +145,7 @@ func startBackgroundJob(c *gin.Context, store *requestdb.Store, id string, kind 
 			trace.Fail(status, err.Error())
 			save = failed(ctx, background, err)
 		}
-		if !finishResponseJob(id) {
-			save()
-		}
+		finishResponseJobAndSave(id, save)
 		store.Record(trace.Finish(status, false), nil)
 	}()
 }
@@ -734,9 +789,14 @@ func ResponsesInputTokensHandler(pool *balancer.AccountPool, store *requestdb.St
 			}
 			if _, _, tokens, ok := conversations.get(key); ok {
 				contextTokens, continuation = tokens, true
-			} else if request.PreviousResponseID != "" {
-				writeResponseNotFound(c, request.PreviousResponseID)
-				return
+			} else if request.PreviousResponseID != "" || conversationID != "" {
+				rebuilt, _ := rebuiltResponsesRequest(c.Request.Context(), store, request, conversationID)
+				if rebuilt != nil {
+					request = *rebuilt
+				} else if request.PreviousResponseID != "" {
+					writeResponseNotFound(c, request.PreviousResponseID)
+					return
+				}
 			}
 		} else if request.PreviousResponseID != "" || conversationID != "" {
 			rebuilt, _ := rebuiltResponsesRequest(c.Request.Context(), store, request, conversationID)

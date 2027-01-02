@@ -11,6 +11,9 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/app"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/chromeauth"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/config"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/logging"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/resident"
 	"gopkg.in/yaml.v3"
 )
 
@@ -75,8 +78,9 @@ func (m *ModelMappingValue) UnmarshalJSON(data []byte) error {
 }
 
 const (
-	PluginID   = "gemini-web2api-plus"
-	ProviderID = "gemini-web2api-plus"
+	PluginID           = "gemini-web2api-plus"
+	ProviderID         = "gemini-web2api-plus"
+	DefaultModelPrefix = "gemini-web2api-plus/"
 )
 
 var PluginVersion = app.Version()
@@ -101,9 +105,16 @@ type PluginConfig struct {
 	MaxAccountSwitches    *int              `json:"max_account_switches" yaml:"max_account_switches"`
 	MaxQuotaSwitches      string            `json:"max_quota_switches" yaml:"max_quota_switches"`
 	AccountSwitchInterval string            `json:"account_switch_interval" yaml:"account_switch_interval"`
-	PerAccountConcurrency *int              `json:"per_account_concurrency" yaml:"per_account_concurrency"`
-	RoutingStrategy       string            `json:"routing_strategy" yaml:"routing_strategy"`
-	AccountOrder          string            `json:"account_order" yaml:"account_order"`
+	PerAccountConcurrency  *int              `json:"per_account_concurrency" yaml:"per_account_concurrency"`
+	RoutingStrategy        string            `json:"routing_strategy" yaml:"routing_strategy"`
+	ClientProfile          string            `json:"client_profile" yaml:"client_profile"`
+	ResidentWorker         string            `json:"resident_worker" yaml:"resident_worker"`
+	WarmWorkers            *int              `json:"warm_workers" yaml:"warm_workers"`
+	MaxActiveWorkers       *int              `json:"max_active_workers" yaml:"max_active_workers"`
+	WarmStartupConcurrency *int              `json:"warm_startup_concurrency" yaml:"warm_startup_concurrency"`
+	WAAShards              *int              `json:"waa_shards" yaml:"waa_shards"`
+	ResidentBrowser        *bool             `json:"resident_browser" yaml:"resident_browser"`
+	AccountOrder           string            `json:"account_order" yaml:"account_order"`
 	ModelAccounts         string            `json:"model_accounts" yaml:"model_accounts"`
 	RequestBodyLog        *bool             `json:"request_body_log" yaml:"request_body_log"`
 	LogFile               *bool             `json:"log_file" yaml:"log_file"`
@@ -204,6 +215,27 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 			}
 			if pcfg.RoutingStrategy == "" {
 				pcfg.RoutingStrategy = opt.RoutingStrategy
+			}
+			if pcfg.ClientProfile == "" {
+				pcfg.ClientProfile = opt.ClientProfile
+			}
+			if pcfg.ResidentWorker == "" {
+				pcfg.ResidentWorker = opt.ResidentWorker
+			}
+			if pcfg.WarmWorkers == nil {
+				pcfg.WarmWorkers = opt.WarmWorkers
+			}
+			if pcfg.MaxActiveWorkers == nil {
+				pcfg.MaxActiveWorkers = opt.MaxActiveWorkers
+			}
+			if pcfg.WarmStartupConcurrency == nil {
+				pcfg.WarmStartupConcurrency = opt.WarmStartupConcurrency
+			}
+			if pcfg.WAAShards == nil {
+				pcfg.WAAShards = opt.WAAShards
+			}
+			if pcfg.ResidentBrowser == nil {
+				pcfg.ResidentBrowser = opt.ResidentBrowser
 			}
 			if pcfg.AccountOrder == "" {
 				pcfg.AccountOrder = opt.AccountOrder
@@ -315,7 +347,7 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 
 	firstEventHedge := strings.ToLower(strings.TrimSpace(pcfg.FirstEventHedge))
 	if firstEventHedge == "" {
-		firstEventHedge = "auto"
+		firstEventHedge = config.Defaults["FIRST_EVENT_HEDGE"]
 	}
 	firstEventHedgeModels := config.SplitList(config.Defaults["FIRST_EVENT_HEDGE_MODELS"])
 	if s := strings.TrimSpace(pcfg.FirstEventHedgeModels); s != "" {
@@ -329,6 +361,36 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 	routingStrategy := strings.ToLower(strings.TrimSpace(pcfg.RoutingStrategy))
 	if routingStrategy != "fill-first" && routingStrategy != "least-used" {
 		routingStrategy = "round-robin"
+	}
+
+	rawProfile := strings.TrimSpace(pcfg.ClientProfile)
+	if rawProfile == "" {
+		rawProfile = config.Defaults["CLIENT_PROFILE"]
+	}
+	clientProfile := gemini.NormalizeClientProfile(rawProfile)
+
+	legacyResidentBrowser := boolOrDefault(pcfg.ResidentBrowser, envBoolOrDefault("GEMINI_RESIDENT_BROWSER", false))
+	rawResidentWorker := strings.TrimSpace(pcfg.ResidentWorker)
+	if rawResidentWorker == "" {
+		rawResidentWorker = strings.TrimSpace(os.Getenv("GEMINI_RESIDENT_WORKER"))
+	}
+	residentWorker := resident.NormalizeWorkerMode(rawResidentWorker, legacyResidentBrowser, config.Defaults["RESIDENT_WORKER"])
+
+	warmWorkers := intOrDefault(pcfg.WarmWorkers, resident.DefaultWarmWorkers)
+	if warmWorkers < -1 {
+		warmWorkers = -1
+	}
+	maxActiveWorkers := intOrDefault(pcfg.MaxActiveWorkers, 0)
+	if maxActiveWorkers < 0 {
+		maxActiveWorkers = 0
+	}
+	warmStartupConcurrency := intOrDefault(pcfg.WarmStartupConcurrency, resident.DefaultWarmStartupConcurrency)
+	if warmStartupConcurrency <= 0 {
+		warmStartupConcurrency = resident.DefaultWarmStartupConcurrency
+	}
+	waaShards := intOrDefault(pcfg.WAAShards, 0)
+	if waaShards < 0 {
+		waaShards = 0
 	}
 
 	logMaxMB := 100
@@ -364,6 +426,11 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 	if s := strings.TrimSpace(pcfg.ModelAccounts); s != "" {
 		if parsed, err := config.ParseModelAccounts(s); err == nil {
 			modelAccounts = parsed
+		} else {
+			logging.Warn(logging.SourceService, "model_accounts contains invalid entries; kept valid bindings", "error", err)
+			if len(parsed) > 0 {
+				modelAccounts = parsed
+			}
 		}
 	}
 	hiddenRaw := config.Defaults["HIDDEN_MODELS"]
@@ -414,13 +481,26 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 		RequestBodyLog:        boolOrDefault(pcfg.RequestBodyLog, false),
 		LogFile:               boolOrDefault(pcfg.LogFile, false),
 		LogMaxTotalMB:         logMaxMB,
-		PerAccountConcurrency: concurrency,
-		RoutingStrategy:       routingStrategy,
+		PerAccountConcurrency:  concurrency,
+		RoutingStrategy:        routingStrategy,
+		ClientProfile:          clientProfile,
+		ResidentWorker:         residentWorker,
+		WarmWorkers:            warmWorkers,
+		MaxActiveWorkers:       maxActiveWorkers,
+		WarmStartupConcurrency: warmStartupConcurrency,
+		WAAShards:              waaShards,
+		ResidentBrowser:        residentWorker == resident.WorkerModeBrowser,
+		ChromePath:             strings.TrimSpace(pcfg.ChromePath),
 	}
 
 	pcfg.DataDir = dataDir
 	pcfg.AccountsDir = accountsDir
+	pcfg.ClientProfile = clientProfile
+	pcfg.ResidentWorker = residentWorker
 	pcfg.ModelPrefix = strings.TrimSpace(pcfg.ModelPrefix)
+	if pcfg.ModelPrefix == "" {
+		pcfg.ModelPrefix = DefaultModelPrefix
+	}
 	pcfg.MCPListen = strings.TrimSpace(pcfg.MCPListen)
 	pcfg.MCPToken = strings.TrimSpace(pcfg.MCPToken)
 	pcfg.LoginBrowser = chromeauth.NormalizeBrowserPreference(pcfg.LoginBrowser)
@@ -429,9 +509,28 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 	return pcfg, cfg, dataDir, nil
 }
 
+func intOrDefault(ptr *int, def int) int {
+	if ptr == nil {
+		return def
+	}
+	return *ptr
+}
+
 func boolOrDefault(ptr *bool, def bool) bool {
 	if ptr == nil {
 		return def
 	}
 	return *ptr
+}
+
+func envBoolOrDefault(key string, def bool) bool {
+	raw := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+	switch raw {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return def
+	}
 }

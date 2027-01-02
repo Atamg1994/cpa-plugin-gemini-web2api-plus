@@ -64,6 +64,13 @@ func parseAccountTier(payload []any) AccountTier {
 
 // buildAccountModelHeader constructs the model extension header protobuf for generation sessions, placing enterprise tier in slot 12 for non-Ultra enterprise accounts and account tier in slot 11 otherwise.
 func buildAccountModelHeader(features []int, model Model, language string, chatMode any, tier int, enterpriseTier int, thinkingLevel ThinkingLevel, clientID string, buildLabel string, timing []any) []byte {
+	return buildAccountModelHeaderWithSource(requestSourceBardWeb, features, model, language, chatMode, tier, enterpriseTier, thinkingLevel, clientID, buildLabel, timing)
+}
+
+func buildAccountModelHeaderWithSource(requestSource int, features []int, model Model, language string, chatMode any, tier int, enterpriseTier int, thinkingLevel ThinkingLevel, clientID string, buildLabel string, timing []any) []byte {
+	if requestSource <= 0 {
+		requestSource = requestSourceBardWeb
+	}
 	var tierSlot, enterpriseSlot, levelSlot any
 	if enterpriseTier != 0 && tier != 3 && tier != 6 {
 		enterpriseSlot = enterpriseTier
@@ -73,11 +80,11 @@ func buildAccountModelHeader(features []int, model Model, language string, chatM
 	if thinkingLevel != 0 {
 		levelSlot = int(thinkingLevel)
 	}
-	return encodeJSPB(withVariantAndTimezone([]any{
-		1, nil, nil, nil, model.Hash, nil, language, chatMode,
+	return encodeJSPB(withVariantsAndTimezone([]any{
+		requestSource, nil, nil, nil, model.Hash, nil, language, chatMode,
 		features, nil, nil, tierSlot, enterpriseSlot, nil, model.Mode, levelSlot, clientID,
 		[]string{buildLabel}, nil, timing,
-	}, model.Variant))
+	}, model.Variant, model.routingVariant(thinkingLevel)))
 }
 
 // Tier returns the current account's plan name, preferring the usage endpoint and falling back to otAQ7b; empty for guest sessions.

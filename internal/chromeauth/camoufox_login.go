@@ -22,9 +22,14 @@ import (
 	"time"
 
 	"github.com/Mag1cFall/Gemini-Web2API/internal/auth"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/logging"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/proxypool"
 	"github.com/gorilla/websocket"
 )
+
+// CamoufoxProfileDirName is the per-account persistent Camoufox browser profile directory
+// under the auth directory, preserving cookies, login email memory, device trust, and local storage across isolated re-logins.
+const CamoufoxProfileDirName = "camoufox-profile"
 
 var (
 	bidiWSURLPattern = regexp.MustCompile(`ws://[^\s]+`)
@@ -60,21 +65,6 @@ func runCamoufoxLogin(
 	}
 	defer cleanupRelay()
 
-	profileDir, err := os.MkdirTemp("", "gemini-web2api-camoufox-login-*")
-	if err != nil {
-		return IsolatedLoginResult{}, fmt.Errorf("%w: failed to create Camoufox temporary profile dir: %v", ErrCamoufoxLaunchFailed, err)
-	}
-	defer func() {
-		for range 8 {
-			if os.RemoveAll(profileDir) == nil {
-				return
-			}
-			time.Sleep(150 * time.Millisecond)
-		}
-	}()
-	tempSubDir := filepath.Join(profileDir, "tmp")
-	_ = os.MkdirAll(tempSubDir, 0o700)
-
 	ffMajor := parseCamoufoxFirefoxMajor(camoufoxVer)
 	fpRootDir := cmp.Or(strings.TrimSpace(req.FingerprintDir), strings.TrimSpace(req.OutputDir))
 	fpAccountDir := resolveFingerprintDir(fpRootDir, req.AccountID)
@@ -82,6 +72,24 @@ func runCamoufoxLogin(
 	if err != nil {
 		return IsolatedLoginResult{}, fmt.Errorf("%w: failed to prepare Camoufox fingerprint: %v", ErrCamoufoxLaunchFailed, err)
 	}
+
+	profileDir, persistentProfile, profileReused, err := prepareCamoufoxProfileDir(fpRootDir, req.AccountID)
+	if err != nil {
+		return IsolatedLoginResult{}, fmt.Errorf("%w: failed to create Camoufox profile dir: %v", ErrCamoufoxLaunchFailed, err)
+	}
+	profilePromoted := false
+	defer func() {
+		if persistentProfile || profilePromoted {
+			return
+		}
+		removeDirWithRetry(profileDir)
+	}()
+
+	tempSubDir, err := os.MkdirTemp("", "gemini-web2api-camoufox-tmp-*")
+	if err != nil {
+		return IsolatedLoginResult{}, fmt.Errorf("%w: failed to create Camoufox temp dir: %v", ErrCamoufoxLaunchFailed, err)
+	}
+	defer removeDirWithRetry(tempSubDir)
 
 	launchCfg := FilterCamoufoxConfigForBinary(camoufoxBin, fp.Config)
 	prefs, err := buildCamoufoxUserPrefs(browserProxyArg, fp)
@@ -197,6 +205,15 @@ func runCamoufoxLogin(
 	if err != nil || len(contexts) == 0 {
 		return IsolatedLoginResult{}, fmt.Errorf("%w: failed to list initial Camoufox tabs: %v", ErrCamoufoxLaunchFailed, err)
 	}
+	// If migrating an existing account to a persistent Camoufox profile for the first time
+	// (new profile directory alongside historical storage-state.json), seed valid Google cookies
+	// such as ACCOUNT_CHOOSER / NID / GAPS so the user does not have to re-enter the email from scratch.
+	if persistentProfile && !profileReused && fpAccountDir != "" {
+		if seedCookies := loadSeedCookiesFromAccountDir(fpAccountDir); len(seedCookies) > 0 {
+			seeded := bidi.setCookies(loginCtx, seedCookies)
+			logging.Debug(logging.SourceService, "migrated account to persistent Camoufox profile; seeded historical cookies", "account", req.AccountID, "count", seeded)
+		}
+	}
 	if err := bidi.navigate(loginCtx, contexts[0].ID, geminiStartURL); err != nil {
 		return IsolatedLoginResult{}, fmt.Errorf("%w: failed to navigate to Gemini Web: %v", ErrCamoufoxLaunchFailed, err)
 	}
@@ -276,11 +293,21 @@ func runCamoufoxLogin(
 
 	var storagePath string
 	var fpPath string
+	savedProfileDir := ""
 	if fpRootDir != "" {
+		accountDir := filepath.Join(fpRootDir, accountID)
 		// Always persist the exact fingerprint used during login into this account's directory
 		// so future re-logins maintain longitudinal device continuity.
-		if savedPath, saveErr := SaveCamoufoxFingerprint(filepath.Join(fpRootDir, accountID), fp); saveErr == nil {
+		if savedPath, saveErr := SaveCamoufoxFingerprint(accountDir, fp); saveErr == nil {
 			fpPath = savedPath
+		}
+		if persistentProfile {
+			savedProfileDir = profileDir
+		} else if promoted, promoErr := promoteCamoufoxStagingProfile(profileDir, accountDir); promoErr == nil {
+			profilePromoted = true
+			savedProfileDir = promoted
+		} else {
+			logging.Warn(accountID, "failed to save persistent Camoufox profile dir; next relogin will create a new one", "error", promoErr)
 		}
 	}
 	if strings.TrimSpace(req.OutputDir) != "" {
@@ -315,7 +342,90 @@ func runCamoufoxLogin(
 		FingerprintPath:    fpPath,
 		FingerprintReused:  fpReused,
 		FingerprintApplied: true,
+		ProfileDir:         savedProfileDir,
+		ProfileReused:      profileReused,
 	}, nil
+}
+
+func prepareCamoufoxProfileDir(fpRootDir, accountID string) (dir string, persistent bool, reused bool, err error) {
+	accountDir := resolveFingerprintDir(fpRootDir, accountID)
+	if accountDir != "" {
+		profileDir := filepath.Join(accountDir, CamoufoxProfileDirName)
+		reused = camoufoxProfileHasData(profileDir)
+		if err := os.MkdirAll(profileDir, 0o700); err != nil {
+			return "", false, false, err
+		}
+		return profileDir, true, reused, nil
+	}
+	if root := strings.TrimSpace(fpRootDir); root != "" {
+		if err := os.MkdirAll(root, 0o700); err == nil {
+			if staging, mkErr := os.MkdirTemp(root, ".camoufox-profile-staging-*"); mkErr == nil {
+				return staging, false, false, nil
+			}
+		}
+	}
+	tmpDir, err := os.MkdirTemp("", "gemini-web2api-camoufox-login-*")
+	if err != nil {
+		return "", false, false, err
+	}
+	return tmpDir, false, false, nil
+}
+
+func camoufoxProfileHasData(profileDir string) bool {
+	for _, marker := range []string{"cookies.sqlite", "prefs.js", "places.sqlite", "cert9.db"} {
+		if info, err := os.Stat(filepath.Join(profileDir, marker)); err == nil && !info.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+func promoteCamoufoxStagingProfile(stagingDir, accountDir string) (string, error) {
+	if strings.TrimSpace(stagingDir) == "" || strings.TrimSpace(accountDir) == "" {
+		return "", errors.New("empty staging or account dir")
+	}
+	if err := os.MkdirAll(accountDir, 0o700); err != nil {
+		return "", err
+	}
+	targetDir := filepath.Join(accountDir, CamoufoxProfileDirName)
+	removeDirWithRetry(targetDir)
+	var lastErr error
+	for range 8 {
+		if err := os.Rename(stagingDir, targetDir); err == nil {
+			return targetDir, nil
+		} else {
+			lastErr = err
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	return "", lastErr
+}
+
+func removeDirWithRetry(dir string) {
+	if strings.TrimSpace(dir) == "" {
+		return
+	}
+	for range 8 {
+		if err := os.RemoveAll(dir); err == nil || errors.Is(err, os.ErrNotExist) {
+			return
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+}
+
+func loadSeedCookiesFromAccountDir(accountDir string) []auth.StateCookie {
+	if strings.TrimSpace(accountDir) == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(filepath.Join(accountDir, storageFileName))
+	if err != nil {
+		return nil
+	}
+	var state auth.StorageState
+	if err := json.Unmarshal(raw, &state); err != nil || len(state.Cookies) == 0 {
+		return nil
+	}
+	return state.Cookies
 }
 
 func resolveFingerprintDir(outputDir string, accountID string) string {

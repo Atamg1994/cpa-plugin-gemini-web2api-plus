@@ -208,9 +208,10 @@ func (attempt *generationAttempt) rethrow() {
 
 // outputGate grants exclusive client output ownership to whichever of the primary or hedged attempt produces the first content event
 type outputGate struct {
-	mu     sync.Mutex
-	racing bool
-	winner *generationAttempt
+	mu       sync.Mutex
+	canHedge bool
+	racing   bool
+	winner   *generationAttempt
 	// usageSent tracks whether initial input usage has been emitted so the other attempt does not duplicate it
 	usageSent bool
 }
@@ -262,7 +263,7 @@ func (g *outputGate) emitter(attempt *generationAttempt, onEvent func(gemini.Eve
 		case winner != nil:
 			attempt.cancel()
 			return errSuperseded
-		case !racing && !attempt.hedge:
+		case !racing && !attempt.hedge && (!g.canHedge || !usageOnly(event)):
 			return forward(event)
 		}
 		pending = append(pending, event)
@@ -322,7 +323,7 @@ func yieldingRelease(client *gemini.Client, release func()) (func(), func(), gem
 }
 
 // startAttempt runs a generation attempt asynchronously on client, releasing the slot and reporting account status on completion; superseded, first-event-timed-out, or panicked attempts do not report account failures
-func startAttempt(ctx context.Context, pool *balancer.AccountPool, gate *outputGate, client *gemini.Client, accountID string, release func(), hedge bool, allowYield bool, run attemptRunner, onEvent func(gemini.Event) error, model string) *generationAttempt {
+func startAttempt(ctx context.Context, pool *balancer.AccountPool, gate *outputGate, client *gemini.Client, accountID string, release func(), hedge bool, allowYield bool, run attemptRunner, onEvent func(gemini.Event) error, model string, onDone func()) *generationAttempt {
 	attemptCtx, cancelCause := context.WithCancelCause(ctx)
 	cancel := func() { cancelCause(context.Canceled) }
 	attempt := &generationAttempt{
@@ -360,6 +361,9 @@ func startAttempt(ctx context.Context, pool *balancer.AccountPool, gate *outputG
 	attemptCtx = gemini.WithSlotYieldController(attemptCtx, suspend)
 	go func() {
 		defer close(attempt.done)
+		if onDone != nil {
+			defer onDone()
+		}
 		defer stopTimeout()
 		defer cancel()
 		defer finish()
@@ -391,7 +395,7 @@ func startAttempt(ctx context.Context, pool *balancer.AccountPool, gate *outputG
 			}
 		}
 		switch {
-		case attempt.err == nil:
+		case attempt.err == nil && attemptCtx.Err() == nil:
 			pool.ReportSuccessAt(accountID, model, attempt.started)
 		case attemptCtx.Err() == nil && retryableAccountError(attempt.err) && !isOutputMismatchError(attempt.err):
 			if usageLimitError(attempt.err) {
@@ -410,11 +414,11 @@ type hedgeTarget struct {
 	run      attemptRunner
 }
 
-// raceFirstEvent runs the primary request on client; when target is non-nil and the first-event wait exceeds target.delay, it starts a hedge on an idle account; whichever emits the first content event continues outputting while the other is cancelled; returns the winning or last-failing result and accountID
-func raceFirstEvent(ctx context.Context, pool *balancer.AccountPool, model string, client *gemini.Client, accountID string, release func(), allowYield bool, run attemptRunner, onEvent func(gemini.Event) error, target *hedgeTarget) (generationResult, string, error) {
+// raceFirstEvent runs the primary request on client; when target is non-nil and the first-event wait exceeds target.delay, it starts a hedge on an idle account; whichever emits the first content event continues outputting while the other is cancelled; returns the winning or last-failing result, accountID, whether hedge won, and error.
+func raceFirstEvent(ctx context.Context, pool *balancer.AccountPool, model string, client *gemini.Client, accountID string, release func(), allowYield bool, run attemptRunner, onEvent func(gemini.Event) error, target *hedgeTarget) (generationResult, string, bool, error) {
 	trace := logging.FromContext(ctx)
-	gate := &outputGate{}
-	primary := startAttempt(ctx, pool, gate, client, accountID, release, false, allowYield, run, onEvent, model)
+	gate := &outputGate{canHedge: target != nil}
+	primary := startAttempt(ctx, pool, gate, client, accountID, release, false, allowYield, run, onEvent, model, nil)
 	var hedge *generationAttempt
 	var check <-chan time.Time
 	if target != nil {
@@ -422,14 +426,9 @@ func raceFirstEvent(ctx context.Context, pool *balancer.AccountPool, model strin
 		defer timer.Stop()
 		check = timer.C
 	}
-	defer func() {
-		if hedge != nil {
-			activeHedges.Add(-1)
-		}
-	}()
 	primaryClaimed, primaryDone := primary.claimed, primary.done
 	var hedgeClaimed, hedgeDone chan struct{}
-	primaryWins := func() (generationResult, string, error) {
+	primaryWins := func() (generationResult, string, bool, error) {
 		if hedgeDone != nil {
 			hedge.cancel()
 			trace.HedgeSuperseded(hedge.accountID, time.Since(hedge.started), "primary returned first event sooner")
@@ -437,9 +436,9 @@ func raceFirstEvent(ctx context.Context, pool *balancer.AccountPool, model strin
 		}
 		<-primary.done
 		primary.rethrow()
-		return primary.result, primary.accountID, primary.err
+		return primary.result, primary.accountID, false, primary.err
 	}
-	hedgeWins := func() (generationResult, string, error) {
+	hedgeWins := func() (generationResult, string, bool, error) {
 		waited := time.Since(primary.started)
 		reason := ""
 		if primaryDone != nil {
@@ -451,7 +450,7 @@ func raceFirstEvent(ctx context.Context, pool *balancer.AccountPool, model strin
 		trace.Progress("INFO", hedge.accountID, "Hedge request won", "primary_waited", waited.Round(time.Millisecond))
 		<-hedge.done
 		hedge.rethrow()
-		return hedge.result, hedge.accountID, hedge.err
+		return hedge.result, hedge.accountID, true, hedge.err
 	}
 	for {
 		select {
@@ -463,7 +462,10 @@ func raceFirstEvent(ctx context.Context, pool *balancer.AccountPool, model strin
 		case <-primaryDone:
 			primary.rethrow()
 			if ctx.Err() != nil {
-				return primary.result, primary.accountID, primary.err
+				if hedgeDone != nil {
+					hedge.cancel()
+				}
+				return primary.result, primary.accountID, false, primary.err
 			}
 			if primary.err == nil || hedgeDone == nil {
 				return primaryWins()
@@ -478,7 +480,7 @@ func raceFirstEvent(ctx context.Context, pool *balancer.AccountPool, model strin
 				return hedgeWins()
 			}
 			if primaryDone == nil {
-				return hedge.result, hedge.accountID, hedge.err
+				return hedge.result, hedge.accountID, true, hedge.err
 			}
 			hedgeClaimed, hedgeDone = nil, nil
 			trace.HedgeSuperseded(hedge.accountID, time.Since(hedge.started), "hedge failed: "+logging.SanitizeError(hedge.err.Error()))
@@ -503,7 +505,9 @@ func raceFirstEvent(ctx context.Context, pool *balancer.AccountPool, model strin
 			gate.racing = true
 			gate.mu.Unlock()
 			trace.Progress("WARN", hedgeAccountID, "Launching hedge request", "primary_waited", time.Since(primary.started).Round(time.Millisecond), "threshold", target.delay.Round(time.Millisecond), "primary_account", accountID)
-			hedge = startAttempt(logging.WithRequest(ctx, trace.Hedge()), pool, gate, hedgeClient, hedgeAccountID, hedgeRelease, true, true, target.run, onEvent, model)
+			hedge = startAttempt(logging.WithRequest(ctx, trace.Hedge()), pool, gate, hedgeClient, hedgeAccountID, hedgeRelease, true, true, target.run, onEvent, model, func() {
+				activeHedges.Add(-1)
+			})
 			hedgeClaimed, hedgeDone = hedge.claimed, hedge.done
 		}
 	}

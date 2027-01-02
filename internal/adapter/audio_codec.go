@@ -149,15 +149,21 @@ func encodeFLAC(audio audioPCM) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	subframes := make([]*frame.Subframe, audio.Channels)
+	channelBufs := make([][]int32, audio.Channels)
+	for channel := range subframes {
+		channelBufs[channel] = make([]int32, blockSize)
+		subframes[channel] = &frame.Subframe{SubHeader: frame.SubHeader{Pred: frame.PredVerbatim}}
+	}
 	for start := 0; start < frames; start += blockSize {
 		count := min(blockSize, frames-start)
-		subframes := make([]*frame.Subframe, audio.Channels)
 		for channel := range subframes {
-			samples := make([]int32, count)
+			samples := channelBufs[channel][:count]
 			for index := range samples {
 				samples[index] = int32(int16(binary.LittleEndian.Uint16(audio.Data[((start+index)*audio.Channels+channel)*2:])))
 			}
-			subframes[channel] = &frame.Subframe{SubHeader: frame.SubHeader{Pred: frame.PredVerbatim}, NSamples: count, Samples: samples}
+			subframes[channel].NSamples = count
+			subframes[channel].Samples = samples
 		}
 		if err := encoder.WriteFrame(&frame.Frame{Header: frame.Header{
 			HasFixedBlockSize: true, BlockSize: uint16(count), SampleRate: uint32(audio.SampleRate),
@@ -194,16 +200,18 @@ func encodeOggOpus(audio audioPCM) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	samples := make([]int16, len(audio.Data)/2)
-	_ = binary.Read(bytes.NewReader(audio.Data), binary.LittleEndian, samples)
+	totalSamples := len(audio.Data) / 2
 	frameSize := audio.SampleRate / 50
-	end := preSkip + len(samples)/audio.Channels
+	end := preSkip + totalSamples/audio.Channels
 	chunk := make([]int16, frameSize*audio.Channels)
 	packet := make([]byte, 4000)
 	for start, granule := 0, 0; granule < end; start += len(chunk) {
 		clear(chunk)
-		if start < len(samples) {
-			copy(chunk, samples[start:])
+		if start < totalSamples {
+			n := min(len(chunk), totalSamples-start)
+			for i := range n {
+				chunk[i] = int16(binary.LittleEndian.Uint16(audio.Data[(start+i)*2:]))
+			}
 		}
 		count, err := encoder.EncodeInt16(chunk, packet)
 		if err != nil {

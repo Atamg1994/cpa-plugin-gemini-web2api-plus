@@ -113,8 +113,10 @@ func parseVideoResetTime(now time.Time, texts ...string) time.Time {
 				case "h":
 					unit = time.Hour
 				}
-				if delay := time.Duration(amount) * unit; delay > 0 && delay <= maxVideoResetHorizon {
-					return now.Add(delay).Round(0)
+				if unit > 0 && time.Duration(amount) <= maxVideoResetHorizon/unit {
+					if delay := time.Duration(amount) * unit; delay > 0 && delay <= maxVideoResetHorizon {
+						return now.Add(delay).Round(0)
+					}
 				}
 			}
 		}

@@ -2,6 +2,19 @@ package gemini
 
 // buildGeneratePayload builds the 99-slot generation configuration payload matching the current Gemini Web protocol; prompt text is sent in the input message (empty here except for research confirmation), and modelSwitched indicates the model differs from the previous turn or account default.
 func buildGeneratePayload(request GenerateRequest, language string, preferences Preferences, requestID, contextID string, temporaryChat, modelSwitched bool) []any {
+	return buildGeneratePayloadWithSource(request, language, preferences, requestID, contextID, temporaryChat, modelSwitched, requestSourceBardWeb)
+}
+
+// buildGeneratePayloadWithSource builds the 99-slot payload for a specific requestSource (1=web, 40=desktop).
+func buildGeneratePayloadWithSource(request GenerateRequest, language string, preferences Preferences, requestID, contextID string, temporaryChat, modelSwitched bool, requestSource int) []any {
+	return buildGeneratePayloadWithBotGuard(request, language, preferences, requestID, "", contextID, temporaryChat, modelSwitched, requestSource)
+}
+
+// buildGeneratePayloadWithBotGuard builds the 99-slot payload with paired BotGuard proof fields (inner[3] and inner[4]).
+func buildGeneratePayloadWithBotGuard(request GenerateRequest, language string, preferences Preferences, requestID, botguardResponse, botguardSalt string, temporaryChat, modelSwitched bool, requestSource int) []any {
+	if requestSource <= 0 {
+		requestSource = requestSourceBardWeb
+	}
 	inner := make([]any, 99)
 
 	attachments := any(nil)
@@ -73,13 +86,17 @@ func buildGeneratePayload(request GenerateRequest, language string, preferences 
 		}
 		inner[71] = []any{conversation.CID, nil, nil, nil, nil, nil, nil, token}
 	}
-	inner[4] = contextID
+	// Per official _.fxe rules, botguardResponse (inner[3]) and botguardSalt (inner[4]) must always be paired; omit both otherwise.
+	if botguardResponse != "" && botguardSalt != "" {
+		inner[3] = botguardResponse
+		inner[4] = botguardSalt
+	}
 	inner[6] = []any{0}
 	inner[7] = 1
 	if request.CustomAppID != "" {
 		inner[9] = []any{[]any{customMCPExtensionPrefix + request.CustomAppID, request.CustomAppName}}
 	}
-	inner[10] = 1
+	inner[10] = requestSource
 	inner[11] = 0
 	inner[18] = 0
 	if request.Gem != "" {

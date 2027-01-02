@@ -115,10 +115,10 @@ func (r *CookieRotator) rotateSession(ctx context.Context) (bool, time.Duration,
 	}
 
 	first := !r.rotated
-	r.rotated = true
 	version := c.cookieVersion.Load()
 	err = r.rotate(ctx)
 	if err == nil {
+		r.rotated = true
 		wait := r.scheduleNext(time.Now(), boundWait)
 		listed, signedIn, err := c.listAccountsSignedIn(ctx)
 		if err != nil {

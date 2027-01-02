@@ -8,22 +8,37 @@ on:
   pull_request:
 
 env:
+  PLUGIN_ID: gemini-web2api-plus
+  SPIDERMONKEY_TAG: v159.0-aistudio2api.7
+  DEPS_REPO: jianli9158/cpa-plugin-aistudio2api
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
 jobs:
   test-and-build:
-    name: Verify (${{ matrix.os }})
+    name: Verify (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04
+          - label: linux/amd64
+            goos: linux
+            goarch: amd64
+            os: ubuntu-24.04
             ext: .so
-          - os: macos-15-intel
+            sm_platform: linux-amd64-glibc228
+          - label: darwin/arm64
+            goos: darwin
+            goarch: arm64
+            os: macos-15
             ext: .dylib
-          - os: windows-latest
+            sm_platform: darwin-arm64
+          - label: windows/amd64
+            goos: windows
+            goarch: amd64
+            os: ubuntu-24.04
             ext: .dll
+            sm_platform: windows-amd64
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -34,15 +49,72 @@ jobs:
           go-version: stable
           check-latest: true
 
+      - name: Setup Zig 0.16.0 (Linux target)
+        if: matrix.goos == 'linux'
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+
+      - name: Setup LLVM-MinGW (Windows target)
+        if: matrix.goos == 'windows'
+        shell: bash
+        run: |
+          curl -fsSL https://github.com/mstorsjo/llvm-mingw/releases/download/20261020/llvm-mingw-20261020-ucrt-ubuntu-22.04-x86_64.tar.xz | tar -xJ -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/llvm-mingw-20261020-ucrt-ubuntu-22.04-x86_64/bin" >> "$GITHUB_PATH"
+          echo "CC=x86_64-w64-mingw32-clang" >> "$GITHUB_ENV"
+          echo "CXX=x86_64-w64-mingw32-clang++" >> "$GITHUB_ENV"
+
+      - name: Cache SpiderMonkey Static Libraries (${{ matrix.sm_platform }})
+        id: cache-deps
+        uses: actions/cache@v4
+        with:
+          path: spidermonkey
+          key: spidermonkey-${{ matrix.sm_platform }}-${{ env.SPIDERMONKEY_TAG }}
+
+      - name: Download SpiderMonkey Static Libraries (${{ matrix.sm_platform }})
+        if: steps.cache-deps.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          mkdir -p spidermonkey
+          if [ "${{ matrix.sm_platform }}" = "linux-amd64-glibc228" ]; then
+            curl -fsSL "https://github.com/${DEPS_REPO}/releases/download/deps-v1/spidermonkey-${SPIDERMONKEY_TAG}-${{ matrix.sm_platform }}.tar.gz" | tar -xz -C spidermonkey
+          else
+            curl -fsSL "https://github.com/Mag1cFall/firefox/releases/download/${SPIDERMONKEY_TAG}/spidermonkey-${SPIDERMONKEY_TAG}-${{ matrix.sm_platform }}.tar.gz" | tar -xz -C spidermonkey
+          fi
+
       - name: Go Vet & Unit Tests
+        if: matrix.goos != 'windows'
         env:
           CGO_ENABLED: "1"
         run: |
+          export CGO_CPPFLAGS="-I${PWD}/spidermonkey/include"
+          export CGO_LDFLAGS="-L${PWD}/spidermonkey/lib"
+          if [ "${{ matrix.goos }}" = "linux" ]; then
+            export CC="zig cc -target x86_64-linux-gnu.2.28"
+            export CXX="zig c++ -target x86_64-linux-gnu.2.28"
+          fi
           go vet ./...
           go test -race ./...
 
       - name: Build Shared Library
         env:
           CGO_ENABLED: "1"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
         run: |
-          go build -trimpath -ldflags="-s -w" -buildmode=c-shared -o "gemini-web2api-plus${{ matrix.ext }}" ./cmd/gemini-web2api-plugin
+          export CGO_CPPFLAGS="-I${PWD}/spidermonkey/include"
+          export CGO_LDFLAGS="-L${PWD}/spidermonkey/lib"
+          if [ "${{ matrix.goos }}" = "linux" ]; then
+            export CC="zig cc -target x86_64-linux-gnu.2.28"
+            export CXX="zig c++ -target x86_64-linux-gnu.2.28"
+            LDFLAGS="-s -w -extldflags '-Wl,--version-script=${PWD}/cmd/gemini-web2api-plugin/exports_linux.map -Wl,--gc-sections'"
+          elif [ "${{ matrix.goos }}" = "darwin" ]; then
+            export MACOSX_DEPLOYMENT_TARGET="13.0"
+            export CGO_CFLAGS="-O2 -mmacosx-version-min=13.0"
+            export CGO_CXXFLAGS="-O2 -mmacosx-version-min=13.0"
+            export CGO_LDFLAGS="-L${PWD}/spidermonkey/lib -mmacosx-version-min=13.0"
+            LDFLAGS="-s -w -extldflags '-Wl,-exported_symbols_list,${PWD}/cmd/gemini-web2api-plugin/exports_darwin.txt -Wl,-dead_strip'"
+          else
+            LDFLAGS="-s -w -extldflags '-Wl,${PWD}/cmd/gemini-web2api-plugin/exports_windows.def -Wl,--gc-sections'"
+          fi
+          go build -trimpath -ldflags="${LDFLAGS}" -buildmode=c-shared -o "${PLUGIN_ID}${{ matrix.ext }}" ./cmd/gemini-web2api-plugin

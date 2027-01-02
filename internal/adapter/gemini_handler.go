@@ -218,10 +218,8 @@ func GeminiRouterHandler(pool *balancer.AccountPool, store *requestdb.Store) gin
 			for index := range count {
 				projection := newStreamProjection(bridge, includeThoughts)
 				result, err := generate(index, func(event gemini.Event) error {
-					if !usageOnly(event) {
-						stream.release()
-					}
 					return projection.project(event, func(event gemini.Event) error {
+						stream.release()
 						return writer.delta(responseID, streamModel, index, event)
 					})
 				}, projection)
@@ -544,17 +542,35 @@ func decodeGeminiParts(c *gin.Context, client *gemini.Client, parts []GeminiPart
 			})
 		}
 		if part.InlineData != nil {
-			partType := "document"
-			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(part.InlineData.MimeType)), "image/") {
-				partType = "image"
+			mediaType := strings.TrimSpace(part.InlineData.MimeType)
+			rawData := part.InlineData.Data
+			if parsedMIME, encoded, ok := splitDataURL(rawData); ok {
+				mediaType, rawData = cmp.Or(mediaType, parsedMIME), encoded
 			}
-			raw, _ := json.Marshal([]gin.H{{"type": partType, "source": gin.H{"type": "base64", "media_type": part.InlineData.MimeType, "data": part.InlineData.Data}}})
-			label, attachments, err := decodeMessageContent(c.Request.Context(), raw, client, nil)
+			isImage := strings.HasPrefix(strings.ToLower(mediaType), "image/")
+			if strings.TrimSpace(rawData) == "" {
+				if isImage {
+					return "", nil, fmt.Errorf("image content is empty")
+				}
+				return "", nil, fmt.Errorf("file content is empty")
+			}
+			decoded, err := decodeBase64(rawData)
 			if err != nil {
-				return "", nil, err
+				if isImage {
+					return "", nil, fmt.Errorf("failed to decode image base64: %w", err)
+				}
+				return "", nil, fmt.Errorf("failed to decode file base64: %w", err)
+			}
+			prefix, label := "file", "[File]"
+			if isImage {
+				prefix, label = "image", "[Image]"
 			}
 			builder.WriteString(label)
-			files = append(files, attachments...)
+			files = append(files, gemini.FileData{
+				Data:     decoded,
+				FileName: generatedFileName(prefix, mediaType, decoded),
+				MimeType: mediaType,
+			})
 		}
 		if part.FileData != nil && part.FileData.FileURI != "" {
 			uri := part.FileData.FileURI

@@ -470,21 +470,39 @@ func geminiFileObject(c *gin.Context, file requestdb.StoredFile) gin.H {
 	return object
 }
 
-// RequestBaseURL returns the scheme, host, and reverse-proxy subpath prefix (X-Forwarded-Prefix) clients use to reach this service
+// RequestBaseURL returns the scheme, host, and reverse-proxy subpath prefix (X-Forwarded-Prefix) clients use to reach this service, validating forwarded headers against URL injection.
 func RequestBaseURL(c *gin.Context) string {
 	scheme := "http"
 	if c.Request.TLS != nil {
 		scheme = "https"
 	}
-	if forwarded := strings.TrimSpace(strings.Split(c.GetHeader("X-Forwarded-Proto"), ",")[0]); forwarded != "" {
+	if forwarded := strings.ToLower(strings.TrimSpace(strings.Split(c.GetHeader("X-Forwarded-Proto"), ",")[0])); forwarded == "http" || forwarded == "https" {
 		scheme = forwarded
 	}
 	host := c.Request.Host
-	if forwarded := strings.TrimSpace(strings.Split(c.GetHeader("X-Forwarded-Host"), ",")[0]); forwarded != "" {
+	if forwarded := strings.TrimSpace(strings.Split(c.GetHeader("X-Forwarded-Host"), ",")[0]); forwarded != "" && isValidForwardedHost(forwarded) {
 		host = forwarded
 	}
-	prefix := strings.TrimRight(strings.TrimSpace(strings.Split(c.GetHeader("X-Forwarded-Prefix"), ",")[0]), "/")
+	prefix := ""
+	if forwarded := strings.TrimRight(strings.TrimSpace(strings.Split(c.GetHeader("X-Forwarded-Prefix"), ",")[0]), "/"); forwarded != "" && isValidForwardedPrefix(forwarded) {
+		prefix = forwarded
+	}
 	return scheme + "://" + host + prefix
+}
+
+func isValidForwardedHost(host string) bool {
+	if host == "" || strings.ContainsAny(host, "/\\@? \t\r\n") {
+		return false
+	}
+	parsed, err := url.Parse("http://" + host)
+	return err == nil && parsed.Host == host && parsed.User == nil && parsed.Path == ""
+}
+
+func isValidForwardedPrefix(prefix string) bool {
+	if !strings.HasPrefix(prefix, "/") || strings.HasPrefix(prefix, "//") {
+		return false
+	}
+	return !strings.ContainsAny(prefix, " \t\r\n?#@\\")
 }
 
 // writeGeminiFileNotFound returns 403 PERMISSION_DENIED for a missing file, matching the official API
@@ -731,7 +749,7 @@ func continueGeminiUpload(c *gin.Context, store *requestdb.Store, uploadID strin
 			return
 		}
 		written, copyErr := io.Copy(output, io.LimitReader(c.Request.Body, remaining+1))
-		output.Close()
+		closeErr := output.Close()
 		session.size += written
 		if session.size > fileUploadLimit {
 			session.closed = true
@@ -744,6 +762,10 @@ func continueGeminiUpload(c *gin.Context, store *requestdb.Store, uploadID strin
 		}
 		if copyErr != nil {
 			writeGeminiError(c, http.StatusBadRequest, "INVALID_ARGUMENT", copyErr.Error())
+			return
+		}
+		if closeErr != nil {
+			writeGeminiError(c, http.StatusInternalServerError, "INTERNAL", closeErr.Error())
 			return
 		}
 	}

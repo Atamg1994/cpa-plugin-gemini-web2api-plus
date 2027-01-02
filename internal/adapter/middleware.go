@@ -16,6 +16,16 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
+// maxJSONRequestBodyBytes caps JSON API request bodies (including after decompression) to prevent decompression bombs or OOM.
+var maxJSONRequestBodyBytes int64 = 256 << 20
+
+func decompressedBodyLimit(path string) int64 {
+	if strings.HasPrefix(path, "/v1/files") || strings.HasPrefix(path, "/upload/") {
+		return fileUploadLimit
+	}
+	return maxJSONRequestBodyBytes
+}
+
 // DecompressMiddleware decompresses gzip and zstd request bodies per Content-Encoding; decompression runs synchronously as the handler reads the body, body size limits apply to the decompressed bytes, and the decompressor closes when the request ends.
 func DecompressMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -35,7 +45,7 @@ func DecompressMiddleware() gin.HandlerFunc {
 			}
 			body = reader
 		case "zstd":
-			decoder, err := zstd.NewReader(c.Request.Body, zstd.WithDecoderConcurrency(1))
+			decoder, err := zstd.NewReader(c.Request.Body, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(64<<20))
 			if err != nil {
 				writeProtocolError(c, http.StatusBadRequest, fmt.Sprintf("request body is not valid %s data: %v", encoding, err))
 				c.Abort()
@@ -48,7 +58,7 @@ func DecompressMiddleware() gin.HandlerFunc {
 			return
 		}
 		defer body.Close()
-		c.Request.Body = body
+		c.Request.Body = http.MaxBytesReader(c.Writer, body, decompressedBodyLimit(c.Request.URL.Path))
 		c.Request.Header.Del("Content-Encoding")
 		c.Request.ContentLength = -1
 		c.Next()
@@ -139,6 +149,10 @@ func (capture *bodyCapture) Write(data []byte) (int, error) {
 func (capture *bodyCapture) WriteString(data string) (int, error) {
 	_, _ = capture.response.Write([]byte(data))
 	return capture.ResponseWriter.WriteString(data)
+}
+
+func (capture *bodyCapture) Unwrap() http.ResponseWriter {
+	return capture.ResponseWriter
 }
 
 // body returns the captured bodies, or nil if body capture was not enabled
